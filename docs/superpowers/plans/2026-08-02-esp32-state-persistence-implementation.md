@@ -32,8 +32,7 @@
 | \`src/device_sync.rs\` | Background export/restore task and result channel. |
 | \`src/main.rs\` | Connection-card controls, confirmation, worker polling, safe UI reload. |
 | \`Cargo.toml\`, \`Cargo.lock\` | Adds \`crc32fast\`. |
-| \`C:\\Users\\gagar\\.gemini\\antigravity\\scratch\\sakurabot\\firmware\\ESP32S3_Corsair_Recoil\\ESP32S3_Corsair_Recoil.ino\` | PM1 command processor and dual-slot LittleFS store. |
-| \`C:\\Users\\gagar\\.gemini\\antigravity\\scratch\\sakurabot\\sakurabot\\arduino_flasher.py\` | ESP32-S3 filesystem-capable FQBN. |
+| \`firmware/ESP32S3_Corsair_Recoil/ESP32S3_Corsair_Recoil.ino\` | PM1 command processor and dual-slot LittleFS store. |
 
 ### Task 1: Build and validate the portable archive
 
@@ -230,8 +229,7 @@ git commit -m "feat: add explicit ESP state sync controls"
 ### Task 4: Implement transactional LittleFS storage in the ESP32-S3 firmware
 
 **Files:**
-- Modify: \`C:\\Users\\gagar\\.gemini\\antigravity\\scratch\\sakurabot\\firmware\\ESP32S3_Corsair_Recoil\\ESP32S3_Corsair_Recoil.ino\`
-- Modify: \`C:\\Users\\gagar\\.gemini\\antigravity\\scratch\\sakurabot\\sakurabot\\arduino_flasher.py\`
+- Modify: \`firmware/ESP32S3_Corsair_Recoil/ESP32S3_Corsair_Recoil.ino\`
 
 **Interfaces:**
 - Consumes: PM1 commands from Task 2.
@@ -249,7 +247,7 @@ M 1 -1 / P / R                 => existing movement, OK_SAKURA_V2, OK
 
 - [ ] **Step 2: Compile the current sketch before edits**
 
-Run the flasher's \`compile_firmware("esp32s3")\` method only; do not upload.
+Run the project-local \`arduino-cli compile\` command only; do not upload.
 
 Expected: existing firmware compiles, or resolve the toolchain problem before changing firmware behavior.
 
@@ -279,11 +277,11 @@ bool finalizeUpload() {
 
 Mount LittleFS in \`setup\`, open Preferences namespace \`periphmgr\`, use \`/pm-state-a.json\` and \`/pm-state-b.json\`, and keep the active slot until inactive data is fully validated. Increase the line buffer for PM1 and explicitly reject oversize lines. Decode Base64 into fixed bounded storage; never allocate from claimed data length. Implement standard CRC-32 locally. Preserve existing \`M\`, \`P\`, and \`R\` branches exactly.
 
-Update the flasher to use the filesystem-capable \`PartitionScheme\` published by the installed Arduino core and retain \`USBMode=hwcdc\`. Do not upload in this step.
+Use the installed core's \`PartitionScheme=noota_3g\`, which gives a 4 MB ESP32-S3 a 3 MB filesystem partition, and retain \`USBMode=hwcdc\`. Do not upload in this step.
 
 - [ ] **Step 4: Build modified firmware**
 
-Run: \`arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=noota_3g,USBMode=hwcdc C:\\Users\\gagar\\.gemini\\antigravity\\scratch\\sakurabot\\firmware\\ESP32S3_Corsair_Recoil\`
+Run: \`arduino-cli compile --fqbn esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=noota_3g,USBMode=hwcdc E:\\PycharmProjects\\periph_manager\\firmware\\ESP32S3_Corsair_Recoil\`
 
 Expected: ESP32-S3 build succeeds with LittleFS and Preferences.
 
@@ -293,17 +291,11 @@ Send the Step 1 commands at 115200 baud, then interrupt an upload and use \`G\` 
 
 Expected: PM1 response correctness, CRC rejection, and unchanged \`M\`, \`P\`, \`R\` behavior.
 
-- [ ] **Step 6: Commit firmware and flasher in SakuraBot's local Git repository**
+- [ ] **Step 6: Commit the project-local firmware**
 
 ```powershell
-$sakuraRoot = "C:\\Users\\gagar\\.gemini\\antigravity\\scratch\\sakurabot"
-if (-not (Test-Path (Join-Path $sakuraRoot ".git"))) {
-    git -C $sakuraRoot init
-    git -C $sakuraRoot config user.name "gagar"
-    git -C $sakuraRoot config user.email "gagar@local"
-}
-git -C $sakuraRoot add -- firmware/ESP32S3_Corsair_Recoil/ESP32S3_Corsair_Recoil.ino sakurabot/arduino_flasher.py
-git -C $sakuraRoot commit -m "feat: persist manager exports on ESP32"
+git add -- firmware/ESP32S3_Corsair_Recoil/ESP32S3_Corsair_Recoil.ino
+git commit -m "feat: persist manager exports on ESP32"
 ```
 
 ### Task 5: Full verification and physical flashing
@@ -313,7 +305,7 @@ git -C $sakuraRoot commit -m "feat: persist manager exports on ESP32"
 
 **Interfaces:**
 - Consumes: built desktop executable, firmware, and an unambiguous connected ESP32-S3 port.
-- Produces: commits in the local Peripheral Manager and SakuraBot repositories plus a flashed ESP32-S3 verified through save and restore.
+- Produces: a local Peripheral Manager commit plus a flashed ESP32-S3 verified through save and restore.
 
 - [ ] **Step 1: Run final desktop verification**
 
@@ -329,7 +321,7 @@ Expected: one unambiguous ESP32-S3/CH343/CP2102/USB-JTAG port. Stop instead of c
 
 - [ ] **Step 3: Flash only the verified port**
 
-Run: \`$espPort = (python -c \"from serial.tools import list_ports; p=[x.device for x in list_ports.comports() if x.vid in (0x1A86, 0x10C4, 0x303A)]; print(p[0] if len(p) == 1 else '')\"); if (-not $espPort) { throw 'Exactly one ESP32-S3 serial port must be connected.' }; arduino-cli upload -p $espPort --fqbn esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=noota_3g,USBMode=hwcdc C:\\Users\\gagar\\.gemini\\antigravity\\scratch\\sakurabot\\firmware\\ESP32S3_Corsair_Recoil\`
+Run: \`$espPort = (python -c \"from serial.tools import list_ports; p=[x.device for x in list_ports.comports() if x.vid in (0x1A86, 0x10C4, 0x303A)]; print(p[0] if len(p) == 1 else '')\"); if (-not $espPort) { throw 'Exactly one ESP32-S3 serial port must be connected.' }; arduino-cli upload -p $espPort --fqbn esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=noota_3g,USBMode=hwcdc E:\\PycharmProjects\\periph_manager\\firmware\\ESP32S3_Corsair_Recoil\`
 
 Expected: upload succeeds and the USB CDC interface reconnects.
 
