@@ -328,7 +328,7 @@ void processCommand(char* cmd) {
 void setup() {
   Serial.begin(115200);
   Serial.setTimeout(2);
-  storage_ready = LittleFS.begin(false, "/littlefs", 10, "spiffs");
+  storage_ready = LittleFS.begin(true, "/littlefs", 10, "spiffs");
   preferences.begin("periphmgr", false);
 
   USB.VID(0x1B1C);
@@ -359,4 +359,3 @@ void loop() {
     }
   }
 }
-

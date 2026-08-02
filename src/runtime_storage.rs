@@ -17,6 +17,18 @@ pub fn initialize() -> Result<PathBuf, String> {
     Ok(root)
 }
 
+pub fn clear_legacy_local_state() -> Result<(), String> {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return Ok(());
+    };
+    let legacy_root = PathBuf::from(local_app_data).join("PeripheralManager");
+    if legacy_root.exists() {
+        fs::remove_dir_all(&legacy_root)
+            .map_err(|error| format!("Cannot remove legacy local state {}: {error}", legacy_root.display()))?;
+    }
+    Ok(())
+}
+
 pub fn root() -> PathBuf {
     initialize().unwrap_or_else(|_| std::env::temp_dir().join("PeripheralManager-runtime"))
 }

@@ -2,6 +2,7 @@ mod cli_console;
 mod bot_service;
 mod app_state;
 mod device_state;
+mod device_sync;
 mod event_dispatcher;
 mod macro_vault;
 mod port_bus;
@@ -21,6 +22,8 @@ use parking_lot::Mutex;
 
 use event_dispatcher::EventDispatcher;
 use app_state::{SavedControlState, WeaponSettings};
+use device_state::RestoredState;
+use device_sync::{DeviceSyncController, DeviceSyncResult};
 use macro_vault::MacroVault;
 use port_bus::{BusInterface, SharedBus};
 use presets::{MacroPreset, PresetStore};
@@ -52,6 +55,7 @@ const CONTROL_FRAME_BOTTOM_MARGIN: f32 = 8.0;
 const FOOTER_CONTENT_HEIGHT: f32 = 18.0;
 
 fn main() -> Result<(), eframe::Error> {
+    runtime_storage::clear_legacy_local_state().expect("legacy local state is cleared");
     runtime_storage::initialize().expect("temporary runtime storage initializes");
     let state: SharedState = Arc::new(Mutex::new(ControllerConfig::default()));
     let bus: SharedBus = Arc::new(Mutex::new(BusInterface::create_instance()));
@@ -127,6 +131,7 @@ fn main() -> Result<(), eframe::Error> {
                 rename_dialog_profile: None,
                 rename_dialog_draft: String::new(),
                 rename_dialog_anchor: None,
+                device_sync: DeviceSyncController::new(),
             }))
         }),
     )
@@ -194,6 +199,7 @@ struct TelebotDashboard {
     rename_dialog_profile: Option<String>,
     rename_dialog_draft: String,
     rename_dialog_anchor: Option<egui::Pos2>,
+    device_sync: DeviceSyncController,
 }
 
 impl Drop for TelebotDashboard {
@@ -237,6 +243,7 @@ struct ProfileTileEvents {
 
 impl eframe::App for TelebotDashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_device_sync();
         self.activate_bound_profile();
         self.notify_macro_execution_change();
         self.handle_bind_capture(ctx);
@@ -319,19 +326,21 @@ impl TelebotDashboard {
     }
 
     fn render_macro_packs_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "MACRO PACK LIBRARY", "Import compatible .lua, .json or .amc files into the encrypted local vault.", 0.0, |ui, this| {
+        render_panel_card(ui, "MACRO PACK LIBRARY", "Import compatible .lua, .json or .amc files into the encrypted session vault.", 0.0, |ui, this| {
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("IMPORT FILE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Macro packs", &["lua", "json", "amc"]).pick_file() {
                         let result = MacroVault::import_file(path);
                         this.vault_status = if result.success { format!("Imported {} macro(s) into {}.", result.macros.len(), result.pack_name) } else { result.errors.join(" ") };
                         this.selected_pack = (!result.pack_name.is_empty()).then_some(result.pack_name);
+                        if result.success { this.mark_device_changed(); }
                     }
                 }
                 if ui.button(RichText::new("IMPORT FOLDER").size(11.0).color(ACCENT_BRIGHT)).clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                         let result = MacroVault::import_directory(path);
                         this.vault_status = if result.success { format!("Imported {} macro(s).", result.macros.len()) } else { result.errors.join(" ") };
+                        if result.success { this.mark_device_changed(); }
                     }
                 }
             });
@@ -349,7 +358,13 @@ impl TelebotDashboard {
                 let confirmation = this.pending_pack_delete.as_deref() == Some(pack.as_str());
                 if ui.button(RichText::new(if confirmation { "CONFIRM DELETE PACK" } else { "DELETE PACK" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
                     if confirmation {
-                        this.vault_status = match MacroVault::delete_pack(&pack) { Ok(files) => format!("Removed {} vault file(s).", files.len()), Err(error) => error };
+                        this.vault_status = match MacroVault::delete_pack(&pack) {
+                            Ok(files) => {
+                                this.mark_device_changed();
+                                format!("Removed {} vault file(s).", files.len())
+                            }
+                            Err(error) => error,
+                        };
                         this.selected_pack = None; this.pending_pack_delete = None;
                     } else { this.pending_pack_delete = Some(pack); this.vault_status = "Click DELETE PACK again to confirm.".to_string(); }
                 }
@@ -371,10 +386,28 @@ impl TelebotDashboard {
                 columns[1].horizontal(|ui| { ui.label("Sensitivity"); ui.add(egui::DragValue::new(&mut this.preset_draft.sensitivity).speed(0.01)); });
                 columns[1].horizontal(|ui| { ui.label("ADS"); ui.add(egui::DragValue::new(&mut this.preset_draft.ads_sensitivity).speed(0.01)); });
                 columns[1].horizontal(|ui| { ui.label("Delay (ms)"); ui.add(egui::DragValue::new(&mut this.preset_draft.delay_ms).range(1..=1000)); });
-                if columns[1].button(RichText::new("SAVE PRESET").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() { this.preset_status = match PresetStore::save(this.preset_draft.clone()) { Ok(()) => "Preset saved.".to_string(), Err(error) => error }; }
+                if columns[1].button(RichText::new("SAVE PRESET").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
+                    this.preset_status = match PresetStore::save(this.preset_draft.clone()) {
+                        Ok(()) => {
+                            this.mark_device_changed();
+                            "Preset saved.".to_string()
+                        }
+                        Err(error) => error,
+                    };
+                }
                 let confirm = this.pending_preset_delete.as_deref() == Some(this.preset_draft.name.as_str());
                 if columns[1].button(RichText::new(if confirm { "CONFIRM DELETE" } else { "DELETE PRESET" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
-                    if confirm { this.preset_status = match PresetStore::delete(&this.preset_draft.name) { Ok(true) => "Preset deleted.".to_string(), Ok(false) => "Preset was not found.".to_string(), Err(error) => error }; this.pending_preset_delete = None; }
+                    if confirm {
+                        this.preset_status = match PresetStore::delete(&this.preset_draft.name) {
+                            Ok(true) => {
+                                this.mark_device_changed();
+                                "Preset deleted.".to_string()
+                            }
+                            Ok(false) => "Preset was not found.".to_string(),
+                            Err(error) => error,
+                        };
+                        this.pending_preset_delete = None;
+                    }
                     else { this.pending_preset_delete = Some(this.preset_draft.name.clone()); this.preset_status = "Click DELETE PRESET again to confirm.".to_string(); }
                 }
             });
@@ -467,11 +500,13 @@ impl TelebotDashboard {
                 self.bus.lock().detach();
                 self.state.lock().is_attached = false;
                 self.log_status = "Device link disconnected.".to_string();
+                self.device_sync.on_disconnected();
             } else {
                 match self.bus.lock().attach(&current_port) {
                     Ok(message) => {
                         self.state.lock().is_attached = true;
                         self.log_status = message;
+                        self.device_sync.begin_connection_sync(self.bus.clone(), self.saved_control.clone());
                     }
                     Err(error) => self.log_status = format!("Connection failed: {error}"),
                 }
@@ -483,6 +518,7 @@ impl TelebotDashboard {
         ui.add_space(7.0);
         ui.label(RichText::new("CONNECTION STATUS").size(10.0).strong().color(MUTED));
         ui.label(RichText::new(&self.log_status).size(11.5).color(if connected { ACCENT_BRIGHT } else { MUTED }));
+        ui.label(RichText::new(self.device_sync.status()).size(9.5).color(MUTED));
     }
 
     fn render_profiles(&mut self, ui: &mut egui::Ui) {
@@ -934,6 +970,11 @@ impl TelebotDashboard {
 
     fn persist_control_state(&mut self) {
         self.saved_control.sanitize();
+        self.synchronize_control_runtime();
+        self.mark_device_changed();
+    }
+
+    fn synchronize_control_runtime(&mut self) {
         EventDispatcher::synchronize_profile_bindings(
             self.saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
         );
@@ -946,7 +987,55 @@ impl TelebotDashboard {
             },
             Some(self.sara_weapon.clone()),
         );
-        let _ = self.saved_control.save();
+    }
+
+    fn mark_device_changed(&mut self) {
+        self.device_sync.mark_changed(self.bus.lock().is_active());
+    }
+
+    fn poll_device_sync(&mut self) {
+        if let Some(result) = self.device_sync.poll() {
+            match result {
+                DeviceSyncResult::Restored(restored) => self.apply_device_restore(restored),
+                DeviceSyncResult::Uploaded { .. } => {}
+                DeviceSyncResult::Failed { error, .. } => {
+                    self.log_status = format!("Device state sync failed: {error}");
+                }
+            }
+        }
+        self.device_sync.begin_pending_export(
+            self.bus.clone(),
+            self.saved_control.clone(),
+            self.bus.lock().is_active(),
+        );
+    }
+
+    fn apply_device_restore(&mut self, restored: RestoredState) {
+        self.saved_control = restored.control_state;
+        self.sara = SaraScriptEngine::new();
+        self.sara_status = match restored.sara_path {
+            Some(path) => match self.sara.load_from_file(&path) {
+                Ok(message) => message,
+                Err(error) => {
+                    self.saved_control.sara_script_path = None;
+                    format!("Controller SARA script could not be loaded: {error}")
+                }
+            },
+            None => "Controller state restored without a SARA script.".to_string(),
+        };
+        self.sara_weapon = self
+            .saved_control
+            .selected_weapon
+            .clone()
+            .filter(|weapon| SaraScriptEngine::weapon_names().contains(&weapon.as_str()))
+            .unwrap_or_else(|| "AK47".to_string());
+        self.selected_pack = None;
+        self.pending_pack_delete = None;
+        self.pending_preset_delete = None;
+        self.binding_capture = None;
+        self.profile_drag = None;
+        self.synchronize_control_runtime();
+        self.binding_message = "Controller state restored".to_string();
     }
 
     fn render_controls(&mut self, ui: &mut egui::Ui) {

@@ -80,7 +80,6 @@ pub struct DeviceArchive {
 pub struct RestoredState {
     pub control_state: SavedControlState,
     pub sara_path: Option<PathBuf>,
-    pub presets: BTreeMap<String, MacroPreset>,
 }
 
 impl DeviceArchive {
@@ -132,7 +131,7 @@ impl DeviceArchive {
         let mut control_state = archive.control_state;
         control_state.sara_script_path = sara_path.as_ref().map(|path| path.display().to_string());
         PresetStore::replace(archive.presets.clone());
-        Ok(RestoredState { control_state, sara_path, presets: archive.presets })
+        Ok(RestoredState { control_state, sara_path })
     }
 }
 

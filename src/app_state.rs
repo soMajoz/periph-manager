@@ -128,10 +128,6 @@ impl SavedControlState {
         });
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        Ok(())
-    }
-
     pub fn runtime_root() -> std::path::PathBuf {
         crate::runtime_storage::root()
     }
