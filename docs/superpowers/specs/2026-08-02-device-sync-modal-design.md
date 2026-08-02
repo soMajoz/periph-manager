@@ -6,7 +6,9 @@ Connecting, restoring, and saving controller state hold the serial transport mut
 
 ## User Experience
 
-Starting a controller synchronization opens one centered, modal dialog over a dimmed dashboard. The dialog blocks dashboard actions but continues to repaint.
+Connecting to a controller, restoring its state, and importing a SARA Lua script each open one centered modal dialog over a dimmed dashboard. The dialog blocks dashboard actions but continues to repaint.
+
+Ordinary configuration changes, including binds, module options, sensitivity values, FOV, profile order, and presets, stay in the automatic non-blocking export queue. They never open the modal or disable the dashboard.
 
 The dialog contains:
 
@@ -23,11 +25,11 @@ The phases are `Checking controller`, `Restoring controller state`, `Preparing s
 
 `TelebotDashboard` owns a cached connection flag and never locks `SharedBus` while rendering or polling a scheduled export. It updates the flag only after a successful attach or a completed failure/disconnect result.
 
-`DeviceSyncController` owns an `Arc<Mutex<SyncProgress>>` shared with the worker. The worker updates the phase before each PM1 boundary and reports transferred/total bytes from the archive reader and writer. The dashboard takes a lock only on this small in-memory progress object, then renders a snapshot.
+`DeviceSyncController` owns an `Arc<Mutex<SyncProgress>>` shared with the worker. The worker updates the phase before each PM1 boundary and reports transferred/total bytes from the archive reader and writer. Only connection-triggered synchronization makes its modal active. The dashboard takes a lock only on this small in-memory progress object, then renders a snapshot.
 
 `BusInterface` adds progress-reporting variants for archive load and save. Existing public methods delegate to these variants with a no-op callback, preserving current behavior and tests.
 
-The modal opens whenever the synchronization controller is running. A successful result changes it to a brief success view and then closes it automatically. A failed result changes it to an error view with a `CLOSE` button. No dashboard input is accepted while it is open.
+SARA imports use a separate worker and the same modal treatment, with `Importing SARA Script`, success, and error states. A successful result changes either modal to a brief success view and then closes it automatically. A failed result changes it to an error view with a `CLOSE` button. No dashboard input is accepted while either modal is open.
 
 ## Verification
 

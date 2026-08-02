@@ -141,6 +141,7 @@ pub struct DeviceSyncController {
     status: String,
     progress: Arc<parking_lot::Mutex<SyncProgress>>,
     success_visible_until: Option<Instant>,
+    modal_active: bool,
 }
 
 impl Default for DeviceSyncController {
@@ -159,6 +160,7 @@ impl DeviceSyncController {
             status: "DEVICE STATE · TEMPORARY SESSION".to_string(),
             progress: Arc::new(parking_lot::Mutex::new(SyncProgress::idle())),
             success_visible_until: None,
+            modal_active: false,
         }
     }
 
@@ -171,12 +173,13 @@ impl DeviceSyncController {
     }
 
     pub fn blocks_interaction(&self) -> bool {
-        self.progress().blocks_interaction()
+        self.modal_active && self.progress().blocks_interaction()
     }
 
     pub fn close_error(&mut self) {
         if self.progress.lock().stage == SyncStage::Error {
             *self.progress.lock() = SyncProgress::idle();
+            self.modal_active = false;
         }
     }
 
@@ -202,6 +205,7 @@ impl DeviceSyncController {
         };
         *self.progress.lock() = SyncProgress::phase(SyncStage::Idle, self.status.clone());
         self.success_visible_until = None;
+        self.modal_active = false;
     }
 
     pub fn begin_connection_sync(&mut self, bus: SharedBus, control_state: SavedControlState) {
@@ -211,6 +215,7 @@ impl DeviceSyncController {
 
         self.running = true;
         self.pending_export_at = None;
+        self.modal_active = true;
         self.status = "DEVICE STATE · CHECKING CONTROLLER".to_string();
         *self.progress.lock() = SyncProgress::phase(SyncStage::Checking, "Checking controller state");
         let (sender, receiver) = mpsc::channel();
@@ -344,6 +349,7 @@ impl DeviceSyncController {
             if Instant::now() >= until {
                 self.success_visible_until = None;
                 *self.progress.lock() = SyncProgress::phase(SyncStage::Idle, self.status.clone());
+                self.modal_active = false;
             }
         }
         if self.running || !connected || !self.revisions.needs_upload() {

@@ -14,8 +14,10 @@ mod vector_profiles;
 
 use std::collections::BTreeMap;
 use std::env;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
 use parking_lot::Mutex;
@@ -23,7 +25,7 @@ use parking_lot::Mutex;
 use event_dispatcher::EventDispatcher;
 use app_state::{SavedControlState, WeaponSettings};
 use device_state::RestoredState;
-use device_sync::{DeviceSyncController, DeviceSyncResult};
+use device_sync::{DeviceSyncController, DeviceSyncResult, SyncProgress, SyncStage};
 use macro_vault::MacroVault;
 use port_bus::{BusInterface, SharedBus};
 use presets::{MacroPreset, PresetStore};
@@ -107,6 +109,7 @@ fn main() -> Result<(), eframe::Error> {
             Ok(Box::new(TelebotDashboard {
                 state,
                 bus,
+                connected: false,
                 detected_ports: BusInterface::scan_controllers(),
                 log_status: "Choose a port to connect your controller.".to_string(),
                 page: DashboardPage::Control,
@@ -132,6 +135,7 @@ fn main() -> Result<(), eframe::Error> {
                 rename_dialog_draft: String::new(),
                 rename_dialog_anchor: None,
                 device_sync: DeviceSyncController::new(),
+                sara_import: SaraImportModalState::Idle,
             }))
         }),
     )
@@ -175,6 +179,7 @@ fn setup_custom_styles(ctx: &egui::Context) {
 struct TelebotDashboard {
     state: SharedState,
     bus: SharedBus,
+    connected: bool,
     detected_ports: Vec<String>,
     log_status: String,
     page: DashboardPage,
@@ -200,6 +205,34 @@ struct TelebotDashboard {
     rename_dialog_draft: String,
     rename_dialog_anchor: Option<egui::Pos2>,
     device_sync: DeviceSyncController,
+    sara_import: SaraImportModalState,
+}
+
+enum SaraImportResult {
+    Loaded {
+        engine: SaraScriptEngine,
+        path: PathBuf,
+        message: String,
+    },
+    Failed(String),
+}
+
+enum SaraImportModalState {
+    Idle,
+    Importing {
+        receiver: Receiver<SaraImportResult>,
+    },
+    Success {
+        message: String,
+        visible_until: Instant,
+    },
+    Error(String),
+}
+
+impl SaraImportModalState {
+    fn blocks_dashboard(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
 }
 
 impl Drop for TelebotDashboard {
@@ -244,10 +277,12 @@ struct ProfileTileEvents {
 impl eframe::App for TelebotDashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_device_sync();
+        self.poll_sara_import();
         self.activate_bound_profile();
         self.notify_macro_execution_change();
         self.handle_bind_capture(ctx);
-        ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() { 16 } else { 60 }));
+        let blocking_modal_open = self.device_sync.blocks_interaction() || self.sara_import.blocks_dashboard();
+        ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() || blocking_modal_open { 16 } else { 60 }));
         egui::CentralPanel::default()
             .frame(Frame::default().fill(BACKGROUND).inner_margin(Margin {
                 left: CONTROL_FRAME_MARGIN,
@@ -256,6 +291,9 @@ impl eframe::App for TelebotDashboard {
                 bottom: CONTROL_FRAME_BOTTOM_MARGIN,
             }))
             .show(ctx, |ui| {
+                if blocking_modal_open {
+                    ui.disable();
+                }
                 self.render_header(ui);
                 ui.add_space(6.0);
                 self.render_navigation(ui);
@@ -290,6 +328,8 @@ impl eframe::App for TelebotDashboard {
                     Color32::from_rgb(76, 95, 124),
                 );
             });
+        self.render_device_sync_modal(ctx);
+        self.render_sara_import_modal(ctx);
     }
 }
 
@@ -419,10 +459,7 @@ impl TelebotDashboard {
         render_panel_card(ui, "SARA SCRIPT ENGINE", "Load a SARA Lua table and calculate the selected hardware sequence.", 0.0, |ui, this| {
             if ui.button(RichText::new("LOAD SARA .LUA FILE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("SARA scripts", &["lua"]).pick_file() {
-                    this.sara_status = match this.sara.load_from_file(&path) {
-                        Ok(message) => { this.saved_control.sara_script_path = Some(path.display().to_string()); this.persist_control_state(); message }
-                        Err(error) => error,
-                    };
+                    this.start_sara_import(path);
                 }
             }
             ui.add_space(7.0);
@@ -433,8 +470,58 @@ impl TelebotDashboard {
             ui.add_space(8.0); ui.label(RichText::new(&this.sara_status).size(11.0).color(MUTED));
         }, self);
     }
+
+    fn start_sara_import(&mut self, path: PathBuf) {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut engine = SaraScriptEngine::new();
+            let result = match engine.load_from_file(&path) {
+                Ok(message) => SaraImportResult::Loaded { engine, path, message },
+                Err(error) => SaraImportResult::Failed(error),
+            };
+            let _ = sender.send(result);
+        });
+        self.sara_status = "Importing SARA Lua script…".to_string();
+        self.sara_import = SaraImportModalState::Importing { receiver };
+    }
+
+    fn poll_sara_import(&mut self) {
+        let result = match &self.sara_import {
+            SaraImportModalState::Importing { receiver } => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(SaraImportResult::Failed(
+                    "SARA import worker stopped unexpectedly.".to_string(),
+                )),
+            },
+            _ => None,
+        };
+        if let Some(result) = result {
+            match result {
+                SaraImportResult::Loaded { engine, path, message } => {
+                    self.sara = engine;
+                    self.saved_control.sara_script_path = Some(path.display().to_string());
+                    self.persist_control_state();
+                    self.sara_status = message.clone();
+                    self.sara_import = SaraImportModalState::Success {
+                        message,
+                        visible_until: Instant::now() + Duration::from_millis(900),
+                    };
+                }
+                SaraImportResult::Failed(error) => {
+                    self.sara_status = error.clone();
+                    self.sara_import = SaraImportModalState::Error(error);
+                }
+            }
+        }
+        if let SaraImportModalState::Success { visible_until, .. } = &self.sara_import {
+            if Instant::now() >= *visible_until {
+                self.sara_import = SaraImportModalState::Idle;
+            }
+        }
+    }
+
     fn render_header(&self, ui: &mut egui::Ui) {
-        let connected = self.bus.lock().is_active();
         Frame::default()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0, BORDER))
@@ -455,8 +542,8 @@ impl TelebotDashboard {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         render_status_pill(
                             ui,
-                            if connected { "LINK ACTIVE" } else { "LINK OFFLINE" },
-                            connected,
+                            if self.connected { "LINK ACTIVE" } else { "LINK OFFLINE" },
+                            self.connected,
                         );
                     });
                 });
@@ -486,8 +573,7 @@ impl TelebotDashboard {
         self.state.lock().target_port = current_port.clone();
         ui.add_space(10.0);
 
-        let connected = self.bus.lock().is_active();
-        let button = if connected {
+        let button = if self.connected {
             egui::Button::new(RichText::new("DISCONNECT DEVICE").strong().size(12.0).color(TEXT))
                 .fill(Color32::from_rgb(65, 35, 46))
         } else {
@@ -496,15 +582,17 @@ impl TelebotDashboard {
         }.min_size(Vec2::new(ui.available_width(), 34.0));
 
         if ui.add(button).clicked() {
-            if connected {
+            if self.connected {
                 self.bus.lock().detach();
                 self.state.lock().is_attached = false;
+                self.connected = false;
                 self.log_status = "Device link disconnected.".to_string();
                 self.device_sync.on_disconnected();
             } else {
                 match self.bus.lock().attach(&current_port) {
                     Ok(message) => {
                         self.state.lock().is_attached = true;
+                        self.connected = true;
                         self.log_status = message;
                         self.device_sync.begin_connection_sync(self.bus.clone(), self.saved_control.clone());
                     }
@@ -517,8 +605,156 @@ impl TelebotDashboard {
         ui.separator();
         ui.add_space(7.0);
         ui.label(RichText::new("CONNECTION STATUS").size(10.0).strong().color(MUTED));
-        ui.label(RichText::new(&self.log_status).size(11.5).color(if connected { ACCENT_BRIGHT } else { MUTED }));
+        ui.label(RichText::new(&self.log_status).size(11.5).color(if self.connected { ACCENT_BRIGHT } else { MUTED }));
         ui.label(RichText::new(self.device_sync.status()).size(9.5).color(MUTED));
+    }
+
+    fn render_device_sync_modal(&mut self, ctx: &egui::Context) {
+        let progress = self.device_sync.progress();
+        if !self.device_sync.blocks_interaction() {
+            return;
+        }
+
+        let mut close_error = false;
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("device_sync_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen_rect.size());
+                let backdrop = ui.max_rect();
+                ui.painter().rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
+                ui.allocate_rect(backdrop, egui::Sense::click());
+
+                let modal_rect = egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, 164.0));
+                ui.allocate_ui_at_rect(modal_rect, |modal_ui| {
+                    Frame::default()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, sync_modal_accent(&progress)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(18.0, 16.0))
+                        .show(modal_ui, |modal_ui| {
+                            modal_ui.set_width(modal_rect.width() - 36.0);
+                            modal_ui.label(
+                                RichText::new(sync_modal_title(&progress))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(sync_modal_accent(&progress)),
+                            );
+                            modal_ui.add_space(6.0);
+                            modal_ui.label(RichText::new(sync_modal_message(&progress)).size(12.0).color(TEXT));
+                            modal_ui.add_space(13.0);
+                            let transfer_text = sync_modal_detail(&progress);
+                            let progress_value = progress.fraction().unwrap_or(0.2);
+                            modal_ui.add(
+                                egui::ProgressBar::new(progress_value)
+                                    .animate(progress.fraction().is_none())
+                                    .fill(sync_modal_accent(&progress))
+                                    .desired_height(10.0)
+                                    .text(RichText::new(transfer_text).size(10.0).color(TEXT)),
+                            );
+                            if progress.stage == SyncStage::Error {
+                                modal_ui.add_space(12.0);
+                                if modal_ui
+                                    .add_sized(
+                                        [modal_ui.available_width(), 28.0],
+                                        egui::Button::new(RichText::new("CLOSE").size(10.0).strong().color(ACCENT_BRIGHT)),
+                                    )
+                                    .clicked()
+                                {
+                                    close_error = true;
+                                }
+                            }
+                        });
+                });
+            });
+        if close_error {
+            self.device_sync.close_error();
+        }
+    }
+
+    fn render_sara_import_modal(&mut self, ctx: &egui::Context) {
+        let (title, message, progress_value, progress_text, error) = match &self.sara_import {
+            SaraImportModalState::Idle => return,
+            SaraImportModalState::Importing { .. } => (
+                "IMPORTING SARA SCRIPT",
+                "Reading and validating the Lua profile table.".to_string(),
+                0.2,
+                "PLEASE WAIT…",
+                false,
+            ),
+            SaraImportModalState::Success { message, .. } => (
+                "SARA SCRIPT IMPORTED",
+                message.clone(),
+                1.0,
+                "IMPORTED",
+                false,
+            ),
+            SaraImportModalState::Error(message) => (
+                "SARA IMPORT FAILED",
+                message.clone(),
+                1.0,
+                "IMPORT ERROR",
+                true,
+            ),
+        };
+        let accent = if error {
+            Color32::from_rgb(255, 140, 150)
+        } else if progress_value >= 1.0 {
+            Color32::from_rgb(74, 220, 156)
+        } else {
+            ACCENT_BRIGHT
+        };
+        let mut close_error = false;
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("sara_import_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen_rect.size());
+                let backdrop = ui.max_rect();
+                ui.painter().rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
+                ui.allocate_rect(backdrop, egui::Sense::click());
+                let modal_rect = egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, 164.0));
+                ui.allocate_ui_at_rect(modal_rect, |modal_ui| {
+                    Frame::default()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, accent))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(18.0, 16.0))
+                        .show(modal_ui, |modal_ui| {
+                            modal_ui.set_width(modal_rect.width() - 36.0);
+                            modal_ui.label(RichText::new(title).size(12.0).strong().color(accent));
+                            modal_ui.add_space(6.0);
+                            modal_ui.label(RichText::new(message).size(12.0).color(TEXT));
+                            modal_ui.add_space(13.0);
+                            modal_ui.add(
+                                egui::ProgressBar::new(progress_value)
+                                    .animate(progress_value < 1.0)
+                                    .fill(accent)
+                                    .desired_height(10.0)
+                                    .text(RichText::new(progress_text).size(10.0).color(TEXT)),
+                            );
+                            if error {
+                                modal_ui.add_space(12.0);
+                                if modal_ui
+                                    .add_sized(
+                                        [modal_ui.available_width(), 28.0],
+                                        egui::Button::new(RichText::new("CLOSE").size(10.0).strong().color(ACCENT_BRIGHT)),
+                                    )
+                                    .clicked()
+                                {
+                                    close_error = true;
+                                }
+                            }
+                        });
+                });
+            });
+        if close_error {
+            self.sara_import = SaraImportModalState::Idle;
+        }
     }
 
     fn render_profiles(&mut self, ui: &mut egui::Ui) {
@@ -990,7 +1226,7 @@ impl TelebotDashboard {
     }
 
     fn mark_device_changed(&mut self) {
-        self.device_sync.mark_changed(self.bus.lock().is_active());
+        self.device_sync.mark_changed(self.connected);
     }
 
     fn poll_device_sync(&mut self) {
@@ -1000,13 +1236,17 @@ impl TelebotDashboard {
                 DeviceSyncResult::Uploaded { .. } => {}
                 DeviceSyncResult::Failed { error, .. } => {
                     self.log_status = format!("Device state sync failed: {error}");
+                    if let Some(interface) = self.bus.try_lock() {
+                        self.connected = interface.is_active();
+                        self.state.lock().is_attached = self.connected;
+                    }
                 }
             }
         }
         self.device_sync.begin_pending_export(
             self.bus.clone(),
             self.saved_control.clone(),
-            self.bus.lock().is_active(),
+            self.connected,
         );
     }
 
@@ -1175,6 +1415,49 @@ fn render_bind_button(
     }
 
     response.on_hover_text("Click, then press any keyboard or mouse button")
+}
+
+fn sync_modal_title(progress: &SyncProgress) -> &'static str {
+    match progress.stage {
+        SyncStage::Checking => "CHECKING CONTROLLER",
+        SyncStage::Restoring => "RESTORING CONTROLLER STATE",
+        SyncStage::Preparing => "PREPARING CONTROLLER STATE",
+        SyncStage::Saving => "SAVING CONTROLLER STATE",
+        SyncStage::Restored => "CONTROLLER STATE RESTORED",
+        SyncStage::Saved => "CONTROLLER STATE SAVED",
+        SyncStage::Error => "CONTROLLER SYNC FAILED",
+        SyncStage::Idle => "DEVICE STATE",
+    }
+}
+
+fn sync_modal_message(progress: &SyncProgress) -> String {
+    if !progress.message.is_empty() {
+        return progress.message.clone();
+    }
+    match progress.stage {
+        SyncStage::Restoring => "Reading the saved archive from the controller.".to_string(),
+        SyncStage::Saving => "Writing the current session to the controller.".to_string(),
+        _ => "Synchronizing controller state.".to_string(),
+    }
+}
+
+fn sync_modal_detail(progress: &SyncProgress) -> String {
+    match progress.total_bytes {
+        Some(total_bytes) => format!("{} B / {} B", progress.completed_bytes, total_bytes),
+        None => match progress.stage {
+            SyncStage::Restored | SyncStage::Saved => "COMPLETE".to_string(),
+            SyncStage::Error => "CLOSE TO CONTINUE".to_string(),
+            _ => "Please wait…".to_string(),
+        },
+    }
+}
+
+fn sync_modal_accent(progress: &SyncProgress) -> Color32 {
+    match progress.stage {
+        SyncStage::Restored | SyncStage::Saved => Color32::from_rgb(74, 220, 156),
+        SyncStage::Error => Color32::from_rgb(255, 140, 150),
+        _ => ACCENT_BRIGHT,
+    }
 }
 
 fn render_profile_clear_bind_button(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
@@ -1432,8 +1715,10 @@ mod profile_grid_tests {
     use super::{
         capture_egui_keyboard_bind, egui_key_bind, profile_bind_width, profile_tile_content_height, profile_tile_layout,
         preview_profile_order, render_bind_button, render_profile_clear_bind_button, setup_custom_styles,
-        footer_label_position, footer_layout_height, PROFILE_BIND_HEIGHT, PROFILE_TILE_HEIGHT,
+        footer_label_position, footer_layout_height, sync_modal_detail, sync_modal_title, PROFILE_BIND_HEIGHT,
+        PROFILE_TILE_HEIGHT, SaraImportModalState,
     };
+    use crate::device_sync::{SyncProgress, SyncStage};
 
     #[test]
     fn dragging_a_profile_previews_a_shifted_row_major_order() {
@@ -1443,6 +1728,27 @@ mod profile_grid_tests {
             preview_profile_order(&profiles, Some(("AK47", 2))),
             vec!["LR300", "P250", "AK47", "M92"]
         );
+    }
+
+    #[test]
+    fn modal_copy_uses_the_restore_phase_and_byte_count() {
+        let progress = SyncProgress::transfer(SyncStage::Restoring, 180, 540);
+
+        assert_eq!(sync_modal_title(&progress), "RESTORING CONTROLLER STATE");
+        assert_eq!(sync_modal_detail(&progress), "180 B / 540 B");
+    }
+
+    #[test]
+    fn idle_progress_does_not_block_dashboard_interaction() {
+        assert!(!SyncProgress::idle().blocks_interaction());
+    }
+
+    #[test]
+    fn sara_import_modal_blocks_dashboard_while_importing_or_reporting_an_error() {
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        assert!(SaraImportModalState::Importing { receiver }.blocks_dashboard());
+        assert!(SaraImportModalState::Error("invalid SARA table".to_string()).blocks_dashboard());
+        assert!(!SaraImportModalState::Idle.blocks_dashboard());
     }
 
     #[test]
