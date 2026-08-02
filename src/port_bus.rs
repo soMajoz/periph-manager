@@ -38,6 +38,10 @@ pub fn check_capacity(bytes: u64, caps: DeviceCapabilities) -> Result<(), String
     Ok(())
 }
 
+fn clamp_transfer_progress(completed: usize, total: usize) -> (usize, usize) {
+    (completed.min(total), total)
+}
+
 pub struct BusInterface {
     active_stream: Option<Box<dyn SerialPort>>,
     device_path: String,
@@ -137,14 +141,26 @@ impl BusInterface {
     }
 
     pub fn save_device_archive(&mut self, bytes: &[u8]) -> Result<DeviceCapabilities, String> {
+        self.save_device_archive_with_progress(bytes, |_, _| {})
+    }
+
+    pub fn save_device_archive_with_progress<F: FnMut(usize, usize)>(
+        &mut self,
+        bytes: &[u8],
+        mut progress: F,
+    ) -> Result<DeviceCapabilities, String> {
         let capabilities = self.device_capabilities()?;
         check_capacity(bytes.len() as u64, capabilities)?;
         let checksum = crate::device_state::crc32(bytes);
         let ready = self.request_line(&format!("W {} {checksum}", bytes.len()))?;
         self.expect_prefix(&ready, "PM1 READY")?;
+        progress(0, bytes.len());
+        let mut completed_bytes = 0;
         for chunk in bytes.chunks(PM1_CHUNK_RAW_BYTES) {
             let accepted = self.request_line(&format!("D {}", BASE64_STANDARD.encode(chunk)))?;
             self.expect_prefix(&accepted, "PM1 NEXT")?;
+            completed_bytes += chunk.len();
+            progress(clamp_transfer_progress(completed_bytes, bytes.len()).0, bytes.len());
         }
         let completed = self.request_line("E")?;
         let expected = format!("PM1 SAVED {} {checksum}", bytes.len());
@@ -155,6 +171,13 @@ impl BusInterface {
     }
 
     pub fn load_device_archive(&mut self) -> Result<Option<Vec<u8>>, String> {
+        self.load_device_archive_with_progress(|_, _| {})
+    }
+
+    pub fn load_device_archive_with_progress<F: FnMut(usize, usize)>(
+        &mut self,
+        mut progress: F,
+    ) -> Result<Option<Vec<u8>>, String> {
         let header = self.request_line("G")?;
         if header == "PM1 EMPTY" {
             return Ok(None);
@@ -166,6 +189,7 @@ impl BusInterface {
         let expected_length: usize = values[2].parse().map_err(|_| "Invalid controller archive length.".to_string())?;
         let expected_crc: u32 = values[3].parse().map_err(|_| "Invalid controller archive checksum.".to_string())?;
         let mut bytes = Vec::with_capacity(expected_length);
+        progress(0, expected_length);
         loop {
             let line = self.read_response_line()?;
             if line == "PM1 END" { break; }
@@ -175,6 +199,7 @@ impl BusInterface {
                 return Err("Controller archive exceeds its announced length.".to_string());
             }
             bytes.extend_from_slice(&chunk);
+            progress(clamp_transfer_progress(bytes.len(), expected_length).0, expected_length);
         }
         if bytes.len() != expected_length {
             return Err(format!("Controller archive length mismatch: expected {expected_length}, received {}.", bytes.len()));
@@ -225,7 +250,7 @@ pub type SharedBus = Arc<Mutex<BusInterface>>;
 
 #[cfg(test)]
 mod tests {
-    use super::{check_capacity, parse_pm1_caps, DeviceCapabilities};
+    use super::{check_capacity, clamp_transfer_progress, parse_pm1_caps, DeviceCapabilities};
 
     #[test]
     fn capabilities_identify_an_empty_device() {
@@ -249,5 +274,10 @@ mod tests {
     fn malformed_capability_line_is_rejected() {
         assert!(parse_pm1_caps("PM1 CAPS 1 not-a-number 0 0").is_err());
         assert!(parse_pm1_caps("OK_SAKURA_V2").is_err());
+    }
+
+    #[test]
+    fn archive_progress_clamps_completed_bytes_to_the_announced_total() {
+        assert_eq!(clamp_transfer_progress(600, 540), (540, 540));
     }
 }

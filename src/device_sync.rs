@@ -224,43 +224,61 @@ impl DeviceSyncController {
                     Ok(capabilities) => match choose_connection_action(capabilities) {
                         ConnectionAction::Restore => {
                             *progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading saved controller state");
-                            match interface.load_device_archive() {
-                            Ok(Some(bytes)) => match DeviceArchive::restore_to_runtime(&bytes) {
-                                Ok(restored) => DeviceSyncResult::Restored(restored),
+                            let reading_progress = progress.clone();
+                            match interface.load_device_archive_with_progress(move |completed_bytes, total_bytes| {
+                                *reading_progress.lock() = SyncProgress::transfer(
+                                    SyncStage::Restoring,
+                                    completed_bytes,
+                                    total_bytes,
+                                );
+                            }) {
+                                Ok(Some(bytes)) => match DeviceArchive::restore_to_runtime(&bytes) {
+                                    Ok(restored) => DeviceSyncResult::Restored(restored),
+                                    Err(error) => DeviceSyncResult::Failed {
+                                        revision: None,
+                                        error: format!("Controller archive cannot be restored: {error}"),
+                                    },
+                                },
+                                Ok(None) => DeviceSyncResult::Failed {
+                                    revision: Some(revision),
+                                    error: "Controller state changed while it was being read.".to_string(),
+                                },
                                 Err(error) => DeviceSyncResult::Failed {
                                     revision: None,
-                                    error: format!("Controller archive cannot be restored: {error}"),
+                                    error,
                                 },
-                            },
-                            Ok(None) => DeviceSyncResult::Failed {
-                                revision: Some(revision),
-                                error: "Controller state changed while it was being read.".to_string(),
-                            },
-                            Err(error) => DeviceSyncResult::Failed {
-                                revision: None,
-                                error,
-                            },
                             }
                         }
                         ConnectionAction::FirstUpload => {
                             *progress.lock() = SyncProgress::phase(SyncStage::Preparing, "Preparing controller state archive");
                             match DeviceArchive::from_session(&control_state) {
-                            Ok(archive) => match interface.save_device_archive(&archive) {
-                                Ok(saved_capabilities) => DeviceSyncResult::Uploaded {
-                                    revision,
-                                    initial: true,
-                                    bytes: archive.len(),
-                                    free_bytes: saved_capabilities.free_bytes,
-                                },
+                                Ok(archive) => {
+                                    let archive_bytes = archive.len();
+                                    *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, archive_bytes);
+                                    let saving_progress = progress.clone();
+                                    match interface.save_device_archive_with_progress(&archive, move |completed_bytes, total_bytes| {
+                                        *saving_progress.lock() = SyncProgress::transfer(
+                                            SyncStage::Saving,
+                                            completed_bytes,
+                                            total_bytes,
+                                        );
+                                    }) {
+                                        Ok(saved_capabilities) => DeviceSyncResult::Uploaded {
+                                            revision,
+                                            initial: true,
+                                            bytes: archive_bytes,
+                                            free_bytes: saved_capabilities.free_bytes,
+                                        },
+                                        Err(error) => DeviceSyncResult::Failed {
+                                            revision: Some(revision),
+                                            error,
+                                        },
+                                    }
+                                }
                                 Err(error) => DeviceSyncResult::Failed {
                                     revision: Some(revision),
                                     error,
                                 },
-                            },
-                            Err(error) => DeviceSyncResult::Failed {
-                                revision: Some(revision),
-                                error,
-                            },
                             }
                         }
                     },
@@ -349,7 +367,14 @@ impl DeviceSyncController {
                 Ok(archive) => {
                     let bytes = archive.len();
                     *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, bytes);
-                    match bus.lock().save_device_archive(&archive) {
+                    let saving_progress = progress.clone();
+                    match bus.lock().save_device_archive_with_progress(&archive, move |completed_bytes, total_bytes| {
+                        *saving_progress.lock() = SyncProgress::transfer(
+                            SyncStage::Saving,
+                            completed_bytes,
+                            total_bytes,
+                        );
+                    }) {
                         Ok(capabilities) => DeviceSyncResult::Uploaded {
                             revision,
                             initial: false,
