@@ -1,0 +1,1901 @@
+mod cli_console;
+mod bot_service;
+mod app_state;
+mod event_dispatcher;
+mod macro_vault;
+mod port_bus;
+mod presets;
+mod sara_engine;
+mod status_hud;
+mod vector_profiles;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
+use parking_lot::Mutex;
+
+use event_dispatcher::EventDispatcher;
+use app_state::{SavedControlState, WeaponSettings};
+use macro_vault::MacroVault;
+use port_bus::{BusInterface, SharedBus};
+use presets::{MacroPreset, PresetStore};
+use sara_engine::{HumanizeMode, SaraOptions, SaraScriptEngine};
+use status_hud::NotificationDisplay;
+use vector_profiles::{ControllerConfig, SharedState};
+
+const BACKGROUND: Color32 = Color32::from_rgb(7, 11, 19);
+const SURFACE: Color32 = Color32::from_rgb(11, 18, 30);
+const SURFACE_RAISED: Color32 = Color32::from_rgb(16, 26, 42);
+const BORDER: Color32 = Color32::from_rgb(38, 65, 100);
+const MUTED: Color32 = Color32::from_rgb(126, 158, 207);
+const TEXT: Color32 = Color32::from_rgb(244, 248, 255);
+const ACCENT_BRIGHT: Color32 = Color32::from_rgb(78, 163, 255);
+const PROFILE_GRID_COLUMNS: usize = 4;
+const PROFILE_TILE_HEIGHT: f32 = 60.0;
+const PROFILE_TILE_GAP: f32 = 6.0;
+const PROFILE_BIND_CLEAR_WIDTH: f32 = 18.0;
+const PROFILE_BIND_GAP: f32 = 6.0;
+const PROFILE_TILE_VERTICAL_PADDING: f32 = 6.0;
+const PROFILE_TITLE_HEIGHT: f32 = 16.0;
+const PROFILE_TITLE_TO_BIND_GAP: f32 = 3.0;
+const PROFILE_BIND_HEIGHT: f32 = 22.0;
+const PROFILE_SCROLL_VIEWPORT_HEIGHT: f32 = 118.0;
+const EXTERNAL_SCROLLBAR_LEFT_INSET: f32 = 2.0;
+const EXTERNAL_SCROLLBAR_RIGHT_GUTTER: f32 = 13.0;
+const CONTROL_FRAME_MARGIN: f32 = 16.0;
+const CONTROL_FRAME_BOTTOM_MARGIN: f32 = 8.0;
+const FOOTER_CONTENT_HEIGHT: f32 = 18.0;
+
+fn main() -> Result<(), eframe::Error> {
+    let state: SharedState = Arc::new(Mutex::new(ControllerConfig::default()));
+    let bus: SharedBus = Arc::new(Mutex::new(BusInterface::create_instance()));
+
+    EventDispatcher::launch_engine(state.clone(), bus.clone());
+
+    let args: Vec<String> = env::args().collect();
+    if args.len() > 1 && cli_console::dispatch(&args[1..]) {
+        return Ok(());
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(Vec2::new(740.0, 1000.0))
+            .with_min_inner_size(Vec2::new(740.0, 1000.0))
+            .with_resizable(false)
+            .with_title("Peripheral Manager"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Peripheral Manager",
+        options,
+        Box::new(|cc| {
+            setup_custom_styles(&cc.egui_ctx);
+            let mut saved_control = SavedControlState::load();
+            let mut sara = SaraScriptEngine::new();
+            let sara_status = match saved_control.sara_script_path.as_deref() {
+                Some(path) => sara.load_from_file(path).unwrap_or_else(|error| {
+                    saved_control.sara_script_path = None;
+                    error
+                }),
+                None => "Import a SARA Lua script to populate the profile library.".to_string(),
+            };
+            let sara_weapon = saved_control.selected_weapon.clone().filter(|weapon| SaraScriptEngine::weapon_names().contains(&weapon.as_str())).unwrap_or_else(|| "AK47".to_string());
+            EventDispatcher::synchronize_profile_bindings(
+                saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
+            );
+            EventDispatcher::synchronize_runtime_controls(&saved_control.control);
+            let available_profiles = SaraScriptEngine::weapon_names();
+            EventDispatcher::synchronize_profile_catalog(
+                if sara.is_loaded() {
+                    saved_control.ordered_profiles(&available_profiles)
+                } else {
+                    Vec::new()
+                },
+                Some(sara_weapon.clone()),
+            );
+            Ok(Box::new(TelebotDashboard {
+                state,
+                bus,
+                detected_ports: BusInterface::scan_controllers(),
+                log_status: "Choose a port to connect your controller.".to_string(),
+                page: DashboardPage::Control,
+                vault_status: String::new(),
+                selected_pack: None,
+                pending_pack_delete: None,
+                preset_draft: MacroPreset::default(),
+                preset_status: String::new(),
+                pending_preset_delete: None,
+                sara,
+                sara_weapon,
+                sara_status,
+                saved_control,
+                binding_capture: None,
+                binding_message: String::new(),
+                profile_drag: None,
+                profile_tile_positions: BTreeMap::new(),
+                profile_scroll_offset: 0.0,
+                profile_scroll_drag_grab: None,
+                active_controls_scroll_offset: 0.0,
+                active_controls_scroll_drag_grab: None,
+                rename_dialog_profile: None,
+                rename_dialog_draft: String::new(),
+                rename_dialog_anchor: None,
+            }))
+        }),
+    )
+}
+
+fn setup_custom_styles(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+
+    style.visuals.dark_mode = true;
+    style.visuals.panel_fill = BACKGROUND;
+    style.visuals.window_fill = BACKGROUND;
+    style.visuals.faint_bg_color = SURFACE;
+    style.visuals.extreme_bg_color = BACKGROUND;
+    style.visuals.widgets.noninteractive.bg_fill = SURFACE;
+    style.visuals.widgets.noninteractive.weak_bg_fill = SURFACE;
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    style.visuals.widgets.inactive.bg_fill = SURFACE_RAISED;
+    style.visuals.widgets.inactive.weak_bg_fill = SURFACE_RAISED;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    style.visuals.widgets.inactive.rounding = Rounding::same(5.0);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(23, 40, 68);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(23, 40, 68);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+    style.visuals.widgets.hovered.rounding = Rounding::same(5.0);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(28, 58, 102);
+    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(28, 58, 102);
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+    style.visuals.widgets.active.rounding = Rounding::same(5.0);
+    style.visuals.selection.bg_fill = Color32::from_rgb(29, 72, 132);
+    style.visuals.selection.stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+    style.interaction.selectable_labels = false;
+
+    style.spacing.item_spacing = Vec2::new(8.0, 4.0);
+    style.spacing.button_padding = Vec2::new(10.0, 7.0);
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(23.0));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
+    ctx.set_style(style);
+}
+
+struct TelebotDashboard {
+    state: SharedState,
+    bus: SharedBus,
+    detected_ports: Vec<String>,
+    log_status: String,
+    page: DashboardPage,
+    vault_status: String,
+    selected_pack: Option<String>,
+    pending_pack_delete: Option<String>,
+    preset_draft: MacroPreset,
+    preset_status: String,
+    pending_preset_delete: Option<String>,
+    sara: SaraScriptEngine,
+    sara_weapon: String,
+    sara_status: String,
+    saved_control: SavedControlState,
+    binding_capture: Option<BindCaptureTarget>,
+    binding_message: String,
+    profile_drag: Option<ProfileDragState>,
+    profile_tile_positions: BTreeMap<String, egui::Pos2>,
+    profile_scroll_offset: f32,
+    profile_scroll_drag_grab: Option<f32>,
+    active_controls_scroll_offset: f32,
+    active_controls_scroll_drag_grab: Option<f32>,
+    rename_dialog_profile: Option<String>,
+    rename_dialog_draft: String,
+    rename_dialog_anchor: Option<egui::Pos2>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DashboardPage {
+    Control,
+    MacroPacks,
+    Presets,
+    Sara,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum BindCaptureTarget {
+    Profile(String),
+    Crouch,
+    ProfileCycle,
+    MacroToggle,
+    Ads,
+}
+
+#[derive(Clone)]
+struct ProfileDragState {
+    profile: String,
+    insertion_index: usize,
+    pointer_offset: Vec2,
+}
+
+#[derive(Default)]
+struct ProfileTileEvents {
+    select: bool,
+    rename: bool,
+    start_drag: bool,
+    begin_bind_capture: bool,
+    clear_bind: bool,
+}
+
+impl eframe::App for TelebotDashboard {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.activate_bound_profile();
+        self.notify_macro_execution_change();
+        self.handle_bind_capture(ctx);
+        ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() { 16 } else { 60 }));
+        egui::CentralPanel::default()
+            .frame(Frame::default().fill(BACKGROUND).inner_margin(Margin {
+                left: CONTROL_FRAME_MARGIN,
+                right: CONTROL_FRAME_MARGIN,
+                top: CONTROL_FRAME_MARGIN,
+                bottom: CONTROL_FRAME_BOTTOM_MARGIN,
+            }))
+            .show(ctx, |ui| {
+                self.render_header(ui);
+                ui.add_space(6.0);
+                self.render_navigation(ui);
+                ui.add_space(8.0);
+                let footer_height = footer_layout_height(CONTROL_FRAME_BOTTOM_MARGIN);
+                let content_height = (ui.available_height() - footer_height - 2.0).max(0.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), content_height),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| match self.page {
+                        DashboardPage::Control => self.render_control_page(ui),
+                        page => {
+                            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match page {
+                                DashboardPage::MacroPacks => self.render_macro_packs_page(ui),
+                                DashboardPage::Presets => self.render_presets_page(ui),
+                                DashboardPage::Sara => self.render_sara_page(ui),
+                                DashboardPage::Control => unreachable!(),
+                            });
+                        }
+                    },
+                );
+                ui.add_space(2.0);
+                let (footer_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), footer_height),
+                    egui::Sense::hover(),
+                );
+                ui.painter().text(
+                    footer_label_position(footer_rect),
+                    egui::Align2::CENTER_CENTER,
+                    "PERIPHERAL MANAGER  /  DEVICE CONTROL PANEL",
+                    FontId::proportional(10.0),
+                    Color32::from_rgb(76, 95, 124),
+                );
+            });
+    }
+}
+
+impl TelebotDashboard {
+    fn render_navigation(&mut self, ui: &mut egui::Ui) {
+        ui.columns(4, |columns| {
+            for (index, (page, label)) in [
+                (DashboardPage::Control, "CONTROL"),
+                (DashboardPage::MacroPacks, "MACRO PACKS"),
+                (DashboardPage::Presets, "PRESETS"),
+                (DashboardPage::Sara, "SARA SCRIPTS"),
+            ].into_iter().enumerate() {
+                let selected = self.page == page;
+                let button = egui::Button::new(RichText::new(label).size(10.0).strong().color(if selected { TEXT } else { MUTED }))
+                    .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
+                    .min_size(Vec2::new(columns[index].available_width(), 28.0));
+                if columns[index].add(button).clicked() { self.page = page; }
+            }
+        });
+    }
+
+    fn render_control_page(&mut self, ui: &mut egui::Ui) {
+        ui.columns(2, |columns| {
+            render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 168.0, |ui, this| this.render_connection(ui), self);
+            render_panel_card(&mut columns[1], "MACRO SETTINGS", "Global sensitivity values for the active SARA engine.", 168.0, |ui, this| this.render_macro_settings(ui), self);
+        });
+        ui.add_space(8.0);
+        render_panel_card(ui, "PROFILE LIBRARY", "Choose the active controller profile.", 156.0, |ui, this| this.render_profiles(ui), self);
+        ui.add_space(8.0);
+        ui.columns(2, |columns| {
+            render_fill_panel_card(&mut columns[0], "ACTIVE PROFILE MODULES", "Modules are saved independently for each weapon.", 156.0, |ui, this| this.render_weapon_modules(ui), self);
+            render_fill_panel_card(&mut columns[1], "ACTIVE CONTROLS", "Global behavior and input bindings.", 156.0, |ui, this| this.render_controls(ui), self);
+        });
+    }
+
+    fn render_macro_packs_page(&mut self, ui: &mut egui::Ui) {
+        render_panel_card(ui, "MACRO PACK LIBRARY", "Import compatible .lua, .json or .amc files into the encrypted local vault.", 0.0, |ui, this| {
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("IMPORT FILE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Macro packs", &["lua", "json", "amc"]).pick_file() {
+                        let result = MacroVault::import_file(path);
+                        this.vault_status = if result.success { format!("Imported {} macro(s) into {}.", result.macros.len(), result.pack_name) } else { result.errors.join(" ") };
+                        this.selected_pack = (!result.pack_name.is_empty()).then_some(result.pack_name);
+                    }
+                }
+                if ui.button(RichText::new("IMPORT FOLDER").size(11.0).color(ACCENT_BRIGHT)).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        let result = MacroVault::import_directory(path);
+                        this.vault_status = if result.success { format!("Imported {} macro(s).", result.macros.len()) } else { result.errors.join(" ") };
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            let packs = MacroVault::list_packs();
+            if packs.is_empty() { ui.label(RichText::new("No macro packs have been imported yet.").color(MUTED)); }
+            for pack in packs {
+                let selected = this.selected_pack.as_deref() == Some(pack.as_str());
+                if ui.selectable_label(selected, RichText::new(&pack).color(if selected { TEXT } else { ACCENT_BRIGHT })).clicked() { this.selected_pack = Some(pack); }
+            }
+            if let Some(pack) = this.selected_pack.clone() {
+                ui.add_space(8.0); ui.separator(); ui.add_space(5.0);
+                ui.label(RichText::new(format!("MACROS IN {pack}")).size(10.0).strong().color(MUTED));
+                for macro_name in MacroVault::list_macros(&pack) { ui.label(RichText::new(macro_name).color(TEXT)); }
+                let confirmation = this.pending_pack_delete.as_deref() == Some(pack.as_str());
+                if ui.button(RichText::new(if confirmation { "CONFIRM DELETE PACK" } else { "DELETE PACK" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
+                    if confirmation {
+                        this.vault_status = match MacroVault::delete_pack(&pack) { Ok(files) => format!("Removed {} vault file(s).", files.len()), Err(error) => error };
+                        this.selected_pack = None; this.pending_pack_delete = None;
+                    } else { this.pending_pack_delete = Some(pack); this.vault_status = "Click DELETE PACK again to confirm.".to_string(); }
+                }
+            }
+            if !this.vault_status.is_empty() { ui.add_space(7.0); ui.label(RichText::new(&this.vault_status).size(11.0).color(MUTED)); }
+        }, self);
+    }
+
+    fn render_presets_page(&mut self, ui: &mut egui::Ui) {
+        render_panel_card(ui, "SAVED PRESETS", "Save and reuse macro settings and mouse bindings.", 0.0, |ui, this| {
+            ui.columns(2, |columns| {
+                columns[0].label(RichText::new("AVAILABLE PRESETS").size(10.0).strong().color(MUTED));
+                for name in PresetStore::list().into_keys() {
+                    if columns[0].button(&name).clicked() { if let Some(preset) = PresetStore::get(&name) { this.preset_draft = preset; this.preset_status = format!("Loaded {name}."); } }
+                }
+                columns[1].label(RichText::new("PRESET DETAILS").size(10.0).strong().color(MUTED));
+                columns[1].horizontal(|ui| { ui.label("Name"); ui.text_edit_singleline(&mut this.preset_draft.name); });
+                columns[1].horizontal(|ui| { ui.label("Macro"); ui.text_edit_singleline(&mut this.preset_draft.macro_name); });
+                columns[1].horizontal(|ui| { ui.label("Sensitivity"); ui.add(egui::DragValue::new(&mut this.preset_draft.sensitivity).speed(0.01)); });
+                columns[1].horizontal(|ui| { ui.label("ADS"); ui.add(egui::DragValue::new(&mut this.preset_draft.ads_sensitivity).speed(0.01)); });
+                columns[1].horizontal(|ui| { ui.label("Delay (ms)"); ui.add(egui::DragValue::new(&mut this.preset_draft.delay_ms).range(1..=1000)); });
+                if columns[1].button(RichText::new("SAVE PRESET").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() { this.preset_status = match PresetStore::save(this.preset_draft.clone()) { Ok(()) => "Preset saved.".to_string(), Err(error) => error }; }
+                let confirm = this.pending_preset_delete.as_deref() == Some(this.preset_draft.name.as_str());
+                if columns[1].button(RichText::new(if confirm { "CONFIRM DELETE" } else { "DELETE PRESET" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
+                    if confirm { this.preset_status = match PresetStore::delete(&this.preset_draft.name) { Ok(true) => "Preset deleted.".to_string(), Ok(false) => "Preset was not found.".to_string(), Err(error) => error }; this.pending_preset_delete = None; }
+                    else { this.pending_preset_delete = Some(this.preset_draft.name.clone()); this.preset_status = "Click DELETE PRESET again to confirm.".to_string(); }
+                }
+            });
+            if !this.preset_status.is_empty() { ui.add_space(8.0); ui.label(RichText::new(&this.preset_status).size(11.0).color(MUTED)); }
+        }, self);
+    }
+
+    fn render_sara_page(&mut self, ui: &mut egui::Ui) {
+        render_panel_card(ui, "SARA SCRIPT ENGINE", "Load a SARA Lua table and calculate the selected hardware sequence.", 0.0, |ui, this| {
+            if ui.button(RichText::new("LOAD SARA .LUA FILE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("SARA scripts", &["lua"]).pick_file() {
+                    this.sara_status = match this.sara.load_from_file(&path) {
+                        Ok(message) => { this.saved_control.sara_script_path = Some(path.display().to_string()); this.persist_control_state(); message }
+                        Err(error) => error,
+                    };
+                }
+            }
+            ui.add_space(7.0);
+            egui::ComboBox::from_id_source("sara_weapon").selected_text(&this.sara_weapon).show_ui(ui, |ui| {
+                for weapon in SaraScriptEngine::weapon_names() { ui.selectable_value(&mut this.sara_weapon, weapon.to_string(), weapon); }
+            });
+            if ui.button(RichText::new("CALCULATE SEQUENCE").size(11.0).color(ACCENT_BRIGHT)).clicked() { this.sara_status = this.sara.summary(&this.sara_weapon, &this.active_sara_options()); }
+            ui.add_space(8.0); ui.label(RichText::new(&this.sara_status).size(11.0).color(MUTED));
+        }, self);
+    }
+    fn render_header(&self, ui: &mut egui::Ui) {
+        let connected = self.bus.lock().is_active();
+        Frame::default()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .rounding(Rounding::same(7.0))
+            .inner_margin(Margin::symmetric(15.0, 13.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("PERIPH MANAGER")
+                            .size(22.0)
+                            .strong()
+                            .color(TEXT));
+                        ui.label(RichText::new("DEVICE CONTROL PANEL")
+                            .size(10.0)
+                            .strong()
+                            .color(ACCENT_BRIGHT));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        render_status_pill(
+                            ui,
+                            if connected { "LINK ACTIVE" } else { "LINK OFFLINE" },
+                            connected,
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_connection(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("SERIAL INTERFACE").size(10.0).strong().color(MUTED));
+        ui.add_space(2.0);
+
+        let mut current_port = self.state.lock().target_port.clone();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_source("com_dropdown")
+                .selected_text(RichText::new(&current_port).color(TEXT))
+                .width(155.0)
+                .show_ui(ui, |ui| {
+                    for port in &self.detected_ports {
+                        ui.selectable_value(&mut current_port, port.clone(), port);
+                    }
+                });
+
+            if ui.button(RichText::new("RESCAN").size(11.0).color(ACCENT_BRIGHT)).clicked() {
+                self.detected_ports = BusInterface::scan_controllers();
+            }
+        });
+
+        self.state.lock().target_port = current_port.clone();
+        ui.add_space(10.0);
+
+        let connected = self.bus.lock().is_active();
+        let button = if connected {
+            egui::Button::new(RichText::new("DISCONNECT DEVICE").strong().size(12.0).color(TEXT))
+                .fill(Color32::from_rgb(65, 35, 46))
+        } else {
+            egui::Button::new(RichText::new("CONNECT DEVICE").strong().size(12.0).color(Color32::from_rgb(7, 24, 18)))
+                .fill(Color32::from_rgb(50, 190, 144))
+        }.min_size(Vec2::new(ui.available_width(), 34.0));
+
+        if ui.add(button).clicked() {
+            if connected {
+                self.bus.lock().detach();
+                self.state.lock().is_attached = false;
+                self.log_status = "Device link disconnected.".to_string();
+            } else {
+                match self.bus.lock().attach(&current_port) {
+                    Ok(message) => {
+                        self.state.lock().is_attached = true;
+                        self.log_status = message;
+                    }
+                    Err(error) => self.log_status = format!("Connection failed: {error}"),
+                }
+            }
+        }
+
+        ui.add_space(11.0);
+        ui.separator();
+        ui.add_space(7.0);
+        ui.label(RichText::new("CONNECTION STATUS").size(10.0).strong().color(MUTED));
+        ui.label(RichText::new(&self.log_status).size(11.5).color(if connected { ACCENT_BRIGHT } else { MUTED }));
+    }
+
+    fn render_profiles(&mut self, ui: &mut egui::Ui) {
+        if self.sara.is_loaded() {
+            self.render_sara_profiles(ui);
+            return;
+        }
+        ui.add_space(18.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("NO SARA PROFILE LIBRARY").size(11.0).strong().color(MUTED));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Import a SARA Lua script to populate this list.").size(11.0).color(MUTED));
+            ui.add_space(10.0);
+            if ui.button(RichText::new("OPEN SARA SCRIPTS").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() { self.page = DashboardPage::Sara; }
+        });
+    }
+
+    fn render_sara_profiles(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("IMPORTED SARA PROFILES").size(10.0).strong().color(ACCENT_BRIGHT));
+        ui.add_space(4.0);
+        let profile_hint = if self.binding_message.is_empty() {
+            "All profiles from the loaded SARA script are available below."
+        } else {
+            self.binding_message.as_str()
+        };
+        ui.label(
+            RichText::new(profile_hint)
+                .size(10.5)
+                .color(if self.binding_message.is_empty() { MUTED } else { ACCENT_BRIGHT }),
+        );
+        ui.add_space(5.0);
+
+        let available_weapons = SaraScriptEngine::weapon_names();
+        let weapons = self.saved_control.ordered_profiles(&available_weapons);
+        self.profile_tile_positions.retain(|profile, _| weapons.contains(profile));
+        let mut selected_profile = None;
+        let pointer_released = ui.input(|input| input.pointer.any_released());
+        let mut profile_tile_width = None;
+        let row_count = (weapons.len() + PROFILE_GRID_COLUMNS - 1) / PROFILE_GRID_COLUMNS;
+        let grid_height = if row_count == 0 {
+            0.0
+        } else {
+            row_count as f32 * PROFILE_TILE_HEIGHT
+                + row_count.saturating_sub(1) as f32 * PROFILE_TILE_GAP
+        };
+        let max_scroll_offset = (grid_height - PROFILE_SCROLL_VIEWPORT_HEIGHT).max(0.0);
+        self.profile_scroll_offset = self.profile_scroll_offset.clamp(0.0, max_scroll_offset);
+        let scroll_output = egui::ScrollArea::vertical()
+                .id_source("profile_library_scroll")
+                .max_height(PROFILE_SCROLL_VIEWPORT_HEIGHT)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .enable_scrolling(false)
+                .vertical_scroll_offset(self.profile_scroll_offset)
+                .show(ui, |grid_ui| {
+                let grid_width = grid_ui.available_width();
+                let tile_width = ((grid_width - PROFILE_TILE_GAP * (PROFILE_GRID_COLUMNS - 1) as f32)
+                    / PROFILE_GRID_COLUMNS as f32)
+                    .max(0.0);
+                profile_tile_width = Some(tile_width);
+                let (grid_rect, _) = grid_ui.allocate_exact_size(
+                    Vec2::new(grid_width, grid_height),
+                    egui::Sense::hover(),
+                );
+
+                if let Some(drag) = self.profile_drag.as_mut() {
+                    if let Some(pointer) = grid_ui.input(|input| input.pointer.hover_pos()) {
+                        drag.insertion_index = profile_grid_insertion_index(
+                            grid_rect,
+                            tile_width,
+                            pointer,
+                            weapons.len(),
+                        );
+                    }
+                    grid_ui.ctx().request_repaint();
+                }
+
+                let drag_snapshot = self.profile_drag.clone();
+                let preview_order = preview_profile_order(
+                    &weapons,
+                    drag_snapshot
+                        .as_ref()
+                        .map(|drag| (drag.profile.as_str(), drag.insertion_index)),
+                );
+
+                for (index, weapon) in preview_order.iter().enumerate() {
+                    let target_rect = profile_grid_slot_rect(grid_rect, tile_width, index);
+                    let is_dragged = drag_snapshot
+                        .as_ref()
+                        .is_some_and(|drag| drag.profile == *weapon);
+                    if is_dragged {
+                        let intensity = grid_ui.ctx().animate_bool_with_time(
+                            egui::Id::new(("profile_drop_slot", weapon)),
+                            true,
+                            0.12,
+                        );
+                        grid_ui.painter().rect_filled(
+                            target_rect,
+                            Rounding::same(5.0),
+                            Color32::from_rgba_unmultiplied(29, 83, 143, (42.0 + intensity * 42.0) as u8),
+                        );
+                        grid_ui.painter().rect_stroke(
+                            target_rect,
+                            Rounding::same(5.0),
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(78, 163, 255, 180)),
+                        );
+                        continue;
+                    }
+
+                    let visual_min = if drag_snapshot.is_some() {
+                        let previous = self
+                            .profile_tile_positions
+                            .get(weapon)
+                            .copied()
+                            .unwrap_or(target_rect.min);
+                        let visual_min = previous + (target_rect.min - previous) * 0.34;
+                        if (target_rect.min - visual_min).length_sq() > 0.04 {
+                            grid_ui.ctx().request_repaint();
+                        }
+                        self.profile_tile_positions.insert(weapon.clone(), visual_min);
+                        visual_min
+                    } else {
+                        self.profile_tile_positions.insert(weapon.clone(), target_rect.min);
+                        target_rect.min
+                    };
+                    let visual_rect = egui::Rect::from_min_size(visual_min, target_rect.size());
+                    let selected = self.sara_weapon == *weapon;
+                    let binding = self
+                        .saved_control
+                        .weapons
+                        .get(weapon)
+                        .cloned()
+                        .unwrap_or_default()
+                        .activation_bind;
+                    let display_name = self.saved_control.profile_label(weapon).to_string();
+                    let capturing = matches!(self.binding_capture.as_ref(), Some(BindCaptureTarget::Profile(profile)) if profile == weapon);
+                    let events = grid_ui
+                        .allocate_ui_at_rect(visual_rect, |tile_ui| {
+                            render_profile_tile(
+                                tile_ui,
+                                weapon,
+                                &display_name,
+                                &binding,
+                                selected,
+                                capturing,
+                            )
+                        })
+                        .inner;
+
+                    if events.begin_bind_capture {
+                        self.start_bind_capture(BindCaptureTarget::Profile(weapon.clone()));
+                    } else if events.clear_bind {
+                        let _ = self.saved_control.assign_bind(weapon, "Unbound");
+                        self.persist_control_state();
+                        self.binding_message = format!("{weapon}: unbound");
+                    } else {
+                        if events.rename {
+                            self.rename_dialog_profile = Some(weapon.clone());
+                            self.rename_dialog_draft = self.saved_control.profile_label(weapon).to_string();
+                            self.rename_dialog_anchor = Some(visual_rect.min);
+                        }
+                        if events.select {
+                            selected_profile = Some(weapon.clone());
+                        }
+                        if events.start_drag && self.profile_drag.is_none() {
+                            let pointer_offset = grid_ui
+                                .input(|input| input.pointer.hover_pos())
+                                .map(|pointer| pointer - visual_rect.min)
+                                .unwrap_or(Vec2::new(12.0, 12.0));
+                            self.profile_drag = Some(ProfileDragState {
+                                profile: weapon.clone(),
+                                insertion_index: index,
+                                pointer_offset,
+                            });
+                            grid_ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            });
+        self.render_profile_library_scrollbar(ui, scroll_output.inner_rect, grid_height);
+
+        if !pointer_released {
+            if let (Some(drag), Some(tile_width), Some(pointer)) = (
+                self.profile_drag.clone(),
+                profile_tile_width,
+                ui.ctx().pointer_hover_pos(),
+            ) {
+                let display_name = self.saved_control.profile_label(&drag.profile).to_string();
+                let binding = self
+                    .saved_control
+                    .weapons
+                    .get(&drag.profile)
+                    .cloned()
+                    .unwrap_or_default()
+                    .activation_bind;
+                egui::Area::new(egui::Id::new(("profile_drag_preview", drag.profile.as_str())))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pointer - drag.pointer_offset)
+                    .interactable(false)
+                    .show(ui.ctx(), |drag_ui| {
+                        render_profile_drag_preview(drag_ui, tile_width, &display_name, &binding);
+                    });
+            }
+        }
+
+        if pointer_released {
+            if let Some(drag) = self.profile_drag.take() {
+                self.saved_control.profile_order = preview_profile_order(
+                    &weapons,
+                    Some((drag.profile.as_str(), drag.insertion_index)),
+                );
+                self.persist_control_state();
+                self.binding_message = format!("{} moved in the profile cycle", drag.profile);
+            }
+        }
+        if let Some(profile) = selected_profile {
+            self.select_sara_profile(&profile);
+        }
+        self.render_rename_profile_dialog(ui.ctx());
+    }
+
+    fn render_profile_library_scrollbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport_rect: egui::Rect,
+        content_height: f32,
+    ) {
+        render_external_scrollbar(
+            ui,
+            viewport_rect,
+            content_height,
+            &mut self.profile_scroll_offset,
+            &mut self.profile_scroll_drag_grab,
+            egui::Id::new("profile_library_external_scrollbar"),
+        );
+    }
+
+    fn render_rename_profile_dialog(&mut self, ctx: &egui::Context) {
+        let Some(profile) = self.rename_dialog_profile.clone() else { return; };
+        let mut save = false;
+        let mut cancel = false;
+        let anchor = self.rename_dialog_anchor.unwrap_or(egui::pos2(24.0, 24.0));
+        egui::Area::new(egui::Id::new("rename_profile_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |area_ui| {
+                Frame::default()
+                    .fill(Color32::from_rgb(14, 28, 47))
+                    .stroke(Stroke::new(1.0, ACCENT_BRIGHT))
+                    .rounding(Rounding::same(5.0))
+                    .inner_margin(Margin::same(8.0))
+                    .show(area_ui, |popup_ui| {
+                        popup_ui.set_width(144.0);
+                        popup_ui.label(RichText::new("RENAME PROFILE").size(10.0).strong().color(ACCENT_BRIGHT));
+                        popup_ui.add_space(5.0);
+                        let edit_response = popup_ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_dialog_draft)
+                                .desired_width(popup_ui.available_width()),
+                        );
+                        if edit_response.lost_focus() && popup_ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                            save = true;
+                        }
+                        popup_ui.add_space(7.0);
+                        popup_ui.horizontal(|button_ui| {
+                            if button_ui
+                                .add(egui::Button::new(RichText::new("SAVE").size(10.0).strong().color(ACCENT_BRIGHT)))
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                            if button_ui
+                                .add(egui::Button::new(RichText::new("CANCEL").size(10.0).color(MUTED)))
+                                .clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+        if save {
+            self.saved_control.rename_profile(&profile, &self.rename_dialog_draft);
+            self.persist_control_state();
+            self.binding_message = format!("{profile} renamed");
+        }
+        if save || cancel || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.rename_dialog_profile = None;
+            self.rename_dialog_draft.clear();
+            self.rename_dialog_anchor = None;
+        }
+    }
+
+    fn handle_bind_capture(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.binding_capture.clone() else { return; };
+        let captured = EventDispatcher::take_captured_bind().or_else(|| capture_egui_keyboard_bind(ctx));
+        let Some(bind) = captured else { return; };
+        self.binding_capture = None;
+        ctx.request_repaint();
+        let bind = if matches!(bind.as_str(), "__clear__" | "__cancel__") {
+            "Unbound".to_string()
+        } else {
+            bind
+        };
+        match target {
+            BindCaptureTarget::Profile(weapon) => match self.saved_control.assign_bind(&weapon, &bind) {
+                Ok(()) => {
+                    EventDispatcher::synchronize_profile_bindings(
+                        self.saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
+                    );
+                    self.persist_control_state();
+                    self.binding_message = format!("{weapon}: {bind}");
+                }
+                Err(error) => self.binding_message = error,
+            },
+            BindCaptureTarget::Crouch => {
+                self.saved_control.set_crouch_bind(&bind);
+                self.persist_control_state();
+                self.binding_message = format!("Crouch: {bind}");
+            },
+            BindCaptureTarget::ProfileCycle => {
+                self.saved_control.control.profile_cycle_bind = bind.clone();
+                self.persist_control_state();
+                self.binding_message = format!("Profile cycle: {bind} + wheel");
+            },
+            BindCaptureTarget::MacroToggle => {
+                self.saved_control.control.macro_toggle_bind = bind.clone();
+                self.persist_control_state();
+                self.binding_message = format!("Macro pause: {bind}");
+            },
+            BindCaptureTarget::Ads => {
+                self.saved_control.control.ads_bind = bind.clone();
+                self.persist_control_state();
+                self.binding_message = format!("Aim bind: {bind}");
+            },
+        }
+    }
+
+    fn render_weapon_modules(&mut self, ui: &mut egui::Ui) {
+        if !self.sara.is_loaded() { ui.label(RichText::new("Select a SARA script and profile to configure modules.").size(11.0).color(MUTED)); return; }
+        let Some(availability) = SaraScriptEngine::module_availability(&self.sara_weapon) else { return; };
+        ui.label(RichText::new(&self.sara_weapon).size(15.0).strong().color(TEXT));
+        ui.add_space(5.0);
+        let mut changed = false;
+        {
+            let settings = self.saved_control.weapons.entry(self.sara_weapon.clone()).or_insert_with(WeaponSettings::default);
+            if !availability.sights.contains(&settings.sight.as_str()) {
+                settings.sight = "None".to_string();
+                changed = true;
+            }
+            if !availability.silencer && settings.silencer {
+                settings.silencer = false;
+                changed = true;
+            }
+            if !availability.muzzle_boost && settings.muzzle_boost {
+                settings.muzzle_boost = false;
+                changed = true;
+            }
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Sight").size(13.5).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed |= egui::ComboBox::from_id_source("active_weapon_sight")
+                        .width(128.0)
+                        .selected_text(&settings.sight)
+                        .show_ui(ui, |ui| {
+                            for sight in &availability.sights {
+                                ui.selectable_value(&mut settings.sight, sight.to_string(), *sight);
+                            }
+                        })
+                        .response
+                        .changed();
+                });
+            });
+            if availability.silencer {
+                changed |= ui.checkbox(&mut settings.silencer, RichText::new("Silencer").size(13.5).strong().color(TEXT)).changed();
+            }
+            if availability.muzzle_boost {
+                changed |= ui.checkbox(&mut settings.muzzle_boost, RichText::new("Muzzle boost").size(13.5).strong().color(TEXT)).changed();
+            }
+        }
+        if changed {
+            self.sara_status = self.sara.summary(&self.sara_weapon, &self.active_sara_options());
+            self.persist_control_state();
+        }
+    }
+
+    fn render_macro_settings(&mut self, ui: &mut egui::Ui) {
+        let mut control = self.saved_control.control.clone();
+        let mut changed = false;
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Sensitivity").size(13.5).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed |= ui.add_sized([80.0, 32.0], egui::DragValue::new(&mut control.sensitivity).range(0.01..=5.0).speed(0.01)).changed();
+                });
+        });
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("ADS Sensitivity").size(13.5).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed |= ui.add_sized([80.0, 32.0], egui::DragValue::new(&mut control.ads_sensitivity).range(0.01..=5.0).speed(0.01)).changed();
+                });
+        });
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Field of View").size(13.5).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed |= ui.add_sized([80.0, 32.0], egui::DragValue::new(&mut control.fov).range(1.0..=90.0).speed(1.0)).changed();
+                });
+        });
+        if changed {
+            self.saved_control.control = control;
+            self.persist_control_state();
+        }
+    }
+
+    fn activate_bound_profile(&mut self) {
+        let Some(weapon) = EventDispatcher::take_activated_profile() else { return; };
+        if !SaraScriptEngine::weapon_names().contains(&weapon.as_str()) { return; }
+        self.sara_weapon = weapon.clone();
+        self.saved_control.selected_weapon = Some(weapon.clone());
+        self.persist_control_state();
+        self.sara_status = self.sara.summary(&weapon, &self.active_sara_options());
+        self.binding_message = format!("{weapon} activated");
+    }
+
+    fn notify_macro_execution_change(&self) {
+        let Some(enabled) = EventDispatcher::take_macro_execution_change() else { return; };
+        NotificationDisplay::trigger_badge(
+            if enabled { "MACROS RUNNING" } else { "MACROS PAUSED" },
+            "Macro pause toggle",
+            if enabled { (74, 220, 156) } else { (126, 158, 207) },
+        );
+    }
+
+    fn active_sara_options(&self) -> SaraOptions {
+        let weapon = self.saved_control.weapons.get(&self.sara_weapon).cloned().unwrap_or_default();
+        SaraOptions { sensitivity: self.saved_control.control.sensitivity, ads_sensitivity: self.saved_control.control.ads_sensitivity, fov: self.saved_control.control.fov, crouch: self.saved_control.control.crouch_enabled, humanize: if self.saved_control.control.humanizer_enabled { HumanizeMode::Basic } else { HumanizeMode::Off }, humanize_strength: self.saved_control.control.humanizer_strength, sight: weapon.sight, silencer: weapon.silencer, muzzle_boost: weapon.muzzle_boost, ..Default::default() }
+    }
+
+    fn start_bind_capture(&mut self, target: BindCaptureTarget) {
+        self.binding_capture = Some(target);
+        self.binding_message.clear();
+        EventDispatcher::begin_bind_capture();
+    }
+
+    fn select_sara_profile(&mut self, weapon: &str) {
+        self.sara_weapon = weapon.to_string();
+        self.saved_control.selected_weapon = Some(self.sara_weapon.clone());
+        self.persist_control_state();
+        self.sara_status = self.sara.summary(&self.sara_weapon, &self.active_sara_options());
+        self.binding_message = format!("{} selected", self.sara_weapon);
+    }
+
+    fn persist_control_state(&mut self) {
+        self.saved_control.sanitize();
+        EventDispatcher::synchronize_profile_bindings(
+            self.saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
+        );
+        EventDispatcher::synchronize_runtime_controls(&self.saved_control.control);
+        EventDispatcher::synchronize_profile_catalog(
+            if self.sara.is_loaded() {
+                self.saved_control.ordered_profiles(&SaraScriptEngine::weapon_names())
+            } else {
+                Vec::new()
+            },
+            Some(self.sara_weapon.clone()),
+        );
+        let _ = self.saved_control.save();
+    }
+
+    fn render_controls(&mut self, ui: &mut egui::Ui) {
+        let viewport_height = ui.available_height().max(0.0);
+        let scroll_output = egui::ScrollArea::vertical()
+            .id_source("active_controls_scroll")
+            .max_height(viewport_height)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .enable_scrolling(false)
+            .vertical_scroll_offset(self.active_controls_scroll_offset)
+            .show(ui, |scroll_ui| self.render_controls_content(scroll_ui));
+        render_external_scrollbar(
+            ui,
+            scroll_output.inner_rect,
+            scroll_output.content_size.y,
+            &mut self.active_controls_scroll_offset,
+            &mut self.active_controls_scroll_drag_grab,
+            egui::Id::new("active_controls_external_scrollbar"),
+        );
+    }
+
+    fn render_controls_content(&mut self, ui: &mut egui::Ui) {
+        let mut control = self.saved_control.control.clone();
+        let mut changed = false;
+        let mut capture_target = None;
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.label(RichText::new("Profile cycle · hold + wheel").size(13.0).strong().color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let capturing = self.binding_capture == Some(BindCaptureTarget::ProfileCycle);
+                let label = if capturing { "PRESS KEY" } else { control.profile_cycle_bind.as_str() };
+                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() {
+                    capture_target = Some(BindCaptureTarget::ProfileCycle);
+                }
+            });
+        });
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let macros_enabled = EventDispatcher::macro_execution_enabled();
+            ui.label(RichText::new("Macro pause · toggle").size(13.0).strong().color(TEXT));
+            ui.label(RichText::new(if macros_enabled { "RUNNING" } else { "PAUSED" }).size(9.0).strong().color(if macros_enabled { Color32::from_rgb(74, 220, 156) } else { MUTED }));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let capturing = self.binding_capture == Some(BindCaptureTarget::MacroToggle);
+                let label = if capturing { "PRESS KEY" } else { control.macro_toggle_bind.as_str() };
+                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() {
+                    capture_target = Some(BindCaptureTarget::MacroToggle);
+                }
+            });
+        });
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            changed |= ui.checkbox(&mut control.crouch_enabled, RichText::new("Crouch compensation").size(12.5).strong().color(TEXT)).changed();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let capturing = self.binding_capture == Some(BindCaptureTarget::Crouch);
+                let label = if capturing { "PRESS KEY" } else { control.crouch_bind.as_str() };
+                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() && control.crouch_enabled {
+                    capture_target = Some(BindCaptureTarget::Crouch);
+                }
+            });
+        });
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Humanizer").size(12.5).strong().color(TEXT)).changed();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                changed |= ui.add_enabled(control.humanizer_enabled, egui::DragValue::new(&mut control.humanizer_strength).range(0.1..=2.0).speed(0.05).min_decimals(2).max_decimals(2)).changed();
+            });
+        });
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            changed |= ui.checkbox(&mut control.ads_only_enabled, RichText::new("Only while aiming").size(12.5).strong().color(TEXT)).changed();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let capturing = self.binding_capture == Some(BindCaptureTarget::Ads);
+                let label = if capturing { "PRESS KEY" } else { control.ads_bind.as_str() };
+                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() && control.ads_only_enabled {
+                    capture_target = Some(BindCaptureTarget::Ads);
+                }
+            });
+        });
+        ui.add_space(5.0);
+        let preview_clicked = ui.add_sized(
+            [ui.available_width(), 30.0],
+            egui::Button::new(RichText::new("PREVIEW NOTIFICATION").size(10.5).strong().color(ACCENT_BRIGHT))
+                .fill(SURFACE_RAISED)
+                .stroke(Stroke::new(1.0, ACCENT_BRIGHT)),
+        ).clicked();
+        ui.add_space(5.0);
+        let _ = ui.add_sized(
+            [ui.available_width(), 30.0],
+            egui::Button::new(RichText::new("PC CLEANER").size(10.5).strong().color(ACCENT_BRIGHT))
+                .fill(SURFACE_RAISED)
+                .stroke(Stroke::new(1.0, ACCENT_BRIGHT)),
+        );
+        if let Some(target) = capture_target {
+            self.start_bind_capture(target);
+        }
+        if changed {
+            self.saved_control.control = control;
+            self.persist_control_state();
+        }
+        if preview_clicked {
+            NotificationDisplay::trigger_badge(
+                &self.sara_weapon,
+                "Active SARA profile preview",
+                (78, 163, 255),
+            );
+        }
+    }
+}
+
+fn render_bind_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: Vec2,
+    capturing: bool,
+) -> egui::Response {
+    let accent_fill = Color32::from_rgb(20, 48, 82);
+    let response = ui.add_sized(
+        [size.x, size.y],
+        egui::Button::new("")
+        .fill(if capturing { accent_fill } else { SURFACE_RAISED })
+        .stroke(Stroke::new(1.0, if capturing { ACCENT_BRIGHT } else { BORDER }))
+        .rounding(Rounding::same(5.0)),
+    );
+
+    let value_size = 12.0;
+    ui.painter().text(
+        egui::pos2(response.rect.left() + 9.0, response.rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(value_size),
+        if capturing { ACCENT_BRIGHT } else if label == "Unbound" { Color32::from_rgb(157, 166, 181) } else { TEXT },
+    );
+    if capturing {
+        ui.painter().text(
+            egui::pos2(response.rect.right() - 8.0, response.rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "ESC",
+            FontId::proportional(8.5),
+            ACCENT_BRIGHT,
+        );
+    }
+
+    response.on_hover_text("Click, then press any keyboard or mouse button")
+}
+
+fn render_profile_clear_bind_button(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
+    let mut button_ui = ui.child_ui(
+        rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        None,
+    );
+    // Reuse the exact bind-button primitive: besides the allocated rect, it
+    // preserves the same visual expansion and frame geometry at every DPI.
+    // It deliberately inherits the tile/scroll viewport clip. Constraining it
+    // to `rect` would crop that expansion, making the clear action look shorter
+    // than the adjacent binding button.
+    let response = render_bind_button(&mut button_ui, "", rect.size(), false);
+    button_ui.painter().text(
+        response.rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "\u{00d7}",
+        FontId::proportional(13.0),
+        Color32::from_rgb(255, 150, 160),
+    );
+    response.on_hover_text("Clear bind")
+}
+
+fn render_external_scrollbar(
+    ui: &mut egui::Ui,
+    viewport_rect: egui::Rect,
+    content_height: f32,
+    offset: &mut f32,
+    drag_grab: &mut Option<f32>,
+    scrollbar_id: egui::Id,
+) {
+    let max_offset = (content_height - viewport_rect.height()).max(0.0);
+    if max_offset <= 0.0 {
+        *offset = 0.0;
+        *drag_grab = None;
+        return;
+    }
+
+    *offset = offset.clamp(0.0, max_offset);
+    let scroll_style = ui.spacing().scroll;
+    let full_width = scroll_style
+        .bar_width
+        .min(EXTERNAL_SCROLLBAR_RIGHT_GUTTER - EXTERNAL_SCROLLBAR_LEFT_INSET);
+    let full_bar_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            viewport_rect.right() + EXTERNAL_SCROLLBAR_LEFT_INSET,
+            viewport_rect.top(),
+        ),
+        egui::pos2(
+            viewport_rect.right() + EXTERNAL_SCROLLBAR_LEFT_INSET + full_width,
+            viewport_rect.bottom(),
+        ),
+    );
+    let response = ui.interact(full_bar_rect, scrollbar_id, egui::Sense::click_and_drag());
+    let bar_hovered = response.hovered() || response.dragged();
+    let hover_progress = ui
+        .ctx()
+        .animate_bool_responsive(scrollbar_id.with("hover"), bar_hovered);
+    let displayed_width = scroll_style.floating_width
+        + (full_width - scroll_style.floating_width) * hover_progress;
+    let outer_scroll_rect = egui::Rect::from_min_max(
+        full_bar_rect.min,
+        egui::pos2(full_bar_rect.left() + displayed_width, full_bar_rect.bottom()),
+    );
+
+    let handle_height = (viewport_rect.height() * viewport_rect.height() / content_height)
+        .max(scroll_style.handle_min_length)
+        .min(viewport_rect.height());
+    let travel = (viewport_rect.height() - handle_height).max(0.0);
+    let handle_top = viewport_rect.top() + travel * (*offset / max_offset);
+    let mut handle_rect = egui::Rect::from_min_size(
+        egui::pos2(outer_scroll_rect.left(), handle_top),
+        Vec2::new(outer_scroll_rect.width(), handle_height),
+    );
+
+    if response.drag_started() || response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            *drag_grab = Some(if handle_rect.contains(pointer) {
+                pointer.y - handle_rect.top()
+            } else {
+                handle_height * 0.5
+            });
+        }
+    }
+    if let (Some(grab), Some(pointer)) = (*drag_grab, response.interact_pointer_pos()) {
+        if travel > 0.0 {
+            *offset = ((pointer.y - grab - viewport_rect.top()) / travel * max_offset)
+                .clamp(0.0, max_offset);
+            ui.ctx().request_repaint();
+        }
+    }
+    if !ui.input(|input| input.pointer.primary_down()) {
+        *drag_grab = None;
+    }
+
+    if ui.rect_contains_pointer(viewport_rect) || response.hovered() {
+        let scroll_delta = ui.input(|input| input.smooth_scroll_delta.y);
+        if scroll_delta != 0.0 {
+            *offset = (*offset - scroll_delta).clamp(0.0, max_offset);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    let handle_hovered = response.hovered()
+        && ui.input(|input| input.pointer.latest_pos().is_some_and(|pointer| handle_rect.contains(pointer)));
+    let visuals = if response.is_pointer_button_down_on() {
+        &ui.visuals().widgets.active
+    } else if handle_hovered {
+        &ui.visuals().widgets.hovered
+    } else {
+        &ui.visuals().widgets.inactive
+    };
+    let viewport_hovered = ui.rect_contains_pointer(viewport_rect);
+    let viewport_hover_progress = ui
+        .ctx()
+        .animate_bool_responsive(scrollbar_id.with("viewport_hover"), viewport_hovered);
+    let handle_opacity = if bar_hovered {
+        scroll_style.interact_handle_opacity
+    } else {
+        scroll_style.dormant_handle_opacity
+            + (scroll_style.active_handle_opacity - scroll_style.dormant_handle_opacity)
+                * viewport_hover_progress
+    };
+    let background_opacity = if bar_hovered {
+        scroll_style.interact_background_opacity
+    } else if viewport_hovered {
+        scroll_style.active_background_opacity
+    } else {
+        scroll_style.dormant_background_opacity
+    };
+    let handle_color = if scroll_style.foreground_color {
+        visuals.fg_stroke.color
+    } else {
+        visuals.bg_fill
+    };
+
+    ui.painter().rect_filled(
+        outer_scroll_rect,
+        visuals.rounding,
+        ui.visuals().extreme_bg_color.gamma_multiply(background_opacity),
+    );
+    handle_rect.set_left(outer_scroll_rect.left());
+    handle_rect.set_right(outer_scroll_rect.right());
+    ui.painter().rect_filled(
+        handle_rect,
+        visuals.rounding,
+        handle_color.gamma_multiply(handle_opacity),
+    );
+}
+
+fn preview_profile_order(profiles: &[String], dragging: Option<(&str, usize)>) -> Vec<String> {
+    let Some((dragged_profile, insertion_index)) = dragging else {
+        return profiles.to_vec();
+    };
+    let Some(source_index) = profiles.iter().position(|profile| profile == dragged_profile) else {
+        return profiles.to_vec();
+    };
+    let mut preview = profiles.to_vec();
+    let dragged_profile = preview.remove(source_index);
+    preview.insert(insertion_index.min(preview.len()), dragged_profile);
+    preview
+}
+
+fn profile_bind_width(content_width: f32, has_clear_action: bool) -> f32 {
+    if has_clear_action {
+        (content_width - PROFILE_BIND_CLEAR_WIDTH - PROFILE_BIND_GAP).max(0.0)
+    } else {
+        content_width.max(0.0)
+    }
+}
+
+#[cfg(test)]
+fn profile_tile_content_height() -> f32 {
+    PROFILE_TILE_VERTICAL_PADDING * 2.0
+        + PROFILE_TITLE_HEIGHT
+        + PROFILE_TITLE_TO_BIND_GAP
+        + PROFILE_BIND_HEIGHT
+}
+
+fn egui_key_bind(key: egui::Key) -> Option<&'static str> {
+    Some(if key == egui::Key::Escape { "__clear__" } else { key.name() })
+}
+
+fn egui_key_requires_native_identity(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::Num0
+            | egui::Key::Num1
+            | egui::Key::Num2
+            | egui::Key::Num3
+            | egui::Key::Num4
+            | egui::Key::Num5
+            | egui::Key::Num6
+            | egui::Key::Num7
+            | egui::Key::Num8
+            | egui::Key::Num9
+    )
+}
+
+fn capture_egui_keyboard_bind(ctx: &egui::Context) -> Option<String> {
+    let key_event = ctx.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key { key, pressed: true, .. } if !egui_key_requires_native_identity(*key) => {
+                egui_key_bind(*key).map(str::to_string)
+            }
+            _ => None,
+        })
+    });
+    key_event.or_else(|| {
+        ctx.input(|input| {
+            if input.modifiers.ctrl {
+                Some("Left Ctrl".to_string())
+            } else if input.modifiers.shift {
+                Some("Left Shift".to_string())
+            } else if input.modifiers.alt {
+                Some("Left Alt".to_string())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn profile_grid_slot_rect(grid_rect: egui::Rect, tile_width: f32, index: usize) -> egui::Rect {
+    let column = index % PROFILE_GRID_COLUMNS;
+    let row = index / PROFILE_GRID_COLUMNS;
+    let offset = Vec2::new(
+        column as f32 * (tile_width + PROFILE_TILE_GAP),
+        row as f32 * (PROFILE_TILE_HEIGHT + PROFILE_TILE_GAP),
+    );
+    egui::Rect::from_min_size(grid_rect.min + offset, Vec2::new(tile_width, PROFILE_TILE_HEIGHT))
+}
+
+fn profile_grid_insertion_index(
+    grid_rect: egui::Rect,
+    tile_width: f32,
+    pointer: egui::Pos2,
+    profile_count: usize,
+) -> usize {
+    if profile_count <= 1 {
+        return 0;
+    }
+    let column = ((pointer.x - grid_rect.left()) / (tile_width + PROFILE_TILE_GAP))
+        .floor()
+        .max(0.0) as usize;
+    let row = ((pointer.y - grid_rect.top()) / (PROFILE_TILE_HEIGHT + PROFILE_TILE_GAP))
+        .floor()
+        .max(0.0) as usize;
+    (row * PROFILE_GRID_COLUMNS + column.min(PROFILE_GRID_COLUMNS - 1)).min(profile_count - 1)
+}
+
+#[cfg(test)]
+mod profile_grid_tests {
+    use super::{
+        capture_egui_keyboard_bind, egui_key_bind, profile_bind_width, profile_tile_content_height, profile_tile_layout,
+        preview_profile_order, render_bind_button, render_profile_clear_bind_button, setup_custom_styles,
+        footer_label_position, footer_layout_height, PROFILE_BIND_HEIGHT, PROFILE_TILE_HEIGHT,
+    };
+
+    #[test]
+    fn dragging_a_profile_previews_a_shifted_row_major_order() {
+        let profiles = vec!["AK47".to_string(), "LR300".to_string(), "P250".to_string(), "M92".to_string()];
+
+        assert_eq!(
+            preview_profile_order(&profiles, Some(("AK47", 2))),
+            vec!["LR300", "P250", "AK47", "M92"]
+        );
+    }
+
+    #[test]
+    fn assigned_bind_keeps_space_for_its_clear_action_inside_the_tile() {
+        assert_eq!(profile_bind_width(140.0, false), 140.0);
+        assert_eq!(profile_bind_width(140.0, true), 116.0);
+    }
+
+    #[test]
+    fn profile_tile_content_never_exceeds_its_fixed_grid_height() {
+        assert!(profile_tile_content_height() <= PROFILE_TILE_HEIGHT);
+    }
+
+    #[test]
+    fn profile_tile_has_a_clear_lower_inset_below_its_bind_control() {
+        let tile_rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, PROFILE_TILE_HEIGHT));
+        let layout = profile_tile_layout(tile_rect, true);
+
+        assert!(tile_rect.bottom() - layout.bind_rect.bottom() >= 12.0);
+    }
+
+    #[test]
+    fn assigned_bind_and_clear_action_stay_inside_the_fixed_profile_tile() {
+        let tile_rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, PROFILE_TILE_HEIGHT));
+        let layout = profile_tile_layout(tile_rect, true);
+
+        assert_eq!(layout.bind_rect.height(), layout.clear_rect.unwrap().height());
+        assert_eq!(layout.bind_rect.center().y, layout.clear_rect.unwrap().center().y);
+        assert!(layout.clear_rect.unwrap().right() <= tile_rect.right());
+        assert!(layout.bind_rect.bottom() <= tile_rect.bottom());
+    }
+
+    #[test]
+    fn clear_bind_button_renders_at_the_exact_bind_height() {
+        let ctx = egui::Context::default();
+        setup_custom_styles(&ctx);
+        ctx.begin_frame(egui::RawInput::default());
+        let mut bind_height = 0.0;
+        let mut rendered_height = 0.0;
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            bind_height = render_bind_button(ui, "A", egui::vec2(126.0, PROFILE_BIND_HEIGHT), false).rect.height();
+            let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(18.0, PROFILE_BIND_HEIGHT));
+            rendered_height = render_profile_clear_bind_button(ui, rect).rect.height();
+        });
+        let output = ctx.end_frame();
+
+        assert_eq!(rendered_height, bind_height);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .all(|shape| shape.clip_rect.height() > PROFILE_BIND_HEIGHT),
+            "the clear button must share the tile viewport instead of clipping itself shorter"
+        );
+    }
+
+    #[test]
+    fn egui_keyboard_fallback_keeps_modifier_and_regular_key_bindings() {
+        assert_eq!(egui_key_bind(egui::Key::A), Some("A"));
+        assert_eq!(egui_key_bind(egui::Key::ArrowLeft), Some("Left"));
+        assert_eq!(egui_key_bind(egui::Key::Escape), Some("__clear__"));
+    }
+
+    #[test]
+    fn egui_keyboard_fallback_reads_the_first_pressed_key_event() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::F5,
+            physical_key: Some(egui::Key::F5),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_frame(input);
+
+        assert_eq!(capture_egui_keyboard_bind(&ctx), Some("F5".to_string()));
+        let _ = ctx.end_frame();
+    }
+
+    #[test]
+    fn egui_keyboard_fallback_waits_for_the_native_numpad_identity() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: Some(egui::Key::Num1),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_frame(input);
+
+        assert_eq!(capture_egui_keyboard_bind(&ctx), None);
+        let _ = ctx.end_frame();
+    }
+
+    #[test]
+    fn footer_label_uses_the_exact_center_of_the_empty_footer_area() {
+        let footer_rect = egui::Rect::from_min_size(egui::pos2(12.0, 720.0), egui::vec2(700.0, 24.0));
+
+        assert_eq!(footer_label_position(footer_rect), footer_rect.center());
+    }
+
+    #[test]
+    fn footer_reserves_the_visible_bottom_margin_for_its_centered_label() {
+        assert_eq!(footer_layout_height(0.0), 34.0);
+        assert_eq!(footer_layout_height(8.0), 26.0);
+    }
+
+}
+
+fn footer_label_position(footer_rect: egui::Rect) -> egui::Pos2 {
+    footer_rect.center()
+}
+
+fn footer_layout_height(bottom_frame_margin: f32) -> f32 {
+    FOOTER_CONTENT_HEIGHT + CONTROL_FRAME_MARGIN - bottom_frame_margin
+}
+
+fn render_panel_card<F>(ui: &mut egui::Ui, title: &str, description: &str, min_content_height: f32, content: F, app: &mut TelebotDashboard)
+where
+    F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+{
+    render_panel_card_impl(ui, title, description, min_content_height, false, content, app);
+}
+
+fn render_fill_panel_card<F>(ui: &mut egui::Ui, title: &str, description: &str, min_content_height: f32, content: F, app: &mut TelebotDashboard)
+where
+    F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+{
+    render_panel_card_impl(ui, title, description, min_content_height, true, content, app);
+}
+
+fn render_panel_card_impl<F>(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    min_content_height: f32,
+    fill_remaining_height: bool,
+    content: F,
+    app: &mut TelebotDashboard,
+)
+where
+    F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+{
+    Frame::default()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .rounding(Rounding::same(7.0))
+        .inner_margin(Margin::same(13.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(13.0).strong().color(TEXT));
+            ui.label(RichText::new(description).size(11.0).color(MUTED));
+            ui.add_space(7.0);
+            ui.separator();
+            ui.add_space(8.0);
+            let content_top = ui.cursor().top();
+            let remaining_height = ui.available_height();
+            content(ui, app);
+            let used_height = ui.cursor().top() - content_top;
+            let target_height = if fill_remaining_height {
+                min_content_height.max(remaining_height)
+            } else {
+                min_content_height
+            };
+            if used_height < target_height {
+                ui.add_space(target_height - used_height);
+            }
+        });
+}
+
+fn render_status_pill(ui: &mut egui::Ui, text: &str, active: bool) {
+    let color = if active { Color32::from_rgb(74, 220, 156) } else { Color32::from_rgb(130, 149, 180) };
+    Frame::default()
+        .fill(Color32::from_rgb(14, 27, 43))
+        .stroke(Stroke::new(1.0, if active { Color32::from_rgb(39, 129, 101) } else { BORDER }))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(10.0, 5.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::new(6.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 2.0, color);
+                ui.label(RichText::new(text).size(10.0).strong().color(color));
+            });
+        });
+}
+
+fn render_profile_marker(ui: &mut egui::Ui, selected: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(13.0, 16.0), egui::Sense::hover());
+    paint_profile_marker(ui.painter(), rect, selected);
+}
+
+fn paint_profile_marker(painter: &egui::Painter, rect: egui::Rect, selected: bool) {
+    let center = rect.center();
+    if selected {
+        painter.add(egui::Shape::convex_polygon(vec![
+            egui::pos2(center.x, center.y - 4.0),
+            egui::pos2(center.x + 4.0, center.y),
+            egui::pos2(center.x, center.y + 4.0),
+            egui::pos2(center.x - 4.0, center.y),
+        ], ACCENT_BRIGHT, Stroke::NONE));
+    } else {
+        painter.circle_stroke(center, 3.5, Stroke::new(1.2, MUTED));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProfileTileLayout {
+    marker_rect: egui::Rect,
+    title_rect: egui::Rect,
+    bind_rect: egui::Rect,
+    clear_rect: Option<egui::Rect>,
+}
+
+fn profile_tile_layout(tile_rect: egui::Rect, has_clear_action: bool) -> ProfileTileLayout {
+    let content_rect = tile_rect.shrink2(Vec2::new(8.0, PROFILE_TILE_VERTICAL_PADDING));
+    let marker_rect = egui::Rect::from_min_size(content_rect.min, Vec2::new(13.0, PROFILE_TITLE_HEIGHT));
+    let title_rect = egui::Rect::from_min_max(
+        egui::pos2(marker_rect.right() + 6.0, content_rect.top()),
+        egui::pos2(content_rect.right(), content_rect.top() + PROFILE_TITLE_HEIGHT),
+    );
+    let bind_top = content_rect.top() + PROFILE_TITLE_HEIGHT + PROFILE_TITLE_TO_BIND_GAP;
+    let bind_width = profile_bind_width(content_rect.width(), has_clear_action);
+    let bind_rect = egui::Rect::from_min_size(
+        egui::pos2(content_rect.left(), bind_top),
+        Vec2::new(bind_width, PROFILE_BIND_HEIGHT),
+    );
+    let clear_rect = has_clear_action.then(|| {
+        egui::Rect::from_min_size(
+            egui::pos2(bind_rect.right() + PROFILE_BIND_GAP, bind_top),
+            Vec2::new(PROFILE_BIND_CLEAR_WIDTH, PROFILE_BIND_HEIGHT),
+        )
+    });
+    ProfileTileLayout { marker_rect, title_rect, bind_rect, clear_rect }
+}
+
+fn paint_profile_tile_shell(
+    ui: &egui::Ui,
+    tile_rect: egui::Rect,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    ui.painter().rect_filled(tile_rect, Rounding::same(5.0), fill);
+    ui.painter().rect_stroke(tile_rect, Rounding::same(5.0), stroke);
+}
+
+fn paint_profile_title(ui: &egui::Ui, title_rect: egui::Rect, display_name: &str, color: Color32) {
+    ui.painter()
+        .with_clip_rect(title_rect)
+        .text(
+            egui::pos2(title_rect.left(), title_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            display_name,
+            FontId::proportional(11.5),
+            color,
+        );
+}
+
+fn render_profile_tile(
+    ui: &mut egui::Ui,
+    profile_id: &str,
+    display_name: &str,
+    binding: &str,
+    selected: bool,
+    capturing: bool,
+) -> ProfileTileEvents {
+    let tile_rect = ui.max_rect();
+    let card_response = ui.interact(
+        tile_rect,
+        egui::Id::new(("profile_tile", profile_id)),
+        egui::Sense::click_and_drag(),
+    );
+    if card_response.hovered() {
+        ui.output_mut(|output| output.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    let mut events = ProfileTileEvents {
+        select: card_response.clicked(),
+        start_drag: card_response.drag_started(),
+        ..Default::default()
+    };
+    card_response.context_menu(|menu_ui| {
+        menu_ui.set_min_width(156.0);
+        if menu_ui
+            .add_sized(
+                Vec2::new(menu_ui.available_width(), 26.0),
+                egui::Button::new(RichText::new("RENAME PROFILE").size(10.0).strong().color(ACCENT_BRIGHT))
+                    .fill(SURFACE_RAISED)
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .clicked()
+        {
+            events.rename = true;
+            menu_ui.close_menu();
+        }
+    });
+
+    let has_clear_action = binding != "Unbound";
+    let layout = profile_tile_layout(tile_rect, has_clear_action);
+    let hovered = card_response.hovered();
+    let fill = if selected {
+        Color32::from_rgb(19, 55, 99)
+    } else if hovered {
+        Color32::from_rgb(20, 35, 57)
+    } else {
+        SURFACE_RAISED
+    };
+    let stroke = Stroke::new(
+        if selected { 1.4 } else { 1.0 },
+        if selected {
+            ACCENT_BRIGHT
+        } else if hovered {
+            Color32::from_rgb(54, 83, 124)
+        } else {
+            Color32::from_rgb(35, 53, 79)
+        },
+    );
+    paint_profile_tile_shell(ui, tile_rect, fill, stroke);
+    paint_profile_marker(ui.painter(), layout.marker_rect, selected);
+    paint_profile_title(
+        ui,
+        layout.title_rect,
+        display_name,
+        if selected { TEXT } else { Color32::from_rgb(210, 222, 241) },
+    );
+
+    let bind_label = if capturing { "PRESS KEY" } else { binding };
+    let mut bind_ui = ui.child_ui(
+        layout.bind_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        None,
+    );
+    // Keep the profile bind controls inside both the tile and the ScrollArea
+    // viewport. Using only `tile_rect` let scrolled-off bind fields paint
+    // above the Profile Library card.
+    bind_ui.set_clip_rect(tile_rect.intersect(ui.clip_rect()));
+    if render_bind_button(&mut bind_ui, bind_label, layout.bind_rect.size(), capturing).clicked() {
+        events.begin_bind_capture = true;
+    }
+    if let Some(clear_rect) = layout.clear_rect {
+        if render_profile_clear_bind_button(ui, clear_rect).clicked() {
+            events.clear_bind = true;
+        }
+    }
+    events
+}
+
+#[allow(dead_code)]
+fn render_profile_tile_legacy(
+    ui: &mut egui::Ui,
+    profile_id: &str,
+    display_name: &str,
+    binding: &str,
+    selected: bool,
+    capturing: bool,
+) -> ProfileTileEvents {
+    ui.set_width(ui.available_width());
+    ui.set_height(PROFILE_TILE_HEIGHT);
+    let tile_rect = ui.max_rect();
+    let card_response = ui.interact(
+        tile_rect,
+        egui::Id::new(("profile_tile", profile_id)),
+        egui::Sense::click_and_drag(),
+    );
+    if card_response.hovered() {
+        ui.output_mut(|output| output.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    let mut events = ProfileTileEvents {
+        select: card_response.clicked(),
+        start_drag: card_response.drag_started(),
+        ..Default::default()
+    };
+    card_response.context_menu(|menu_ui| {
+        menu_ui.set_min_width(156.0);
+        if menu_ui
+            .add_sized(
+                Vec2::new(menu_ui.available_width(), 26.0),
+                egui::Button::new(RichText::new("RENAME PROFILE").size(10.0).strong().color(ACCENT_BRIGHT))
+                    .fill(SURFACE_RAISED)
+                    .stroke(Stroke::new(1.0, BORDER)),
+            )
+            .clicked()
+        {
+            events.rename = true;
+            menu_ui.close_menu();
+        }
+    });
+    let tile_width = tile_rect.width();
+    let inner_width = (tile_width - 16.0).max(0.0);
+    let has_clear_action = binding != "Unbound";
+    let hovered = card_response.hovered();
+    Frame::default()
+        .fill(if selected {
+            Color32::from_rgb(19, 55, 99)
+        } else if hovered {
+            Color32::from_rgb(20, 35, 57)
+        } else {
+            SURFACE_RAISED
+        })
+        .stroke(Stroke::new(
+            if selected { 1.4 } else { 1.0 },
+            if selected {
+                ACCENT_BRIGHT
+            } else if hovered {
+                Color32::from_rgb(54, 83, 124)
+            } else {
+                Color32::from_rgb(35, 53, 79)
+            },
+        ))
+        .rounding(Rounding::same(5.0))
+        .inner_margin(Margin::symmetric(8.0, PROFILE_TILE_VERTICAL_PADDING))
+        .show(ui, |content_ui| {
+            content_ui.set_width(inner_width);
+            content_ui.spacing_mut().item_spacing.y = 0.0;
+            content_ui.allocate_ui_with_layout(
+                Vec2::new(inner_width, PROFILE_TITLE_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |row_ui| {
+                render_profile_marker(row_ui, selected);
+                let title_width = row_ui.available_width().max(0.0);
+                row_ui.allocate_ui_with_layout(
+                    Vec2::new(title_width, PROFILE_TITLE_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |title_ui| {
+                        title_ui.add(
+                            egui::Label::new(
+                                RichText::new(display_name)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if selected { TEXT } else { Color32::from_rgb(210, 222, 241) }),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            });
+            content_ui.add_space(PROFILE_TITLE_TO_BIND_GAP);
+            content_ui.allocate_ui_with_layout(
+                Vec2::new(inner_width, PROFILE_BIND_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |row_ui| {
+                row_ui.spacing_mut().item_spacing.x = PROFILE_BIND_GAP;
+                let bind_label = if capturing { "PRESS KEY" } else { binding };
+                let bind_width = profile_bind_width(inner_width, has_clear_action);
+                if render_bind_button(row_ui, bind_label, Vec2::new(bind_width, PROFILE_BIND_HEIGHT), capturing).clicked() {
+                    events.begin_bind_capture = true;
+                }
+                if has_clear_action
+                    && row_ui
+                        .add_sized(
+                            Vec2::new(PROFILE_BIND_CLEAR_WIDTH, PROFILE_BIND_HEIGHT),
+                            egui::Button::new(RichText::new("×").size(13.0).color(Color32::from_rgb(255, 150, 160)))
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(1.0, BORDER)),
+                        )
+                        .on_hover_text("Clear bind")
+                        .clicked()
+                {
+                    events.clear_bind = true;
+                }
+            });
+        });
+    events
+}
+
+fn render_profile_drag_preview(ui: &mut egui::Ui, tile_width: f32, display_name: &str, binding: &str) {
+    let (tile_rect, _) = ui.allocate_exact_size(
+        Vec2::new(tile_width, PROFILE_TILE_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let has_clear_action = binding != "Unbound";
+    let layout = profile_tile_layout(tile_rect, has_clear_action);
+    paint_profile_tile_shell(
+        ui,
+        tile_rect,
+        Color32::from_rgb(24, 65, 113),
+        Stroke::new(1.5, ACCENT_BRIGHT),
+    );
+    paint_profile_marker(ui.painter(), layout.marker_rect, true);
+    paint_profile_title(ui, layout.title_rect, display_name, TEXT);
+    let mut bind_ui = ui.child_ui(
+        layout.bind_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        None,
+    );
+    bind_ui.set_clip_rect(tile_rect);
+    let _ = render_bind_button(&mut bind_ui, binding, layout.bind_rect.size(), false);
+    if let Some(clear_rect) = layout.clear_rect {
+        let _ = ui.put(
+            clear_rect,
+            egui::Button::new("\u{00d7}")
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, BORDER)),
+        );
+    }
+}
+
+#[allow(dead_code)]
+fn render_profile_drag_preview_legacy(ui: &mut egui::Ui, tile_width: f32, display_name: &str, binding: &str) {
+    ui.set_width(tile_width);
+    ui.set_height(PROFILE_TILE_HEIGHT);
+    let inner_width = (tile_width - 16.0).max(0.0);
+    let has_clear_action = binding != "Unbound";
+    Frame::default()
+        .fill(Color32::from_rgb(24, 65, 113))
+        .stroke(Stroke::new(1.5, ACCENT_BRIGHT))
+        .rounding(Rounding::same(5.0))
+        .inner_margin(Margin::symmetric(8.0, PROFILE_TILE_VERTICAL_PADDING))
+        .show(ui, |content_ui| {
+            content_ui.set_width(inner_width);
+            content_ui.spacing_mut().item_spacing.y = 0.0;
+            content_ui.allocate_ui_with_layout(
+                Vec2::new(inner_width, PROFILE_TITLE_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |row_ui| {
+                render_profile_marker(row_ui, true);
+                let title_width = row_ui.available_width().max(0.0);
+                row_ui.allocate_ui_with_layout(
+                    Vec2::new(title_width, PROFILE_TITLE_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |title_ui| {
+                        title_ui.add(
+                            egui::Label::new(RichText::new(display_name).size(11.5).strong().color(TEXT))
+                                .truncate(),
+                        );
+                    },
+                );
+            });
+            content_ui.add_space(PROFILE_TITLE_TO_BIND_GAP);
+            content_ui.allocate_ui_with_layout(
+                Vec2::new(inner_width, PROFILE_BIND_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |row_ui| {
+                    row_ui.spacing_mut().item_spacing.x = PROFILE_BIND_GAP;
+                    let bind_width = profile_bind_width(inner_width, has_clear_action);
+                    let _ = render_bind_button(
+                        row_ui,
+                        binding,
+                        Vec2::new(bind_width, PROFILE_BIND_HEIGHT),
+                        false,
+                    );
+                    if has_clear_action {
+                        let _ = row_ui.add_sized(
+                            Vec2::new(PROFILE_BIND_CLEAR_WIDTH, PROFILE_BIND_HEIGHT),
+                            egui::Button::new("\u{00d7}")
+                                .fill(SURFACE)
+                                .stroke(Stroke::new(1.0, BORDER)),
+                        );
+                    }
+                },
+            );
+        });
+}
