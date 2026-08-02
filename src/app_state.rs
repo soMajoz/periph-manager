@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -110,12 +108,7 @@ impl SavedControlState {
     }
 
     pub fn load() -> Self {
-        let mut state = fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .unwrap_or_default();
-        state.sanitize();
-        state
+        Self::default()
     }
 
     pub fn sanitize(&mut self) {
@@ -136,13 +129,11 @@ impl SavedControlState {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|error| error.to_string())?; }
-        fs::write(path, serde_json::to_string_pretty(self).map_err(|error| error.to_string())?).map_err(|error| error.to_string())
+        Ok(())
     }
 
-    fn path() -> PathBuf {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("PeripheralManager").join("control-state.json")
+    pub fn runtime_root() -> std::path::PathBuf {
+        crate::runtime_storage::root()
     }
 }
 
@@ -223,5 +214,13 @@ mod tests {
         assert_eq!(state.sara_script_path.as_deref(), Some("C:/profiles/main.lua"));
         assert!(state.profile_order.is_empty());
         assert!(state.profile_names.is_empty());
+    }
+
+    #[test]
+    fn load_starts_from_defaults_instead_of_localappdata() {
+        let state = SavedControlState::load();
+
+        assert_eq!(state.selected_weapon, None);
+        assert!(state.weapons.is_empty());
     }
 }

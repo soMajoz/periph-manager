@@ -2668,6 +2668,7 @@ dependencies = [
  "aes-gcm",
  "base64",
  "chrono",
+ "crc32fast",
  "eframe",
  "egui",
  "once_cell",

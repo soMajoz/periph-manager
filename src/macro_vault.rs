@@ -10,6 +10,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::device_state::{VaultArchive, VaultFile};
+
 const VAULT_PASSWORD: &str = "S4kur4B0t_V4ult_K3y_2025";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,12 +156,64 @@ impl MacroVault {
         Ok(removed)
     }
 
+    pub fn export_archive() -> Result<VaultArchive, String> {
+        let root = Self::root();
+        let index_pvault = {
+            let path = root.join("index.pvault");
+            path.exists().then(|| fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))).transpose()?
+        };
+        let mut pack_files = Vec::new();
+        Self::collect_pack_files(&root, &root.join("packs"), &mut pack_files)?;
+        let archive = VaultArchive { index_pvault, pack_files };
+        archive.validate()?;
+        Ok(archive)
+    }
+
+    pub fn replace_archive(archive: &VaultArchive) -> Result<(), String> {
+        archive.validate()?;
+        let root = Self::root();
+        let parent = root.parent().ok_or_else(|| "Macro Vault has no parent directory.".to_string())?;
+        fs::create_dir_all(parent).map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
+        let temporary = parent.join("MacroVault.restore-tmp");
+        let backup = parent.join("MacroVault.restore-backup");
+        if temporary.exists() { fs::remove_dir_all(&temporary).map_err(|error| format!("Cannot clear temporary Macro Vault: {error}"))?; }
+        if backup.exists() { fs::remove_dir_all(&backup).map_err(|error| format!("Cannot clear Macro Vault backup: {error}"))?; }
+        fs::create_dir_all(&temporary).map_err(|error| format!("Cannot create temporary Macro Vault: {error}"))?;
+        if let Some(index) = &archive.index_pvault {
+            fs::write(temporary.join("index.pvault"), index).map_err(|error| format!("Cannot write vault index: {error}"))?;
+        }
+        for entry in &archive.pack_files {
+            let target = temporary.join(entry.relative_path());
+            let target_parent = target.parent().ok_or_else(|| "Invalid vault archive path.".to_string())?;
+            fs::create_dir_all(target_parent).map_err(|error| format!("Cannot create vault pack directory: {error}"))?;
+            fs::write(&target, &entry.contents).map_err(|error| format!("Cannot write {}: {error}", target.display()))?;
+        }
+        if root.exists() { fs::rename(&root, &backup).map_err(|error| format!("Cannot prepare Macro Vault restore: {error}"))?; }
+        if let Err(error) = fs::rename(&temporary, &root) {
+            if backup.exists() { let _ = fs::rename(&backup, &root); }
+            return Err(format!("Cannot activate restored Macro Vault: {error}"));
+        }
+        if backup.exists() { let _ = fs::remove_dir_all(&backup); }
+        Ok(())
+    }
+
+    fn collect_pack_files(root: &Path, directory: &Path, output: &mut Vec<VaultFile>) -> Result<(), String> {
+        if !directory.exists() { return Ok(()); }
+        for entry in fs::read_dir(directory).map_err(|error| format!("Cannot read {}: {error}", directory.display()))? {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            if path.is_dir() {
+                Self::collect_pack_files(root, &path, output)?;
+            } else if path.is_file() {
+                let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                output.push(VaultFile::new(relative, fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?));
+            }
+        }
+        Ok(())
+    }
+
     fn root() -> PathBuf {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("PeripheralManager")
-            .join("MacroVault")
+        crate::runtime_storage::root().join("MacroVault")
     }
 
     fn index_path() -> PathBuf {

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+
+static PRESETS: Lazy<Mutex<BTreeMap<String, MacroPreset>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MacroPreset {
@@ -45,15 +47,11 @@ pub struct PresetStore;
 
 impl PresetStore {
     pub fn list() -> BTreeMap<String, MacroPreset> {
-        let path = Self::file_path();
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        PRESETS.lock().clone()
     }
 
     pub fn get(name: &str) -> Option<MacroPreset> {
-        Self::list().remove(name)
+        PRESETS.lock().get(name).cloned()
     }
 
     pub fn save(preset: MacroPreset) -> Result<(), String> {
@@ -61,35 +59,34 @@ impl PresetStore {
         if name.is_empty() {
             return Err("Preset name cannot be empty.".to_string());
         }
-        let mut presets = Self::list();
-        presets.insert(name, preset);
-        Self::write(&presets)
+        PRESETS.lock().insert(name, preset);
+        Ok(())
     }
 
     pub fn delete(name: &str) -> Result<bool, String> {
-        let mut presets = Self::list();
-        let existed = presets.remove(name).is_some();
-        if existed {
-            Self::write(&presets)?;
-        }
-        Ok(existed)
+        Ok(PRESETS.lock().remove(name).is_some())
     }
 
-    fn write(presets: &BTreeMap<String, MacroPreset>) -> Result<(), String> {
-        let root = Self::root();
-        fs::create_dir_all(&root).map_err(|err| format!("Cannot create preset folder: {err}"))?;
-        let raw = serde_json::to_string_pretty(presets).map_err(|err| err.to_string())?;
-        fs::write(Self::file_path(), raw).map_err(|err| format!("Cannot save presets: {err}"))
+    pub fn snapshot() -> BTreeMap<String, MacroPreset> {
+        Self::list()
     }
 
-    fn file_path() -> PathBuf {
-        Self::root().join("presets.json")
+    pub fn replace(presets: BTreeMap<String, MacroPreset>) {
+        *PRESETS.lock() = presets;
     }
+}
 
-    fn root() -> PathBuf {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("PeripheralManager")
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{MacroPreset, PresetStore};
+
+    #[test]
+    fn presets_are_kept_in_memory_for_the_current_session() {
+        PresetStore::replace(BTreeMap::new());
+        PresetStore::save(MacroPreset { name: "Temporary".to_string(), ..Default::default() }).expect("preset saves in memory");
+
+        assert_eq!(PresetStore::snapshot()["Temporary"].name, "Temporary");
     }
 }

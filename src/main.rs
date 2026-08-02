@@ -1,10 +1,12 @@
 mod cli_console;
 mod bot_service;
 mod app_state;
+mod device_state;
 mod event_dispatcher;
 mod macro_vault;
 mod port_bus;
 mod presets;
+mod runtime_storage;
 mod sara_engine;
 mod status_hud;
 mod vector_profiles;
@@ -50,6 +52,7 @@ const CONTROL_FRAME_BOTTOM_MARGIN: f32 = 8.0;
 const FOOTER_CONTENT_HEIGHT: f32 = 18.0;
 
 fn main() -> Result<(), eframe::Error> {
+    runtime_storage::initialize().expect("temporary runtime storage initializes");
     let state: SharedState = Arc::new(Mutex::new(ControllerConfig::default()));
     let bus: SharedBus = Arc::new(Mutex::new(BusInterface::create_instance()));
 
@@ -191,6 +194,12 @@ struct TelebotDashboard {
     rename_dialog_profile: Option<String>,
     rename_dialog_draft: String,
     rename_dialog_anchor: Option<egui::Pos2>,
+}
+
+impl Drop for TelebotDashboard {
+    fn drop(&mut self) {
+        runtime_storage::cleanup();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
