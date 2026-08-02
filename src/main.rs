@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
 use parking_lot::Mutex;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use event_dispatcher::EventDispatcher;
 use app_state::{SavedControlState, WeaponSettings};
@@ -1664,6 +1665,9 @@ fn capture_egui_keyboard_bind(ctx: &egui::Context) -> Option<String> {
             egui::Event::Key { key, pressed: true, .. } if !egui_key_requires_native_identity(*key) => {
                 egui_key_bind(*key).map(str::to_string)
             }
+            egui::Event::Key { key, pressed: true, .. } => {
+                numpad_bind_from_pressed_virtual_key(*key, is_virtual_key_pressed)
+            }
             _ => None,
         })
     });
@@ -1680,6 +1684,30 @@ fn capture_egui_keyboard_bind(ctx: &egui::Context) -> Option<String> {
             }
         })
     })
+}
+
+fn numpad_bind_from_pressed_virtual_key(
+    key: egui::Key,
+    is_virtual_key_pressed: impl Fn(u32) -> bool,
+) -> Option<String> {
+    let virtual_key = match key {
+        egui::Key::Num0 => 0x60,
+        egui::Key::Num1 => 0x61,
+        egui::Key::Num2 => 0x62,
+        egui::Key::Num3 => 0x63,
+        egui::Key::Num4 => 0x64,
+        egui::Key::Num5 => 0x65,
+        egui::Key::Num6 => 0x66,
+        egui::Key::Num7 => 0x67,
+        egui::Key::Num8 => 0x68,
+        egui::Key::Num9 => 0x69,
+        _ => return None,
+    };
+    is_virtual_key_pressed(virtual_key).then(|| format!("NumPad {}", virtual_key - 0x60))
+}
+
+fn is_virtual_key_pressed(virtual_key: u32) -> bool {
+    unsafe { GetAsyncKeyState(virtual_key as i32) < 0 }
 }
 
 fn profile_grid_slot_rect(grid_rect: egui::Rect, tile_width: f32, index: usize) -> egui::Rect {
@@ -1713,7 +1741,8 @@ fn profile_grid_insertion_index(
 #[cfg(test)]
 mod profile_grid_tests {
     use super::{
-        capture_egui_keyboard_bind, egui_key_bind, profile_bind_width, profile_tile_content_height, profile_tile_layout,
+        capture_egui_keyboard_bind, egui_key_bind, numpad_bind_from_pressed_virtual_key, profile_bind_width,
+        profile_tile_content_height, profile_tile_layout,
         preview_profile_order, render_bind_button, render_profile_clear_bind_button, setup_custom_styles,
         footer_label_position, footer_layout_height, sync_modal_detail, sync_modal_title, PROFILE_BIND_HEIGHT,
         PROFILE_TILE_HEIGHT, SaraImportModalState,
@@ -1844,6 +1873,18 @@ mod profile_grid_tests {
 
         assert_eq!(capture_egui_keyboard_bind(&ctx), None);
         let _ = ctx.end_frame();
+    }
+
+    #[test]
+    fn numpad_fallback_keeps_the_numpad_identity() {
+        assert_eq!(
+            numpad_bind_from_pressed_virtual_key(egui::Key::Num1, |virtual_key| virtual_key == 0x61),
+            Some("NumPad 1".to_string()),
+        );
+        assert_eq!(
+            numpad_bind_from_pressed_virtual_key(egui::Key::Num1, |_| false),
+            None,
+        );
     }
 
     #[test]
