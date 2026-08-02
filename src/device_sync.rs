@@ -1,4 +1,5 @@
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app_state::SavedControlState;
@@ -6,6 +7,71 @@ use crate::device_state::{DeviceArchive, RestoredState};
 use crate::port_bus::{DeviceCapabilities, SharedBus};
 
 const EXPORT_DEBOUNCE: Duration = Duration::from_millis(300);
+const SUCCESS_DISPLAY_DURATION: Duration = Duration::from_millis(900);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncStage {
+    Idle,
+    Checking,
+    Restoring,
+    Preparing,
+    Saving,
+    Restored,
+    Saved,
+    Error,
+}
+
+impl SyncStage {
+    pub fn blocks_dashboard(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncProgress {
+    pub stage: SyncStage,
+    pub completed_bytes: usize,
+    pub total_bytes: Option<usize>,
+    pub message: String,
+}
+
+impl SyncProgress {
+    pub fn idle() -> Self {
+        Self {
+            stage: SyncStage::Idle,
+            completed_bytes: 0,
+            total_bytes: None,
+            message: "DEVICE STATE · TEMPORARY SESSION".to_string(),
+        }
+    }
+
+    pub fn phase(stage: SyncStage, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            completed_bytes: 0,
+            total_bytes: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn transfer(stage: SyncStage, completed_bytes: usize, total_bytes: usize) -> Self {
+        Self {
+            stage,
+            completed_bytes: completed_bytes.min(total_bytes),
+            total_bytes: Some(total_bytes),
+            message: String::new(),
+        }
+    }
+
+    pub fn fraction(&self) -> Option<f32> {
+        self.total_bytes
+            .map(|total_bytes| self.completed_bytes as f32 / total_bytes.max(1) as f32)
+    }
+
+    pub fn blocks_interaction(&self) -> bool {
+        self.stage.blocks_dashboard()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionAction {
@@ -73,6 +139,8 @@ pub struct DeviceSyncController {
     receiver: Option<Receiver<DeviceSyncResult>>,
     running: bool,
     status: String,
+    progress: Arc<parking_lot::Mutex<SyncProgress>>,
+    success_visible_until: Option<Instant>,
 }
 
 impl Default for DeviceSyncController {
@@ -89,11 +157,27 @@ impl DeviceSyncController {
             receiver: None,
             running: false,
             status: "DEVICE STATE · TEMPORARY SESSION".to_string(),
+            progress: Arc::new(parking_lot::Mutex::new(SyncProgress::idle())),
+            success_visible_until: None,
         }
     }
 
     pub fn status(&self) -> &str {
         &self.status
+    }
+
+    pub fn progress(&self) -> SyncProgress {
+        self.progress.lock().clone()
+    }
+
+    pub fn blocks_interaction(&self) -> bool {
+        self.progress().blocks_interaction()
+    }
+
+    pub fn close_error(&mut self) {
+        if self.progress.lock().stage == SyncStage::Error {
+            *self.progress.lock() = SyncProgress::idle();
+        }
     }
 
     pub fn mark_changed(&mut self, connected: bool) {
@@ -105,6 +189,7 @@ impl DeviceSyncController {
             }
         } else {
             self.status = "DEVICE STATE · CONNECT TO SAVE".to_string();
+            *self.progress.lock() = SyncProgress::phase(SyncStage::Idle, self.status.clone());
         }
     }
 
@@ -115,6 +200,8 @@ impl DeviceSyncController {
         } else {
             "DEVICE STATE · TEMPORARY SESSION".to_string()
         };
+        *self.progress.lock() = SyncProgress::phase(SyncStage::Idle, self.status.clone());
+        self.success_visible_until = None;
     }
 
     pub fn begin_connection_sync(&mut self, bus: SharedBus, control_state: SavedControlState) {
@@ -125,15 +212,19 @@ impl DeviceSyncController {
         self.running = true;
         self.pending_export_at = None;
         self.status = "DEVICE STATE · CHECKING CONTROLLER".to_string();
+        *self.progress.lock() = SyncProgress::phase(SyncStage::Checking, "Checking controller state");
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         let revision = self.revisions.begin_upload();
+        let progress = self.progress.clone();
         std::thread::spawn(move || {
             let result = {
                 let mut interface = bus.lock();
                 match interface.device_capabilities() {
                     Ok(capabilities) => match choose_connection_action(capabilities) {
-                        ConnectionAction::Restore => match interface.load_device_archive() {
+                        ConnectionAction::Restore => {
+                            *progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading saved controller state");
+                            match interface.load_device_archive() {
                             Ok(Some(bytes)) => match DeviceArchive::restore_to_runtime(&bytes) {
                                 Ok(restored) => DeviceSyncResult::Restored(restored),
                                 Err(error) => DeviceSyncResult::Failed {
@@ -149,8 +240,11 @@ impl DeviceSyncController {
                                 revision: None,
                                 error,
                             },
-                        },
-                        ConnectionAction::FirstUpload => match DeviceArchive::from_session(&control_state) {
+                            }
+                        }
+                        ConnectionAction::FirstUpload => {
+                            *progress.lock() = SyncProgress::phase(SyncStage::Preparing, "Preparing controller state archive");
+                            match DeviceArchive::from_session(&control_state) {
                             Ok(archive) => match interface.save_device_archive(&archive) {
                                 Ok(saved_capabilities) => DeviceSyncResult::Uploaded {
                                     revision,
@@ -167,7 +261,8 @@ impl DeviceSyncController {
                                 revision: Some(revision),
                                 error,
                             },
-                        },
+                            }
+                        }
                     },
                     Err(error) => DeviceSyncResult::Failed {
                         revision: None,
@@ -195,6 +290,8 @@ impl DeviceSyncController {
             DeviceSyncResult::Restored(_) => {
                 self.revisions.reset_to_device();
                 self.status = "DEVICE STATE · RESTORED FROM CONTROLLER".to_string();
+                *self.progress.lock() = SyncProgress::phase(SyncStage::Restored, "Controller state restored");
+                self.success_visible_until = Some(Instant::now() + SUCCESS_DISPLAY_DURATION);
             }
             DeviceSyncResult::Uploaded {
                 revision,
@@ -209,18 +306,28 @@ impl DeviceSyncController {
                     bytes,
                     free_bytes.saturating_sub(*bytes as u64),
                 );
+                *self.progress.lock() = SyncProgress::phase(SyncStage::Saved, self.status.clone());
+                self.success_visible_until = Some(Instant::now() + SUCCESS_DISPLAY_DURATION);
             }
             DeviceSyncResult::Failed { revision, error } => {
                 self.status = match revision {
                     Some(revision) => format!("DEVICE STATE · SAVE {revision} FAILED: {error}"),
                     None => format!("DEVICE STATE · ERROR: {error}"),
                 };
+                *self.progress.lock() = SyncProgress::phase(SyncStage::Error, self.status.clone());
+                self.success_visible_until = None;
             }
         }
         Some(result)
     }
 
     pub fn begin_pending_export(&mut self, bus: SharedBus, control_state: SavedControlState, connected: bool) {
+        if let Some(until) = self.success_visible_until {
+            if Instant::now() >= until {
+                self.success_visible_until = None;
+                *self.progress.lock() = SyncProgress::phase(SyncStage::Idle, self.status.clone());
+            }
+        }
         if self.running || !connected || !self.revisions.needs_upload() {
             return;
         }
@@ -232,13 +339,16 @@ impl DeviceSyncController {
         self.running = true;
         self.pending_export_at = None;
         self.status = "DEVICE STATE · SAVING".to_string();
+        *self.progress.lock() = SyncProgress::phase(SyncStage::Preparing, "Preparing controller state archive");
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         let revision = self.revisions.begin_upload();
+        let progress = self.progress.clone();
         std::thread::spawn(move || {
             let result = match DeviceArchive::from_session(&control_state) {
                 Ok(archive) => {
                     let bytes = archive.len();
+                    *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, bytes);
                     match bus.lock().save_device_archive(&archive) {
                         Ok(capabilities) => DeviceSyncResult::Uploaded {
                             revision,
@@ -264,7 +374,7 @@ impl DeviceSyncController {
 
 #[cfg(test)]
 mod tests {
-    use crate::device_sync::{choose_connection_action, ConnectionAction, RevisionState};
+    use crate::device_sync::{choose_connection_action, ConnectionAction, RevisionState, SyncProgress, SyncStage};
     use crate::port_bus::DeviceCapabilities;
 
     #[test]
@@ -300,5 +410,18 @@ mod tests {
         });
 
         assert_eq!(action, ConnectionAction::FirstUpload);
+    }
+
+    #[test]
+    fn progress_snapshot_reports_byte_fraction_after_a_transfer_begins() {
+        let progress = SyncProgress::transfer(SyncStage::Saving, 180, 540);
+
+        assert_eq!(progress.fraction(), Some(1.0 / 3.0));
+    }
+
+    #[test]
+    fn sync_stage_blocks_dashboard_until_success_delay_has_elapsed() {
+        assert!(SyncStage::Saving.blocks_dashboard());
+        assert!(!SyncStage::Idle.blocks_dashboard());
     }
 }
