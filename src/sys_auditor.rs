@@ -159,6 +159,7 @@ pub struct AuditReport {
     pub errors: Vec<String>,
 }
 
+#[allow(dead_code)]
 impl AuditReport {
     pub fn new() -> Self {
         Self { findings: Vec::new(), errors: Vec::new() }

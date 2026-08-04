@@ -1,4 +1,4 @@
-//! Read-only integration checks for simultaneous Corsair and bridge presence.
+//! Read-only integration checks for simultaneous Logitech G502 HERO and bridge presence.
 //! The test intentionally never opens a HID handle and never writes a report.
 
 use periph_manager::buffer_norm::is_target_rp2040_bridge;
@@ -10,10 +10,10 @@ fn test_simultaneous_enumeration_no_touch() {
     let mut physical_nodes = 0usize;
 
     for device in api.device_list() {
-        if device.vendor_id() != 0x1B1C || device.product_id() != 0x1B79 {
+        if device.vendor_id() != 0x046D || device.product_id() != 0xC08B {
             continue;
         }
-        let is_bridge = device.usage_page() == 0xFF42
+        let is_bridge = device.usage_page() == 0xFF00
             && device.usage() == 0x0001
             && is_target_rp2040_bridge(device.serial_number());
         if is_bridge {

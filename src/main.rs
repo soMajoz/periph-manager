@@ -1112,21 +1112,23 @@ impl TelebotDashboard {
                 settings.muzzle_boost = false;
                 changed = true;
             }
-            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Sight").size(13.5).strong().color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed |= egui::ComboBox::from_id_source("active_weapon_sight")
-                        .width(128.0)
-                        .selected_text(&settings.sight)
-                        .show_ui(ui, |ui| {
-                            for sight in &availability.sights {
-                                ui.selectable_value(&mut settings.sight, sight.to_string(), *sight);
-                            }
-                        })
-                        .response
-                        .changed();
+            if availability.sights.len() > 1 {
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Sight").size(13.5).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= egui::ComboBox::from_id_source("active_weapon_sight")
+                            .width(128.0)
+                            .selected_text(&settings.sight)
+                            .show_ui(ui, |ui| {
+                                for sight in &availability.sights {
+                                    ui.selectable_value(&mut settings.sight, sight.to_string(), *sight);
+                                }
+                            })
+                            .response
+                            .changed();
+                    });
                 });
-            });
+            }
             if availability.silencer {
                 changed |= ui.checkbox(&mut settings.silencer, RichText::new("Silencer").size(13.5).strong().color(TEXT)).changed();
             }

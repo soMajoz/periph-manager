@@ -7,18 +7,18 @@ pub enum NormError {
 
 pub fn normalize_hid_read(buffer: &[u8], len: usize) -> Result<&[u8], NormError> {
     match len {
-        64 => {
-            if buffer.len() < 64 {
+        8 | 20 | 64 => {
+            if buffer.len() < len {
                 return Err(NormError::InvalidLength(len));
             }
-            Ok(&buffer[0..64])
+            Ok(&buffer[0..len])
         },
-        65 => {
-            if buffer.len() < 65 {
+        9 | 21 | 65 => {
+            if buffer.len() < len {
                 return Err(NormError::InvalidLength(len));
             }
             if buffer[0] == 0x00 {
-                Ok(&buffer[1..65])
+                Ok(&buffer[1..len])
             } else {
                 Err(NormError::InvalidLeader(buffer[0]))
             }

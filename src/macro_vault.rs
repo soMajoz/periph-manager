@@ -127,6 +127,7 @@ impl MacroVault {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn load_macro(pack_name: &str, macro_name: &str) -> Option<MacroDefinition> {
         let index = Self::load_index().ok()?;
         let relative_path = index.packs.get(pack_name)?.get(macro_name)?;

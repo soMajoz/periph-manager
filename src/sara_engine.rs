@@ -19,6 +19,7 @@ const DEFAULT_AT: [u64; 14] = [100, 100, 89, 100, 100, 125, 120, 75, 75, 100, 15
 const DEFAULT_BULLETS: [usize; 14] = [30, 30, 30, 20, 24, 60, 100, 16, 20, 10, 15, 6, 6, 8];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum HumanizeMode { Off, Basic, Advanced }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +80,14 @@ impl SaraScriptEngine {
         let (_, _, _, has_silencer, has_muzzle_boost, has_x16_scope) = *WEAPONS
             .iter()
             .find(|weapon| weapon.0.eq_ignore_ascii_case(weapon_name))?;
-        let mut sights = vec!["None", "Holosight", "Handmade", "X8 Scope"];
+        // A profile with no optic slot must not expose a misleading `None`
+        // combo in the UI.  `None` remains the persisted/default value, but
+        // the list is intentionally empty so callers can hide the whole row.
+        let mut sights = if weapon_name.eq_ignore_ascii_case("REVOLVER") {
+            Vec::new()
+        } else {
+            vec!["None", "Holosight", "Handmade", "X8 Scope"]
+        };
         if has_x16_scope {
             sights.push("X16 Scope");
         }
@@ -243,7 +251,7 @@ mod tests {
 
         assert!(!availability.silencer);
         assert!(!availability.muzzle_boost);
-        assert!(!availability.sights.contains(&"X16 Scope"));
+        assert!(availability.sights.is_empty());
     }
 
 }

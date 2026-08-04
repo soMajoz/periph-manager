@@ -4,7 +4,7 @@
 /// Output: prints ALL findings to console + optionally to a file.
 /// Zero modifications are made to the system.
 
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::fs::File;
 use std::time::Instant;
 use std::env;
