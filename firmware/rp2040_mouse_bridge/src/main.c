@@ -17,6 +17,7 @@
 #include "tusb.h"
 
 #include "mouse_protocol.h"
+#include "ring_buffer.h"
 
 enum {
     // Matches ESP32 UART1. This leaves enough bandwidth for every 1000 Hz
@@ -97,6 +98,9 @@ static bool delivered_response_valid;
 static uint8_t delivered_response_sequence;
 static uint16_t delivered_response_signature;
 static bool reset_ack_pending;
+
+static pm1_ring_buffer_t mi01_rx_ring;
+static pm1_ring_buffer_t mi01_tx_ring;
 
 #define UART_RX_BUFFER_SIZE 16384
 static uint8_t uart_rx_buffer[UART_RX_BUFFER_SIZE];
@@ -390,8 +394,26 @@ static void flush_hid_output(void)
     }
 }
 
+static void process_mi01_transport(void)
+{
+    uint8_t rx_frame[PM1_FRAME_SIZE];
+    while (ring_pop(&mi01_rx_ring, rx_frame)) {
+        // Safe main-loop processing of isolated MI_01 interrupt OUT reports (Issue #2273).
+        (void)rx_frame;
+    }
+    if (tud_hid_n_ready(1) && mi01_tx_ring.count > 0) {
+        uint8_t tx_frame[PM1_FRAME_SIZE];
+        if (ring_pop(&mi01_tx_ring, tx_frame)) {
+            tud_hid_n_report(1, 0, tx_frame, PM1_FRAME_SIZE);
+        }
+    }
+}
+
 int main(void)
 {
+    ring_init(&mi01_rx_ring);
+    ring_init(&mi01_tx_ring);
+
     uart_init(uart0, UART_BAUD);
     gpio_set_function(0, GPIO_FUNC_UART); // GP0: ESP32 GPIO18 RX
     gpio_set_function(1, GPIO_FUNC_UART); // GP1: ESP32 GPIO17 TX
@@ -413,6 +435,7 @@ int main(void)
         tud_task();
         receive_uart();
         flush_hid_output();
+        process_mi01_transport();
     }
 }
 
@@ -449,6 +472,10 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            hid_report_type_t report_type, const uint8_t *buffer,
                            uint16_t buffer_size)
 {
+    if (instance == 1 && report_id == 0 && buffer_size <= PM1_FRAME_SIZE) {
+        ring_push(&mi01_rx_ring, buffer, buffer_size);
+        return;
+    }
     if (instance != 0 || report_id != HID_CONTROL_REPORT_ID || report_type != HID_REPORT_TYPE_FEATURE ||
         buffer_size < 2 || buffer[1] > LINK_FRAGMENT_DATA || (uint16_t)(buffer[1] + 2) > buffer_size) {
         return;
@@ -460,6 +487,17 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
         return;
     }
     send_control_frame(LINK_TYPE_COMMAND, buffer, (size_t)buffer[1] + 2);
+}
+
+void tud_umount_cb(void)
+{
+    ring_flush(&mi01_rx_ring);
+    ring_flush(&mi01_tx_ring);
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
 }
 
 void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol) {
