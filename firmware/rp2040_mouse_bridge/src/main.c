@@ -16,6 +16,7 @@
 #include "pico/time.h"
 #include "tusb.h"
 
+#include "aux_interfaces.h"
 #include "mouse_protocol.h"
 #include "ring_buffer.h"
 
@@ -443,6 +444,9 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                hid_report_type_t report_type, uint8_t *buffer,
                                uint16_t request_length)
 {
+    if (instance >= 2) {
+        return handle_aux_get_report(instance, report_id, buffer, request_length);
+    }
     if (instance != 0 || report_id != HID_CONTROL_REPORT_ID || report_type != HID_REPORT_TYPE_FEATURE ||
         request_length < HID_FEATURE_BYTES) {
         return 0;
@@ -472,6 +476,10 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            hid_report_type_t report_type, const uint8_t *buffer,
                            uint16_t buffer_size)
 {
+    if (instance >= 2) {
+        (void)handle_aux_set_report(instance, report_id, buffer, buffer_size);
+        return;
+    }
     if (instance == 1 && report_id == 0 && buffer_size <= PM1_FRAME_SIZE) {
         ring_push(&mi01_rx_ring, buffer, buffer_size);
         return;

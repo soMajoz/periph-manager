@@ -14,6 +14,7 @@ project(rp2040_mouse_bridge C CXX ASM)
 pico_sdk_init()
 
 add_executable(rp2040_mouse_bridge
+    src/aux_interfaces.c
     src/main.c
     src/mouse_protocol.c
     src/ring_buffer.c
