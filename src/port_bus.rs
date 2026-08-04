@@ -3,12 +3,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use hidapi::{HidApi, HidDevice};
 use parking_lot::Mutex;
 use serialport::{SerialPort, SerialPortType};
 
 const PM1_CHUNK_RAW_BYTES: usize = 180;
 const PM1_MAX_LINE_BYTES: usize = 512;
 const PM1_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+const PM1_HID_REPLY_TIMEOUT: Duration = Duration::from_millis(350);
+const HID_REPORT_ID: u8 = 0x01;
+const HID_REPORT_BYTES: usize = 64;
+const HID_FRAGMENT_BYTES: usize = 60;
+const HID_FLAG_START: u8 = 0x80;
+const HID_FLAG_END: u8 = 0x40;
+const HID_FLAG_RESET: u8 = 0x20;
+
+fn is_rp2040_hidden_bridge(device: &hidapi::DeviceInfo) -> bool {
+    matches!(
+        (device.vendor_id(), device.product_id()),
+        (0xCAFE, 0x4001) | (0x1B1C, 0x1B79)
+    ) && device.usage_page() == 0xFF42
+        && device.usage() == 0x0001
+        && periph_manager::buffer_norm::is_target_rp2040_bridge(device.serial_number())
+}
+
+enum ControllerTransport {
+    Rp2040Hid(HidDevice),
+    DirectEsp32(Box<dyn SerialPort>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceCapabilities {
@@ -43,7 +65,7 @@ fn clamp_transfer_progress(completed: usize, total: usize) -> (usize, usize) {
 }
 
 pub struct BusInterface {
-    active_stream: Option<Box<dyn SerialPort>>,
+    active_stream: Option<ControllerTransport>,
     device_path: String,
 }
 
@@ -58,6 +80,21 @@ impl BusInterface {
     pub fn scan_controllers() -> Vec<String> {
         let mut usb_devices = Vec::new();
         let mut legacy_devices = Vec::new();
+
+        if let Ok(api) = HidApi::new() {
+            for device in api.device_list() {
+                if is_rp2040_hidden_bridge(device) {
+                    let serial_part = device.serial_number()
+                        .map(|s| format!(" #{s}"))
+                        .unwrap_or_default();
+                    usb_devices.push(format!(
+                        "HID:{:04x}:{:04x}{serial_part}",
+                        device.vendor_id(),
+                        device.product_id(),
+                    ));
+                }
+            }
+        }
 
         if let Ok(ports) = serialport::available_ports() {
             for p in ports {
@@ -89,12 +126,30 @@ impl BusInterface {
 
     pub fn attach(&mut self, port: &str) -> Result<String, String> {
         self.detach();
+        if port.starts_with("HID:") || port.to_uppercase() == "RP2040_HID" {
+            let api = HidApi::new().map_err(|error| format!("HID error: {error}"))?;
+            for info in api.device_list() {
+                if is_rp2040_hidden_bridge(info) {
+                    let device = info.open_device(&api)
+                        .map_err(|error| format!("Could not open bridge: {error}"))?;
+                    let mut probe = [0_u8; 65];
+                    probe[0] = 0x00;
+                    probe[1] = HID_REPORT_ID;
+                    device.write(&probe)
+                        .map_err(|error| format!("Bridge read fault: {error}"))?;
+                    self.active_stream = Some(ControllerTransport::Rp2040Hid(device));
+                    self.device_path = port.to_string();
+                    return Ok(format!("Controller synchronized on {port}"));
+                }
+            }
+            return Err("Bridge device disconnected.".to_string());
+        }
         match serialport::new(port, 115200)
             .timeout(Duration::from_millis(50))
             .open()
         {
             Ok(p) => {
-                self.active_stream = Some(p);
+                self.active_stream = Some(ControllerTransport::DirectEsp32(p));
                 self.device_path = port.to_string();
                 Ok(format!("Controller synchronized on {}", port))
             }
@@ -112,19 +167,27 @@ impl BusInterface {
     }
 
     pub fn transmit_packet(&mut self, payload: &str) -> Result<(), String> {
-        if let Some(stream) = &mut self.active_stream {
-            let mut buf = payload.to_string();
-            if !buf.ends_with('\n') && !buf.ends_with('\r') {
-                buf.push('\n');
+        let mut buf = payload.to_string();
+        if !buf.ends_with('\n') && !buf.ends_with('\r') {
+            buf.push('\n');
+        }
+        match self.active_stream.as_mut() {
+            Some(ControllerTransport::Rp2040Hid(device)) => {
+                if let Err(error) = Self::hid_send_line(device, buf.as_bytes()) {
+                    self.active_stream = None;
+                    return Err(error);
+                }
+                Ok(())
             }
-            if let Err(e) = stream.write_all(buf.as_bytes()) {
-                self.active_stream = None;
-                return Err(format!("Stream fault: {}", e));
+            Some(ControllerTransport::DirectEsp32(stream)) => {
+                if let Err(e) = stream.write_all(buf.as_bytes()) {
+                    self.active_stream = None;
+                    return Err(format!("Stream fault: {}", e));
+                }
+                let _ = stream.flush();
+                Ok(())
             }
-            let _ = stream.flush();
-            Ok(())
-        } else {
-            Err("Controller disconnected".to_string())
+            None => Err("Controller disconnected".to_string()),
         }
     }
 
@@ -224,22 +287,130 @@ impl BusInterface {
     }
 
     fn read_response_line(&mut self) -> Result<String, String> {
-        let deadline = Instant::now() + PM1_REPLY_TIMEOUT;
+        match self.active_stream.as_mut() {
+            Some(ControllerTransport::Rp2040Hid(device)) => Self::hid_read_line_with_timeout(device, PM1_HID_REPLY_TIMEOUT),
+            Some(ControllerTransport::DirectEsp32(stream)) => Self::serial_read_line_with_timeout(stream, PM1_REPLY_TIMEOUT),
+            None => Err("Controller disconnected".to_string()),
+        }
+    }
+
+    fn serial_read_line_with_timeout(stream: &mut Box<dyn SerialPort>, timeout: Duration) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
         let mut output = Vec::with_capacity(96);
-        let Some(stream) = &mut self.active_stream else { return Err("Controller disconnected".to_string()); };
         while Instant::now() < deadline {
             let mut byte = [0_u8; 1];
             match stream.read(&mut byte) {
                 Ok(1) if byte[0] == b'\n' || byte[0] == b'\r' => {
-                    if !output.is_empty() { return String::from_utf8(output).map_err(|_| "Controller sent a non-text response.".to_string()); }
+                    if !output.is_empty() {
+                        return String::from_utf8(output)
+                            .map_err(|_| "Controller sent a non-text response.".to_string());
+                    }
                 }
                 Ok(1) => {
-                    if output.len() >= PM1_MAX_LINE_BYTES { return Err("Controller response is too long.".to_string()); }
+                    if output.len() >= PM1_MAX_LINE_BYTES {
+                        return Err("Controller response is too long.".to_string());
+                    }
                     output.push(byte[0]);
                 }
                 Ok(_) => {}
                 Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
                 Err(error) => return Err(format!("Controller read fault: {error}")),
+            }
+        }
+        Err("Controller did not answer in time.".to_string())
+    }
+
+    fn hid_send_line(device: &HidDevice, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > PM1_MAX_LINE_BYTES {
+            return Err("Controller command is too long.".to_string());
+        }
+        for (index, part) in bytes.chunks(HID_FRAGMENT_BYTES).enumerate() {
+            let mut report = [0_u8; HID_REPORT_BYTES];
+            report[0] = HID_REPORT_ID;
+            report[1] = (if index == 0 { HID_FLAG_START } else { 0 })
+                | (if (index + 1) * HID_FRAGMENT_BYTES >= bytes.len() { HID_FLAG_END } else { 0 });
+            report[2] = part.len() as u8;
+            report[3..3 + part.len()].copy_from_slice(part);
+            let mut write_buf = [0_u8; 65];
+            write_buf[0] = 0x00;
+            write_buf[1..65].copy_from_slice(&report);
+            device.write(&write_buf)
+                .map_err(|error| format!("RP2040 HID write failed: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn hid_reset_link(device: &HidDevice) -> Result<(), String> {
+        let mut report = [0_u8; HID_REPORT_BYTES];
+        report[0] = HID_REPORT_ID;
+        report[1] = HID_FLAG_RESET;
+        report[2] = 0;
+        let mut write_buf = [0_u8; 65];
+        write_buf[0] = 0x00;
+        write_buf[1..65].copy_from_slice(&report);
+        device.write(&write_buf)
+            .map_err(|error| format!("RP2040 HID reset failed: {error}"))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let mut read_buf = [0_u8; 65];
+            let received = device.read_timeout(&mut read_buf, 50)
+                .map_err(|error| format!("RP2040 HID reset read failed: {error}"))?;
+            if received == 0 {
+                continue;
+            }
+            if let Ok(response) = periph_manager::buffer_norm::normalize_hid_read(&read_buf, received) {
+                if response.len() >= 3 && response[0] == HID_REPORT_ID &&
+                    response[1] == HID_FLAG_RESET && response[2] == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        Err("RP2040 HID bridge did not confirm session reset.".to_string())
+    }
+
+    fn hid_read_line_with_timeout(device: &HidDevice, timeout: Duration) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        let mut output = Vec::with_capacity(96);
+        let mut started = false;
+        while Instant::now() < deadline {
+            let remaining_ms = (deadline.saturating_duration_since(Instant::now()).as_millis() as i32).max(1);
+            let mut read_buf = [0_u8; 65];
+            let received = device.read_timeout(&mut read_buf, remaining_ms)
+                .map_err(|error| format!("RP2040 HID read failed: {error}"))?;
+            if received == 0 {
+                continue;
+            }
+            let report = match periph_manager::buffer_norm::normalize_hid_read(&read_buf, received) {
+                Ok(norm) => norm,
+                Err(_) => continue,
+            };
+            if report.len() < 3 || report[0] != HID_REPORT_ID {
+                continue;
+            }
+            let flags = report[1];
+            let count = report[2] as usize;
+            if count > HID_FRAGMENT_BYTES || 3 + count > report.len() {
+                return Err("RP2040 returned a malformed control response.".to_string());
+            }
+            if flags == 0 && count == 0 {
+                continue;
+            }
+            if flags & HID_FLAG_START != 0 {
+                output.clear();
+                started = true;
+            }
+            if !started {
+                continue;
+            }
+            if output.len() + count > PM1_MAX_LINE_BYTES {
+                return Err("Controller response is too long.".to_string());
+            }
+            output.extend_from_slice(&report[3..3 + count]);
+            if flags & HID_FLAG_END != 0 {
+                while matches!(output.last(), Some(b'\n' | b'\r')) {
+                    output.pop();
+                }
+                return String::from_utf8(output).map_err(|_| "Controller sent a non-text response.".to_string());
             }
         }
         Err("Controller did not answer in time.".to_string())
