@@ -27,3 +27,6 @@ pub fn is_target_rp2040_bridge(serial: Option<&str>) -> bool {
         _ => false,
     }
 }
+
+pub use is_target_rp2040_bridge as is_bridge_serial;
+
