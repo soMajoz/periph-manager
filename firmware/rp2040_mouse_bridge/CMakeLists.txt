@@ -15,6 +15,7 @@ pico_sdk_init()
 
 add_executable(rp2040_mouse_bridge
     src/main.c
+    src/serial_generator.c
     src/usb_descriptors.c
 )
 
