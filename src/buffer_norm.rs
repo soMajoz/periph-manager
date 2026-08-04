@@ -7,8 +7,16 @@ pub enum NormError {
 
 pub fn normalize_hid_read(buffer: &[u8], len: usize) -> Result<&[u8], NormError> {
     match len {
-        64 => Ok(&buffer[0..64]),
+        64 => {
+            if buffer.len() < 64 {
+                return Err(NormError::InvalidLength(len));
+            }
+            Ok(&buffer[0..64])
+        },
         65 => {
+            if buffer.len() < 65 {
+                return Err(NormError::InvalidLength(len));
+            }
             if buffer[0] == 0x00 {
                 Ok(&buffer[1..65])
             } else {
@@ -19,14 +27,19 @@ pub fn normalize_hid_read(buffer: &[u8], len: usize) -> Result<&[u8], NormError>
     }
 }
 
+/// Enforces No-Touch safety filtering for the Logitech G502 HERO bridge.
+/// Genuine Logitech G502 HERO mice typically have serial numbers ending in
+/// numerical sequences (like "3332") and never match our "4B" suffix.
+/// By checking that the serial is exactly 12 characters, starts with "157832",
+/// and ends with "4B", we strictly isolate our RP2040 bridge firmware and
+/// never touch or send commands to genuine physical Logitech G502 hardware.
 pub fn is_target_rp2040_bridge(serial: Option<&str>) -> bool {
     match serial {
-        Some(s) if s.len() == 32 => {
-            s.starts_with("1302200CAA3E") && s.ends_with("1A4B")
+        Some(s) if s.len() == 12 => {
+            s.starts_with("157832") && s.ends_with("4B")
         },
         _ => false,
     }
 }
 
 pub use is_target_rp2040_bridge as is_bridge_serial;
-
