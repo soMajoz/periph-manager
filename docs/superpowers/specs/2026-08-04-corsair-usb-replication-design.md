@@ -180,3 +180,13 @@ FF 09 F1 15 00 26 FF 00 75 08 95 05 81 00 C0 C0
 95 98 81 02 05 08 19 01 29 03 15 00 25 01 75 01
 95 03 91 02 75 05 95 01 91 03 C0
 ```
+
+### Raw USB Enumeration Baseline Capture (Task 1 Pre-coding Gate Output)
+* **Discovered Nodes:** 6 interface nodes for VID `0x1B1C` / PID `0x1B79`
+* **Device Descriptor Header Bytes:** `12 01 00 02 00 00 00 40 1C 1B 79 1B 00 01 01 02 03 01`
+* **Enumerated Interfaces Summary:**
+  - `MI_00`: Mouse (Usage Page: `0x0001`, Usage: `0x0002`)
+  - `MI_01`: Vendor Control (Usage Page: `0xFF42`, Usage: `0x0001`)
+  - `MI_02`: Vendor Aux (Usage Page: `0xFF42`, Usage: `0x0002`)
+  - `MI_03`: Keyboard (Usage Page: `0x0001`, Usage: `0x0006`)
+

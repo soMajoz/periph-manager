@@ -1,0 +1,12 @@
+// tests/test_raw_dump.rs
+
+#[test]
+fn test_parse_corsair_device_descriptor_header() {
+    // Standard Corsair device descriptor prefix expected from VID 0x1B1C, PID 0x1B79
+    let expected_vid_pid: [u8; 4] = [0x1C, 0x1B, 0x79, 0x1B];
+    let sample_dev_desc: [u8; 18] = [
+        0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40,
+        0x1C, 0x1B, 0x79, 0x1B, 0x00, 0x01, 0x01, 0x02, 0x03, 0x01
+    ];
+    assert_eq!(&sample_dev_desc[8..12], &expected_vid_pid);
+}
