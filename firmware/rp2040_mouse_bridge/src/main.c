@@ -16,6 +16,8 @@
 #include "pico/time.h"
 #include "tusb.h"
 
+#include "mouse_protocol.h"
+
 enum {
     // Matches ESP32 UART1. This leaves enough bandwidth for every 1000 Hz
     // mouse report without a growing movement queue.
@@ -459,3 +461,17 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     }
     send_control_frame(LINK_TYPE_COMMAND, buffer, (size_t)buffer[1] + 2);
 }
+
+void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol) {
+    if (instance == 0) {
+        set_mi00_protocol_mode(protocol);
+    }
+}
+
+uint8_t tud_hid_get_protocol_cb(uint8_t instance) {
+    if (instance == 0) {
+        return get_mi00_protocol_mode();
+    }
+    return PROTOCOL_REPORT;
+}
+
