@@ -5,15 +5,17 @@
 
 enum {
     ITF_NUM_MOUSE = 0,
-    ITF_NUM_VENDOR_CTRL,
-    ITF_NUM_VENDOR_AUX,
-    ITF_NUM_KEYBOARD,
-    ITF_NUM_TOTAL
+    ITF_NUM_VENDOR = 1,
+    ITF_NUM_TOTAL = 2
 };
 
-extern const uint8_t hid_report_desc_mi00[80];
-extern const uint8_t hid_report_desc_mi01[34];
-extern const uint8_t hid_report_desc_mi02[21];
-extern const uint8_t hid_report_desc_mi03[59];
+#define EPNUM_MOUSE   0x81
+#define EPNUM_VENDOR  0x82
+
+#define CFG_TUD_HID_EP_BUFSIZE_MOUSE   8
+#define CFG_TUD_HID_EP_BUFSIZE_VENDOR  20
+
+extern const uint8_t hid_report_desc_mi00[73];
+extern const uint8_t hid_report_desc_mi01[174];
 
 #endif // USB_DESCRIPTORS_H
