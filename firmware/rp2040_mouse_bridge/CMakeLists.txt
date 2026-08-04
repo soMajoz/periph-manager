@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.17)
+
+if (NOT PICO_SDK_PATH)
+    if (DEFINED ENV{PICO_SDK_PATH})
+        set(PICO_SDK_PATH $ENV{PICO_SDK_PATH})
+    else()
+        message(FATAL_ERROR "Set PICO_SDK_PATH to a Raspberry Pi Pico SDK installation.")
+    endif()
+endif()
+
+include(${PICO_SDK_PATH}/external/pico_sdk_import.cmake)
+
+project(rp2040_mouse_bridge C CXX ASM)
+pico_sdk_init()
+
+add_executable(rp2040_mouse_bridge
+    src/main.c
+    src/usb_descriptors.c
+)
+
+target_include_directories(rp2040_mouse_bridge PRIVATE src)
+target_link_libraries(rp2040_mouse_bridge
+    pico_stdlib
+    hardware_uart
+    tinyusb_device
+    tinyusb_board
+)
+
+target_compile_features(rp2040_mouse_bridge PRIVATE c_std_11)
+target_compile_options(rp2040_mouse_bridge PRIVATE -Wall -Wextra -Werror)
+
+# USB is reserved for the HID mouse; diagnostic output is intentionally off.
+pico_enable_stdio_usb(rp2040_mouse_bridge 0)
+pico_enable_stdio_uart(rp2040_mouse_bridge 0)
+pico_add_extra_outputs(rp2040_mouse_bridge)
+
