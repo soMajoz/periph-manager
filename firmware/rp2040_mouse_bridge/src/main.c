@@ -1,4 +1,6 @@
-// RP2040 bridge: USB HID mouse plus a private HID Feature Report transport.
+// RP2040 bridge: USB HID mouse plus a private MI_01 Interrupt IN/OUT
+// transport.  The legacy Feature Report callbacks remain available for
+// compatibility, but the desktop client uses the isolated interrupt queues.
 // UART0 GP0/GP1 connects only to the ESP32-S3.  Mouse reports travel ESP->RP
 // as 0xA5 frames; controller state travels in both directions as 0x5A frames.
 
@@ -19,6 +21,7 @@
 #include "aux_interfaces.h"
 #include "mouse_protocol.h"
 #include "ring_buffer.h"
+#include "usb_descriptors.h"
 
 enum {
     // Matches ESP32 UART1. This leaves enough bandwidth for every 1000 Hz
@@ -42,26 +45,17 @@ enum {
     EVENT_CONNECTED = 0x02,
     EVENT_DISCONNECTED = 0x03,
     EVENT_QUEUE_LENGTH = 64,
-    // Responses are intentionally acknowledged after the host has fetched
-    // the Feature Report.  This keeps the UART stream back-pressured by the
-    // HID host instead of allowing a long archive to overrun RP2040 RAM.
+    // The legacy Feature queue is bounded so a host that still uses GET_REPORT
+    // keeps the UART stream back-pressured.  MI_01 Interrupt responses are
+    // acknowledged when their private queue admission succeeds.
     FEATURE_QUEUE_LENGTH = 32,
-    HID_MOUSE_REPORT_ID = 1,
-    HID_CONTROL_REPORT_ID = 2,
+    HID_CONTROL_REPORT_ID = VENDOR_REPORT_ID_LONG,
     HID_FEATURE_BYTES = 63,
     HID_RESET_FLAG = 1u << 7,
 };
 
-typedef struct __attribute__((packed)) {
-    uint8_t buttons;
-    int8_t x;
-    int8_t y;
-    int8_t wheel;
-    int8_t pan;
-} pm_hid_mouse_report_t;
-
 typedef struct {
-    uint8_t buttons;
+    uint16_t buttons;
     int16_t x;
     int16_t y;
     int8_t wheel;
@@ -93,6 +87,7 @@ static feature_fragment_t feature_queue[FEATURE_QUEUE_LENGTH];
 static volatile uint8_t feature_read;
 static volatile uint8_t feature_write;
 static bool pending_response_valid;
+static bool pending_response_mi01;
 static uint8_t pending_response_sequence;
 static uint16_t pending_response_signature;
 static bool delivered_response_valid;
@@ -158,11 +153,6 @@ static int16_t decode_i16_le(const uint8_t *value)
     return (int16_t)((uint16_t)value[0] | ((uint16_t)value[1] << 8u));
 }
 
-static int8_t clamp_i8(int16_t value)
-{
-    return value > 127 ? 127 : (value < -127 ? -127 : (int8_t)value);
-}
-
 static bool queue_event(mouse_event_t event)
 {
     const uint8_t next = (uint8_t)((queue_write + 1u) % EVENT_QUEUE_LENGTH);
@@ -218,6 +208,7 @@ static void reset_feature_state(void)
     feature_read = 0;
     feature_write = 0;
     pending_response_valid = false;
+    pending_response_mi01 = false;
     delivered_response_valid = false;
     reset_ack_pending = false;
 }
@@ -241,6 +232,21 @@ static void send_response_ack(uint8_t sequence)
 {
     const uint8_t acknowledgement[2] = {1, sequence};
     send_control_frame(LINK_TYPE_RESPONSE_ACK, acknowledgement, sizeof(acknowledgement));
+}
+
+static bool queue_mi01_report(uint8_t flags, uint8_t length, const uint8_t *data)
+{
+    if (length > (PM1_FRAME_SIZE - 3) || (length > 0 && data == NULL)) {
+        return false;
+    }
+    uint8_t report[PM1_FRAME_SIZE] = {0};
+    report[0] = HID_CONTROL_REPORT_ID;
+    report[1] = flags;
+    report[2] = length;
+    if (length > 0) {
+        memcpy(&report[3], data, length);
+    }
+    return ring_push(&mi01_tx_ring, report, PM1_FRAME_SIZE);
 }
 
 static void process_mouse_packet(const uint8_t *packet)
@@ -285,11 +291,16 @@ static void process_control_packet(const uint8_t *packet, size_t length)
 
     if (packet[3] == LINK_TYPE_RESET) {
         reset_feature_state();
+        ring_flush(&mi01_tx_ring);
         return;
     }
     if (packet[3] == LINK_TYPE_RESET_ACK) {
         reset_feature_state();
+        ring_flush(&mi01_tx_ring);
         reset_ack_pending = true;
+        // Interrupt IN has no GET_REPORT callback.  Mirror the reset
+        // acknowledgement into the private MI_01 queue for the desktop host.
+        (void)queue_mi01_report(HID_RESET_FLAG, 0, NULL);
         return;
     }
     if (packet[3] == LINK_TYPE_RESPONSE) {
@@ -302,6 +313,17 @@ static void process_control_packet(const uint8_t *packet, size_t length)
         // normal Feature GET path below.
         if (pending_response_valid && pending_response_sequence == packet[2] &&
             pending_response_signature == signature) {
+            // A previous MI_01 copy may have been queued while the UART ACK
+            // was lost.  Re-acknowledge it without duplicating the report. If
+            // only the legacy Feature queue accepted it, retry the MI_01
+            // enqueue now that space may have become available.
+            if (pending_response_mi01) {
+                send_response_ack(packet[2]);
+            } else if (packet[1] >= 2 &&
+                       queue_mi01_report(packet[4], (uint8_t)(packet[1] - 2), &packet[6])) {
+                pending_response_mi01 = true;
+                send_response_ack(packet[2]);
+            }
             return;
         }
         if (delivered_response_valid && delivered_response_sequence == packet[2] &&
@@ -309,10 +331,21 @@ static void process_control_packet(const uint8_t *packet, size_t length)
             send_response_ack(packet[2]);
             return;
         }
-        if (queue_feature_fragment(packet[2], &packet[4], packet[1])) {
+        const bool queued_feature = queue_feature_fragment(packet[2], &packet[4], packet[1]);
+        const bool queued_mi01 = packet[1] >= 2 &&
+            queue_mi01_report(packet[4], (uint8_t)(packet[1] - 2), &packet[6]);
+        if (queued_feature || queued_mi01) {
             pending_response_valid = true;
+            pending_response_mi01 = queued_mi01;
             pending_response_sequence = packet[2];
             pending_response_signature = signature;
+            // The MI_01 path is interrupt based, so there is no subsequent
+            // GET_REPORT callback from which to acknowledge the UART frame.
+            // A successful private-queue copy provides the required
+            // back-pressure; the host will fetch the queued report via IN.
+            if (queued_mi01) {
+                send_response_ack(packet[2]);
+            }
         }
     }
 }
@@ -371,23 +404,36 @@ static void flush_hid_output(void)
         return;
     }
     has_pending_event = true;
-    if (!tud_hid_n_ready(0)) {
+    if (!tud_hid_n_ready(ITF_NUM_MOUSE)) {
         return;
     }
-    pm_hid_mouse_report_t report = {
-        .buttons = pending_event.buttons,
-        .x = clamp_i8(pending_event.x),
-        .y = clamp_i8(pending_event.y),
-        .wheel = pending_event.wheel,
-        .pan = pending_event.pan,
-    };
-    if (!tud_hid_n_report(0, HID_MOUSE_REPORT_ID, &report, sizeof(report))) {
+    uint8_t report[CFG_TUD_HID_EP_BUFSIZE_MOUSE] = {0};
+    const size_t report_length = serialize_mi00_report(
+        pending_event.buttons,
+        pending_event.x,
+        pending_event.y,
+        pending_event.wheel,
+        pending_event.pan,
+        report,
+        sizeof(report));
+    if (report_length == 0 || !tud_hid_n_report(ITF_NUM_MOUSE, 0, report, report_length)) {
         return;
     }
-    pending_event.x -= report.x;
-    pending_event.y -= report.y;
-    pending_event.wheel -= report.wheel;
-    pending_event.pan -= report.pan;
+    if (get_mi00_protocol_mode() == PROTOCOL_BOOT) {
+        const int16_t sent_x = (int8_t)report[1];
+        const int16_t sent_y = (int8_t)report[2];
+        pending_event.x -= sent_x;
+        pending_event.y -= sent_y;
+        pending_event.wheel = 0;
+        pending_event.pan = 0;
+    } else {
+        const int16_t sent_x = (int16_t)((uint16_t)report[2] | ((uint16_t)report[3] << 8u));
+        const int16_t sent_y = (int16_t)((uint16_t)report[4] | ((uint16_t)report[5] << 8u));
+        pending_event.x -= sent_x;
+        pending_event.y -= sent_y;
+        pending_event.wheel = 0;
+        pending_event.pan = 0;
+    }
     const bool completed = pending_event.x == 0 && pending_event.y == 0 &&
                            pending_event.wheel == 0 && pending_event.pan == 0;
     if (completed) {
@@ -395,17 +441,44 @@ static void flush_hid_output(void)
     }
 }
 
+static void process_mi01_rx_frame(const uint8_t *frame)
+{
+    if (frame == NULL || (frame[0] != VENDOR_REPORT_ID_SHORT && frame[0] != VENDOR_REPORT_ID_LONG)) {
+        return;
+    }
+    const uint8_t flags = frame[1];
+    const uint8_t length = frame[2];
+    if (length > (PM1_FRAME_SIZE - 3)) {
+        return;
+    }
+    if (flags == HID_RESET_FLAG && length == 0) {
+        reset_feature_state();
+        ring_flush(&mi01_rx_ring);
+        ring_flush(&mi01_tx_ring);
+        const uint8_t reset = 1;
+        send_control_frame(LINK_TYPE_RESET, &reset, sizeof(reset));
+        return;
+    }
+    uint8_t payload[LINK_MAX_PAYLOAD] = {0};
+    payload[0] = flags;
+    payload[1] = length;
+    memcpy(&payload[2], &frame[3], length);
+    send_control_frame(LINK_TYPE_COMMAND, payload, (size_t)length + 2);
+}
+
 static void process_mi01_transport(void)
 {
     uint8_t rx_frame[PM1_FRAME_SIZE];
     while (ring_pop(&mi01_rx_ring, rx_frame)) {
-        // Safe main-loop processing of isolated MI_01 interrupt OUT reports (Issue #2273).
-        (void)rx_frame;
+        // The callback has already copied the endpoint buffer.  Parse and
+        // forward only from the private queue, never from TinyUSB's storage.
+        process_mi01_rx_frame(rx_frame);
     }
-    if (tud_hid_n_ready(1) && mi01_tx_ring.count > 0) {
+    if (tud_hid_n_ready(ITF_NUM_VENDOR) && mi01_tx_ring.count > 0) {
         uint8_t tx_frame[PM1_FRAME_SIZE];
-        if (ring_pop(&mi01_tx_ring, tx_frame)) {
-            tud_hid_n_report(1, 0, tx_frame, PM1_FRAME_SIZE);
+        if (ring_peek(&mi01_tx_ring, tx_frame) &&
+            tud_hid_n_report(ITF_NUM_VENDOR, 0, tx_frame, PM1_FRAME_SIZE)) {
+            (void)ring_pop(&mi01_tx_ring, tx_frame);
         }
     }
 }
@@ -444,63 +517,76 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                hid_report_type_t report_type, uint8_t *buffer,
                                uint16_t request_length)
 {
-    if (instance >= 2) {
-        return handle_aux_get_report(instance, report_id, buffer, request_length);
+    if (instance == ITF_NUM_VENDOR) {
+        (void)report_type;
+        return handle_aux_get_report(instance, report_id, buffer, request_length, &mi01_tx_ring);
     }
-    if (instance != 0 || report_id != HID_CONTROL_REPORT_ID || report_type != HID_REPORT_TYPE_FEATURE ||
-        request_length < HID_FEATURE_BYTES) {
-        return 0;
-    }
-    memset(buffer, 0, HID_FEATURE_BYTES);
-    feature_fragment_t fragment = {0};
-    if (!take_feature_fragment(&fragment)) {
-        if (reset_ack_pending) {
-            reset_ack_pending = false;
-            buffer[0] = HID_RESET_FLAG;
+    if (instance == ITF_NUM_MOUSE) {
+        if (report_type == HID_REPORT_TYPE_INPUT && buffer != NULL) {
+            uint8_t report[CFG_TUD_HID_EP_BUFSIZE_MOUSE] = {0};
+            size_t len = serialize_mi00_report(pending_event.buttons, pending_event.x, pending_event.y,
+                                               pending_event.wheel, pending_event.pan, report, sizeof(report));
+            uint16_t copy_len = (request_length < (uint16_t)len) ? request_length : (uint16_t)len;
+            memcpy(buffer, report, copy_len);
+            return copy_len;
         }
-        return HID_FEATURE_BYTES;
+        if (report_id == HID_CONTROL_REPORT_ID && report_type == HID_REPORT_TYPE_FEATURE &&
+            request_length >= HID_FEATURE_BYTES) {
+            memset(buffer, 0, HID_FEATURE_BYTES);
+            feature_fragment_t fragment = {0};
+            if (!take_feature_fragment(&fragment)) {
+                if (reset_ack_pending) {
+                    reset_ack_pending = false;
+                    buffer[0] = HID_RESET_FLAG;
+                }
+                return HID_FEATURE_BYTES;
+            }
+            pending_response_valid = false;
+            pending_response_mi01 = false;
+            delivered_response_valid = true;
+            delivered_response_sequence = fragment.sequence;
+            delivered_response_signature = response_signature(fragment.sequence, &fragment.flags,
+                                                               (size_t)fragment.length + 2);
+            buffer[0] = fragment.flags;
+            buffer[1] = fragment.length;
+            memcpy(&buffer[2], fragment.data, fragment.length);
+            send_response_ack(fragment.sequence);
+            return HID_FEATURE_BYTES;
+        }
     }
-    pending_response_valid = false;
-    delivered_response_valid = true;
-    delivered_response_sequence = fragment.sequence;
-    delivered_response_signature = response_signature(fragment.sequence, &fragment.flags,
-                                                       (size_t)fragment.length + 2);
-    buffer[0] = fragment.flags;
-    buffer[1] = fragment.length;
-    memcpy(&buffer[2], fragment.data, fragment.length);
-    send_response_ack(fragment.sequence);
-    return HID_FEATURE_BYTES;
+    // For any unexpected instance or unknown commands, safely return 0 without stalling
+    return 0;
 }
 
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            hid_report_type_t report_type, const uint8_t *buffer,
                            uint16_t buffer_size)
 {
-    if (instance >= 2) {
-        (void)handle_aux_set_report(instance, report_id, buffer, buffer_size);
+    if (instance == ITF_NUM_VENDOR) {
+        (void)report_type;
+        (void)handle_aux_set_report(instance, report_id, buffer, buffer_size, &mi01_rx_ring);
         return;
     }
-    if (instance == 1 && report_id == 0 && buffer_size <= PM1_FRAME_SIZE) {
-        ring_push(&mi01_rx_ring, buffer, buffer_size);
-        return;
+    if (instance == ITF_NUM_MOUSE) {
+        if (report_id == HID_CONTROL_REPORT_ID && report_type == HID_REPORT_TYPE_FEATURE &&
+            buffer_size >= 2 && buffer[1] <= LINK_FRAGMENT_DATA && (uint16_t)(buffer[1] + 2) <= buffer_size) {
+            if (buffer[0] == HID_RESET_FLAG && buffer[1] == 0) {
+                reset_feature_state();
+                const uint8_t reset = 1;
+                send_control_frame(LINK_TYPE_RESET, &reset, sizeof(reset));
+                return;
+            }
+            send_control_frame(LINK_TYPE_COMMAND, buffer, (size_t)buffer[1] + 2);
+        }
     }
-    if (instance != 0 || report_id != HID_CONTROL_REPORT_ID || report_type != HID_REPORT_TYPE_FEATURE ||
-        buffer_size < 2 || buffer[1] > LINK_FRAGMENT_DATA || (uint16_t)(buffer[1] + 2) > buffer_size) {
-        return;
-    }
-    if (buffer[0] == HID_RESET_FLAG && buffer[1] == 0) {
-        reset_feature_state();
-        const uint8_t reset = 1;
-        send_control_frame(LINK_TYPE_RESET, &reset, sizeof(reset));
-        return;
-    }
-    send_control_frame(LINK_TYPE_COMMAND, buffer, (size_t)buffer[1] + 2);
+    // For unexpected instances or unknown commands, discard without stalling
 }
 
 void tud_umount_cb(void)
 {
     ring_flush(&mi01_rx_ring);
     ring_flush(&mi01_tx_ring);
+    reset_feature_state();
 }
 
 void tud_suspend_cb(bool remote_wakeup_en)
@@ -509,15 +595,17 @@ void tud_suspend_cb(bool remote_wakeup_en)
 }
 
 void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol) {
-    if (instance == 0) {
+    if (instance == ITF_NUM_MOUSE) {
         set_mi00_protocol_mode(protocol);
     }
 }
 
-uint8_t tud_hid_get_protocol_cb(uint8_t instance) {
-    if (instance == 0) {
-        return get_mi00_protocol_mode();
-    }
-    return PROTOCOL_REPORT;
+bool tud_hid_set_idle_cb(uint8_t instance, uint8_t idle_rate)
+{
+    // TinyUSB stores and serves GET_IDLE per interface.  Returning true here
+    // keeps SET_IDLE successful for both interfaces without inventing a
+    // non-existent GET_IDLE callback API.
+    (void)instance;
+    (void)idle_rate;
+    return true;
 }
-
