@@ -1261,15 +1261,17 @@ impl TelebotDashboard {
     fn apply_runtime_status(&mut self, status: ControllerRuntimeStatus) {
         EventDispatcher::set_macro_execution_enabled(status.macro_enabled);
         if self.profile_engine.profile(&status.active_profile).is_some() {
-            self.selected_profile = status.active_profile.clone();
-            self.active_modules_scroll_offset = 0.0;
-            self.saved_control.selected_weapon = Some(status.active_profile.clone());
-            let available = self.profile_engine.profile_ids();
-            let refs = available.iter().map(String::as_str).collect::<Vec<_>>();
-            EventDispatcher::synchronize_profile_catalog(
-                self.saved_control.ordered_profiles(&refs),
-                Some(status.active_profile.clone()),
-            );
+            if self.selected_profile != status.active_profile {
+                self.selected_profile = status.active_profile.clone();
+                self.active_modules_scroll_offset = 0.0;
+                self.saved_control.selected_weapon = Some(status.active_profile.clone());
+                let available = self.profile_engine.profile_ids();
+                let refs = available.iter().map(String::as_str).collect::<Vec<_>>();
+                EventDispatcher::synchronize_profile_catalog(
+                    self.saved_control.ordered_profiles(&refs),
+                    Some(status.active_profile.clone()),
+                );
+            }
         }
         self.runtime_status = Some(status);
     }

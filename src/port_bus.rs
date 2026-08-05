@@ -13,7 +13,7 @@ const PM1_CHUNK_RAW_BYTES: usize = 180;
 const PM1_MAX_LINE_BYTES: usize = 512;
 const PM1_MAX_TRANSFER_BYTES: usize = 3_500_000;
 const PM1_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
-const PM1_HID_REPLY_TIMEOUT: Duration = Duration::from_millis(350);
+const PM1_HID_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 // MI_01's long vendor collection is Report ID 0x11: one report-ID byte plus
 // the 19-byte interrupt payload declared by the RP2040 descriptor. Opening
 // the short 0x10 collection or sending a 64-byte buffer makes Win32 reject
@@ -167,7 +167,11 @@ impl BusInterface {
             .timeout(Duration::from_millis(50))
             .open()
         {
-            Ok(p) => {
+            Ok(mut p) => {
+                let _ = p.write_data_terminal_ready(false);
+                let _ = p.write_request_to_send(false);
+                std::thread::sleep(Duration::from_millis(1000));
+                let _ = p.clear(serialport::ClearBuffer::Input);
                 self.active_stream = Some(ControllerTransport::DirectEsp32(p));
                 self.device_path = port.to_string();
                 Ok(format!("Controller synchronized on {}", port))
@@ -183,8 +187,11 @@ impl BusInterface {
 
     /// Releases persistent operating system handles to eliminate open-handle traces in kernel monitoring tables
     /// while preserving device coordinates for automatic transactional re-attachment upon next transmission.
+    /// Note: COM port (DirectEsp32) handles remain open to avoid DTR/RTS assertions from triggering ESP32 hardware resets.
     pub fn release_os_handle(&mut self) {
-        self.active_stream = None;
+        if matches!(self.active_stream, Some(ControllerTransport::Rp2040Hid(_))) {
+            self.active_stream = None;
+        }
     }
 
     pub fn is_active(&self) -> bool {

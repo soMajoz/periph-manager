@@ -34,14 +34,17 @@ bool handle_aux_set_report(uint8_t instance, uint8_t report_id, const uint8_t *b
     if (instance != ITF_NUM_VENDOR || buffer == NULL || bufsize == 0 || bufsize > PM1_FRAME_SIZE || rx_ring == NULL) {
         return false;
     }
-    if (report_id != 0 && report_id != VENDOR_REPORT_ID_SHORT && report_id != VENDOR_REPORT_ID_LONG) {
-        return false;
-    }
-    if (report_id == 0) {
+    if (report_id == 0 || (bufsize > 0 && buffer[0] == report_id)) {
+        if (buffer[0] != VENDOR_REPORT_ID_SHORT && buffer[0] != VENDOR_REPORT_ID_LONG) {
+            return false;
+        }
         return ring_push(rx_ring, buffer, bufsize);
     }
-    if (bufsize > PM1_FRAME_SIZE - 1) {
+    if (report_id != VENDOR_REPORT_ID_SHORT && report_id != VENDOR_REPORT_ID_LONG) {
         return false;
+    }
+    if (bufsize > PM1_FRAME_SIZE - 1) {
+        bufsize = PM1_FRAME_SIZE - 1;
     }
     uint8_t frame[PM1_FRAME_SIZE] = {0};
     frame[0] = report_id;
