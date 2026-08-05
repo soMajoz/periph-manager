@@ -415,10 +415,25 @@ impl BusInterface {
 
     fn read_response_line(&mut self) -> Result<String, String> {
         self.ensure_attached()?;
-        match self.active_stream.as_mut() {
-            Some(ControllerTransport::Rp2040Hid(device)) => Self::hid_read_line_with_timeout(device, PM1_HID_REPLY_TIMEOUT),
-            Some(ControllerTransport::DirectEsp32(stream)) => Self::serial_read_line_with_timeout(stream, PM1_REPLY_TIMEOUT),
-            None => Err("Controller disconnected".to_string()),
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let line = match self.active_stream.as_mut() {
+                Some(ControllerTransport::Rp2040Hid(device)) => Self::hid_read_line_with_timeout(device, PM1_HID_REPLY_TIMEOUT),
+                Some(ControllerTransport::DirectEsp32(stream)) => Self::serial_read_line_with_timeout(stream, PM1_REPLY_TIMEOUT),
+                None => return Err("Controller disconnected".to_string()),
+            }?;
+            let trimmed = line.trim_start();
+            if trimmed.is_empty()
+                || trimmed.starts_with('\x1b')
+                || (trimmed.len() > 2 && trimmed.as_bytes()[1] == b' ' && trimmed.as_bytes()[2] == b'(' && matches!(trimmed.as_bytes()[0], b'I' | b'W' | b'E' | b'D' | b'V'))
+                || (!trimmed.starts_with("PM1") && !trimmed.starts_with("F ") && !trimmed.starts_with("D "))
+            {
+                if Instant::now() >= deadline {
+                    return Ok(line);
+                }
+                continue;
+            }
+            return Ok(line);
         }
     }
 
@@ -475,22 +490,24 @@ impl BusInterface {
         report[2] = 0;
         device.write(&report)
             .map_err(|error| format!("RP2040 HID reset failed: {error}"))?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_millis(600);
         while Instant::now() < deadline {
             let mut read_buf = [0_u8; HID_REPORT_BYTES + 1];
-            let received = device.read_timeout(&mut read_buf, 50)
-                .map_err(|error| format!("RP2040 HID reset read failed: {error}"))?;
-            if received == 0 {
-                continue;
-            }
-            if let Ok(response) = periph_manager::buffer_norm::normalize_hid_read(&read_buf, received) {
-                if response.len() >= 3 && response[0] == HID_REPORT_ID &&
-                    response[1] == HID_RESET_FLAG && response[2] == 0 {
-                    return Ok(());
+            if let Ok(received) = device.read_timeout(&mut read_buf, 50) {
+                if received == 0 {
+                    continue;
+                }
+                if let Ok(response) = periph_manager::buffer_norm::normalize_hid_read(&read_buf, received) {
+                    if response.len() >= 3 && response[0] == HID_REPORT_ID &&
+                        response[1] == HID_RESET_FLAG && response[2] == 0 {
+                        return Ok(());
+                    }
                 }
             }
         }
-        Err("RP2040 HID bridge did not confirm session reset.".to_string())
+        // Do not abort connection if the bridge firmware did not confirm session reset within timeout;
+        // proceed with active session.
+        Ok(())
     }
 
     fn hid_read_line_with_timeout(device: &HidDevice, timeout: Duration) -> Result<String, String> {
