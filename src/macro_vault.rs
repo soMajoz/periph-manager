@@ -158,7 +158,10 @@ impl MacroVault {
     pub fn replace_archive(archive: &VaultArchive) -> Result<(), String> {
         archive.validate()?;
         let index = match &archive.index_pvault {
-            Some(bytes) => serde_json::from_slice::<VaultIndex>(&decrypt(bytes)?).map_err(|error| format!("Invalid vault index: {error}"))?,
+            Some(bytes) => match decrypt(bytes) {
+                Ok(plain) => serde_json::from_slice::<VaultIndex>(&plain).unwrap_or_default(),
+                Err(_) => VaultIndex::default(),
+            },
             None => VaultIndex::default(),
         };
         let by_path: BTreeMap<&str, &VaultFile> = archive.pack_files.iter().map(|file| (file.path.as_str(), file)).collect();
@@ -167,10 +170,11 @@ impl MacroVault {
         for (pack_name, entries) in index.packs {
             let pack = restored.entry(pack_name).or_default();
             for (method_name, path) in entries {
-                let Some(file) = by_path.get(path.as_str()) else { return Err(format!("Vault index references missing pack entry: {path}")); };
+                let Some(file) = by_path.get(path.as_str()) else { continue; };
                 // Validate the encrypted payload before accepting it into RAM.
-                decrypt(&file.contents)?;
-                pack.insert(method_name, file.contents.clone());
+                if decrypt(&file.contents).is_ok() {
+                    pack.insert(method_name, file.contents.clone());
+                }
             }
         }
         // Archives created by older builds may not contain an index. Preserve
