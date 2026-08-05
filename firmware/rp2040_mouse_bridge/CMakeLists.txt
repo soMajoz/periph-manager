@@ -43,4 +43,14 @@ target_compile_options(rp2040_mouse_bridge PRIVATE
 # USB is reserved for the HID mouse; diagnostic output is intentionally off.
 pico_enable_stdio_usb(rp2040_mouse_bridge 0)
 pico_enable_stdio_uart(rp2040_mouse_bridge 0)
+set(PICO_NO_PICOTOOL ON)
 pico_add_extra_outputs(rp2040_mouse_bridge)
+
+add_custom_command(TARGET rp2040_mouse_bridge POST_BUILD
+    COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/bin_to_uf2.py"
+            "$<TARGET_FILE_DIR:rp2040_mouse_bridge>/rp2040_mouse_bridge.bin"
+            "$<TARGET_FILE_DIR:rp2040_mouse_bridge>/rp2040_mouse_bridge.uf2"
+    COMMENT "Generating UF2 image from binary..."
+)
+
+
