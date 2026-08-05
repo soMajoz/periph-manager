@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 
 use crate::app_state::SavedControlState;
 use crate::device_state::{DeviceArchive, RestoredState};
-use crate::port_bus::{DeviceCapabilities, SharedBus};
+use crate::port_bus::{ControllerRuntimeStatus, DeviceCapabilities, SharedBus};
+use crate::profile_firmware::ProfileFirmware;
+
+const DEFAULT_PROFILE_FIRMWARE: &[u8] = include_bytes!("../firmware/profile_packages/rust_universal_modules.pmfw");
 
 const EXPORT_DEBOUNCE: Duration = Duration::from_millis(300);
 const SUCCESS_DISPLAY_DURATION: Duration = Duration::from_millis(900);
@@ -87,6 +90,40 @@ pub fn choose_connection_action(capabilities: DeviceCapabilities) -> ConnectionA
     }
 }
 
+fn synchronize_controller_profile_firmware(interface: &mut crate::port_bus::BusInterface) -> Result<Vec<u8>, String> {
+    let bundled = controller_profile_firmware(None)?;
+    match interface.load_profile_firmware()? {
+        Some(bytes) if !profile_package_contains_legacy_t1_smg(&bytes) => Ok(bytes),
+        Some(_) => {
+            // The old package shipped a phantom T1_SMG profile and universal
+            // attachment bits. Replace that known-bad package once so every
+            // client sees the same checked-in PMFW model owned by the ESP32.
+            interface.save_profile_firmware(&bundled)?;
+            Ok(bundled)
+        }
+        None => {
+            interface.save_profile_firmware(&bundled)?;
+            Ok(bundled)
+        }
+    }
+}
+
+fn profile_package_contains_legacy_t1_smg(bytes: &[u8]) -> bool {
+    ProfileFirmware::parse(bytes)
+        .map(|firmware| firmware.profiles.iter().any(|profile| profile.id.replace('_', " ").eq_ignore_ascii_case("T1 SMG")))
+        .unwrap_or(true)
+}
+
+fn apply_hot_parameters(
+    interface: &mut crate::port_bus::BusInterface,
+    state: &SavedControlState,
+) -> Result<(), String> {
+    for (key, value) in hot_parameters_for_control_state(state) {
+        interface.set_hot_parameter(&key, &value)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RevisionState {
     current: u64,
@@ -120,12 +157,16 @@ impl RevisionState {
 }
 
 pub enum DeviceSyncResult {
-    Restored(RestoredState),
+    Restored {
+        restored: RestoredState,
+        firmware: Option<Vec<u8>>,
+    },
     Uploaded {
         revision: u64,
         initial: bool,
         bytes: usize,
         free_bytes: u64,
+        firmware: Option<Vec<u8>>,
     },
     Failed {
         revision: Option<u64>,
@@ -142,6 +183,8 @@ pub struct DeviceSyncController {
     progress: Arc<parking_lot::Mutex<SyncProgress>>,
     success_visible_until: Option<Instant>,
     modal_active: bool,
+    runtime_receiver: Option<Receiver<Result<ControllerRuntimeStatus, String>>>,
+    last_runtime_poll: Instant,
 }
 
 impl Default for DeviceSyncController {
@@ -161,6 +204,8 @@ impl DeviceSyncController {
             progress: Arc::new(parking_lot::Mutex::new(SyncProgress::idle())),
             success_visible_until: None,
             modal_active: false,
+            runtime_receiver: None,
+            last_runtime_poll: Instant::now() - Duration::from_secs(1),
         }
     }
 
@@ -206,6 +251,51 @@ impl DeviceSyncController {
         *self.progress.lock() = SyncProgress::phase(SyncStage::Idle, self.status.clone());
         self.success_visible_until = None;
         self.modal_active = false;
+        self.runtime_receiver = None;
+    }
+
+    pub fn poll_runtime_status(&mut self, bus: SharedBus, connected: bool) -> Option<ControllerRuntimeStatus> {
+        let completed = if let Some(receiver) = self.runtime_receiver.as_ref() {
+            match receiver.try_recv() {
+                Ok(Ok(status)) => {
+                    self.runtime_receiver = None;
+                    Some(status)
+                }
+                Ok(Err(_)) => {
+                    self.runtime_receiver = None;
+                    None
+                }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    self.runtime_receiver = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if !connected || self.running || self.runtime_receiver.is_some() {
+            return completed;
+        }
+        // Runtime state is controller-owned, but it does not need a new OS
+        // handle four times per second.  Half-second snapshots keep pause /
+        // profile state responsive while avoiding needless HID reopen churn.
+        if self.last_runtime_poll.elapsed() < Duration::from_millis(500) {
+            return completed;
+        }
+        self.last_runtime_poll = Instant::now();
+        let (sender, receiver) = mpsc::channel();
+        self.runtime_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result = {
+                let mut interface = bus.lock();
+                let status = interface.runtime_status();
+                interface.release_os_handle();
+                status
+            };
+            let _ = sender.send(result);
+        });
+        completed
     }
 
     pub fn begin_connection_sync(&mut self, bus: SharedBus, control_state: SavedControlState) {
@@ -213,6 +303,8 @@ impl DeviceSyncController {
             return;
         }
 
+        let mut control_state = control_state;
+        control_state.sanitize();
         self.running = true;
         self.pending_export_at = None;
         self.modal_active = true;
@@ -225,65 +317,85 @@ impl DeviceSyncController {
         std::thread::spawn(move || {
             let result = {
                 let mut interface = bus.lock();
-                match interface.device_capabilities() {
+                let sync_res = match interface.device_capabilities() {
                     Ok(capabilities) => match choose_connection_action(capabilities) {
                         ConnectionAction::Restore => {
-                            *progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading saved controller state");
-                            let reading_progress = progress.clone();
-                            match interface.load_device_archive_with_progress(move |completed_bytes, total_bytes| {
-                                *reading_progress.lock() = SyncProgress::transfer(
-                                    SyncStage::Restoring,
-                                    completed_bytes,
-                                    total_bytes,
-                                );
-                            }) {
-                                Ok(Some(bytes)) => match DeviceArchive::restore_to_runtime(&bytes) {
-                                    Ok(restored) => DeviceSyncResult::Restored(restored),
-                                    Err(error) => DeviceSyncResult::Failed {
-                                        revision: None,
-                                        error: format!("Controller archive cannot be restored: {error}"),
-                                    },
-                                },
-                                Ok(None) => DeviceSyncResult::Failed {
-                                    revision: Some(revision),
-                                    error: "Controller state changed while it was being read.".to_string(),
-                                },
-                                Err(error) => DeviceSyncResult::Failed {
-                                    revision: None,
-                                    error,
-                                },
-                            }
-                        }
-                        ConnectionAction::FirstUpload => {
-                            *progress.lock() = SyncProgress::phase(SyncStage::Preparing, "Preparing controller state archive");
-                            match DeviceArchive::from_session(&control_state) {
-                                Ok(archive) => {
-                                    let archive_bytes = archive.len();
-                                    *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, archive_bytes);
-                                    let saving_progress = progress.clone();
-                                    match interface.save_device_archive_with_progress(&archive, move |completed_bytes, total_bytes| {
-                                        *saving_progress.lock() = SyncProgress::transfer(
-                                            SyncStage::Saving,
+                            match synchronize_controller_profile_firmware(&mut interface) {
+                                Err(error) => DeviceSyncResult::Failed { revision: None, error },
+                                Ok(firmware) => {
+                                    *progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading saved controller state");
+                                    let reading_progress = progress.clone();
+                                    match interface.load_device_archive_with_progress(move |completed_bytes, total_bytes| {
+                                        *reading_progress.lock() = SyncProgress::transfer(
+                                            SyncStage::Restoring,
                                             completed_bytes,
                                             total_bytes,
                                         );
                                     }) {
-                                        Ok(saved_capabilities) => DeviceSyncResult::Uploaded {
-                                            revision,
-                                            initial: true,
-                                            bytes: archive_bytes,
-                                            free_bytes: saved_capabilities.free_bytes,
+                                        Ok(Some(bytes)) => match DeviceArchive::restore_to_runtime(&bytes) {
+                                            Ok(mut restored) => {
+                                                restored.control_state.sanitize();
+                                                match apply_hot_parameters(&mut interface, &restored.control_state) {
+                                                    Ok(()) => DeviceSyncResult::Restored { restored, firmware: Some(firmware) },
+                                                    Err(error) => DeviceSyncResult::Failed { revision: None, error },
+                                                }
+                                            },
+                                            Err(error) => DeviceSyncResult::Failed {
+                                                revision: None,
+                                                error: format!("Controller archive cannot be restored: {error}"),
+                                            },
                                         },
+                                        Ok(None) => DeviceSyncResult::Failed {
+                                            revision: Some(revision),
+                                            error: "Controller state changed while it was being read.".to_string(),
+                                        },
+                                        Err(error) => DeviceSyncResult::Failed {
+                                            revision: None,
+                                            error,
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        ConnectionAction::FirstUpload => {
+                            match synchronize_controller_profile_firmware(&mut interface) {
+                                Err(error) => DeviceSyncResult::Failed { revision: None, error },
+                                Ok(firmware) => {
+                                    *progress.lock() = SyncProgress::phase(SyncStage::Preparing, "Preparing controller state archive");
+                                    match DeviceArchive::from_session(&control_state) {
+                                        Ok(archive) => {
+                                            let archive_bytes = archive.len();
+                                            *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, archive_bytes);
+                                            let saving_progress = progress.clone();
+                                            match interface.save_device_archive_with_progress(&archive, move |completed_bytes, total_bytes| {
+                                                *saving_progress.lock() = SyncProgress::transfer(
+                                                    SyncStage::Saving,
+                                                    completed_bytes,
+                                                    total_bytes,
+                                                );
+                                            }) {
+                                                Ok(saved_capabilities) => match apply_hot_parameters(&mut interface, &control_state) {
+                                                    Ok(()) => DeviceSyncResult::Uploaded {
+                                                        revision,
+                                                        initial: true,
+                                                        bytes: archive_bytes,
+                                                        free_bytes: saved_capabilities.free_bytes,
+                                                        firmware: Some(firmware),
+                                                    },
+                                                    Err(error) => DeviceSyncResult::Failed { revision: Some(revision), error },
+                                                },
+                                                Err(error) => DeviceSyncResult::Failed {
+                                                    revision: Some(revision),
+                                                    error,
+                                                },
+                                            }
+                                        }
                                         Err(error) => DeviceSyncResult::Failed {
                                             revision: Some(revision),
                                             error,
                                         },
                                     }
                                 }
-                                Err(error) => DeviceSyncResult::Failed {
-                                    revision: Some(revision),
-                                    error,
-                                },
                             }
                         }
                     },
@@ -291,7 +403,9 @@ impl DeviceSyncController {
                         revision: None,
                         error,
                     },
-                }
+                };
+                interface.release_os_handle();
+                sync_res
             };
             let _ = sender.send(result);
         });
@@ -310,7 +424,7 @@ impl DeviceSyncController {
         self.receiver = None;
         self.running = false;
         match &result {
-            DeviceSyncResult::Restored(_) => {
+            DeviceSyncResult::Restored { .. } => {
                 self.revisions.reset_to_device();
                 self.status = "DEVICE STATE · RESTORED FROM CONTROLLER".to_string();
                 *self.progress.lock() = SyncProgress::phase(SyncStage::Restored, "Controller state restored");
@@ -321,6 +435,7 @@ impl DeviceSyncController {
                 initial,
                 bytes,
                 free_bytes,
+                firmware: _,
             } => {
                 self.revisions.complete_upload(*revision);
                 self.status = format!(
@@ -360,6 +475,8 @@ impl DeviceSyncController {
             return;
         }
 
+        let mut control_state = control_state;
+        control_state.sanitize();
         self.running = true;
         self.pending_export_at = None;
         self.status = "DEVICE STATE · SAVING".to_string();
@@ -374,24 +491,30 @@ impl DeviceSyncController {
                     let bytes = archive.len();
                     *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, bytes);
                     let saving_progress = progress.clone();
-                    match bus.lock().save_device_archive_with_progress(&archive, move |completed_bytes, total_bytes| {
+                    let sync_res = match bus.lock().save_device_archive_with_progress(&archive, move |completed_bytes, total_bytes| {
                         *saving_progress.lock() = SyncProgress::transfer(
                             SyncStage::Saving,
                             completed_bytes,
                             total_bytes,
                         );
                     }) {
-                        Ok(capabilities) => DeviceSyncResult::Uploaded {
-                            revision,
-                            initial: false,
-                            bytes,
-                            free_bytes: capabilities.free_bytes,
+                        Ok(capabilities) => match apply_hot_parameters(&mut bus.lock(), &control_state) {
+                            Ok(()) => DeviceSyncResult::Uploaded {
+                                revision,
+                                initial: false,
+                                bytes,
+                                free_bytes: capabilities.free_bytes,
+                                firmware: None,
+                            },
+                            Err(error) => DeviceSyncResult::Failed { revision: Some(revision), error },
                         },
                         Err(error) => DeviceSyncResult::Failed {
                             revision: Some(revision),
                             error,
                         },
-                    }
+                    };
+                    bus.lock().release_os_handle();
+                    sync_res
                 }
                 Err(error) => DeviceSyncResult::Failed {
                     revision: Some(revision),
@@ -405,8 +528,10 @@ impl DeviceSyncController {
 
 #[cfg(test)]
 mod tests {
-    use crate::device_sync::{choose_connection_action, ConnectionAction, RevisionState, SyncProgress, SyncStage};
+    use crate::app_state::{ControlSettings, SavedControlState, WeaponSettings};
+    use crate::device_sync::{choose_connection_action, controller_profile_firmware, hot_parameters_for_control_state, ConnectionAction, RevisionState, SyncProgress, SyncStage};
     use crate::port_bus::DeviceCapabilities;
+    use std::collections::BTreeMap;
 
     #[test]
     fn active_device_restores_before_any_export() {
@@ -455,4 +580,143 @@ mod tests {
         assert!(SyncStage::Saving.blocks_dashboard());
         assert!(!SyncStage::Idle.blocks_dashboard());
     }
+
+    #[test]
+    fn hot_parameters_mirror_the_saved_control_state_without_local_macro_authority() {
+        let state = SavedControlState {
+            selected_weapon: Some("SAR".to_string()),
+            control: ControlSettings {
+                sensitivity: 1.25,
+                ads_sensitivity: 0.8,
+                fov: 87.0,
+                crouch_enabled: true,
+                crouch_bind: "Left Ctrl".to_string(),
+                humanizer_enabled: true,
+                humanizer_strength: 1.4,
+                profile_cycle_bind: "Left Alt".to_string(),
+                macro_toggle_bind: "F6".to_string(),
+                ads_only_enabled: true,
+                ads_bind: "Mouse Right".to_string(),
+                ..ControlSettings::default()
+            },
+            weapons: BTreeMap::from([(
+                "SAR".to_string(),
+                WeaponSettings {
+                    activation_bind: "F7".to_string(),
+                    sight: "Holosight".to_string(),
+                    muzzle: "Muzzle Boost".to_string(),
+                    silencer: false,
+                    muzzle_boost: true,
+                    burst: false,
+                    gas: true,
+                    extended_mags: false,
+                    ..WeaponSettings::default()
+                },
+            )]),
+            profile_order: vec!["SAR".to_string()],
+            profile_names: BTreeMap::new(),
+        };
+
+        let params = hot_parameters_for_control_state(&state);
+        assert!(params.contains(&("sensitivity".to_string(), "1.25".to_string())));
+        assert!(params.contains(&("ads_only".to_string(), "1".to_string())));
+        assert!(params.contains(&("active_weapon".to_string(), "SAR".to_string())));
+        assert!(params.contains(&("w_SAR_bind".to_string(), "F7".to_string())));
+        assert!(params.contains(&("w_SAR_muzzle".to_string(), "Muzzle Boost".to_string())));
+        assert!(params.contains(&("w_SAR_gas".to_string(), "1".to_string())));
+        assert!(params.contains(&("w_SAR_hipfire".to_string(), "1".to_string())));
+        assert!(!params.iter().any(|(key, _)| key == "macro_enabled"));
+    }
+
+    #[test]
+    fn empty_controller_profile_storage_falls_back_to_the_checked_in_pmfw_package() {
+        let bytes = controller_profile_firmware(None).expect("bundled PMFW");
+        let firmware = crate::profile_firmware::ProfileFirmware::parse(&bytes).expect("valid PMFW");
+        assert!(firmware.profiles.iter().any(|profile| profile.id == "AK47"));
+        assert!(!firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"));
+    }
+
+}
+
+/// Convert the desktop's editable state into the ESP32 hot-parameter
+/// namespace. Runtime execution state (`macro_enabled`) is intentionally
+/// omitted: pause/running is owned by the controller and is read with `T`.
+pub fn hot_parameters_for_control_state(state: &SavedControlState) -> Vec<(String, String)> {
+    fn number(value: f32) -> String {
+        let mut rendered = format!("{value:.6}");
+        while rendered.ends_with('0') {
+            rendered.pop();
+        }
+        if rendered.ends_with('.') {
+            rendered.pop();
+        }
+        rendered
+    }
+
+    fn flag(value: bool) -> String {
+        if value { "1" } else { "0" }.to_string()
+    }
+
+    let mut params = vec![
+        ("sensitivity".to_string(), number(state.control.sensitivity)),
+        ("ads_sensitivity".to_string(), number(state.control.ads_sensitivity)),
+        ("fov".to_string(), number(state.control.fov)),
+        ("crouch_enabled".to_string(), flag(state.control.crouch_enabled)),
+        ("crouch_bind".to_string(), state.control.crouch_bind.clone()),
+        ("humanizer_enabled".to_string(), flag(state.control.humanizer_enabled)),
+        ("humanizer_strength".to_string(), number(state.control.humanizer_strength)),
+        ("hipfire_en".to_string(), flag(state.control.hipfire_enabled)),
+        ("hipfire_mult".to_string(), number(state.control.hipfire_multiplier)),
+        ("stp_crouch".to_string(), number(state.control.crouch_timing_percent)),
+        ("stp_stand".to_string(), number(state.control.stand_timing_percent)),
+        ("cycle_bind".to_string(), state.control.profile_cycle_bind.clone()),
+        ("toggle_bind".to_string(), state.control.macro_toggle_bind.clone()),
+        ("ads_only".to_string(), flag(state.control.ads_only_enabled)),
+        ("ads_bind".to_string(), state.control.ads_bind.clone()),
+    ];
+    if let Some(active) = state.selected_weapon.as_deref().filter(|value| !value.is_empty()) {
+        params.push(("active_weapon".to_string(), active.to_string()));
+    }
+    if !state.profile_order.is_empty() {
+        if let Ok(value) = serde_json::to_string(&state.profile_order) {
+            params.push(("profile_order".to_string(), value));
+        }
+    }
+    if !state.profile_names.is_empty() {
+        if let Ok(value) = serde_json::to_string(&state.profile_names) {
+            params.push(("profile_names".to_string(), value));
+        }
+    }
+    for (profile, settings) in &state.weapons {
+        let prefix = format!("w_{}", profile.replace(' ', "_"));
+        let muzzle = if settings.muzzle != "None" {
+            settings.muzzle.clone()
+        } else if settings.silencer {
+            "Silencer".to_string()
+        } else if settings.muzzle_boost {
+            "Muzzle Boost".to_string()
+        } else {
+            "None".to_string()
+        };
+        params.extend([
+            (format!("{prefix}_bind"), settings.activation_bind.clone()),
+            (format!("{prefix}_sight"), settings.sight.clone()),
+            (format!("{prefix}_muzzle"), muzzle),
+            (format!("{prefix}_burst"), flag(settings.burst)),
+            (format!("{prefix}_gas"), flag(settings.gas)),
+            (format!("{prefix}_extmag"), flag(settings.extended_mags)),
+            (format!("{prefix}_clicker"), flag(settings.auto_clicker)),
+            (format!("{prefix}_hipfire"), number(settings.hipfire_multiplier)),
+        ]);
+    }
+    params
+}
+
+fn controller_profile_firmware(current: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = current {
+        return Ok(bytes);
+    }
+    ProfileFirmware::parse(DEFAULT_PROFILE_FIRMWARE)
+        .map_err(|error| format!("Bundled PMFW package is invalid: {error}"))?;
+    Ok(DEFAULT_PROFILE_FIRMWARE.to_vec())
 }

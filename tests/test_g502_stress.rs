@@ -14,7 +14,7 @@ fn test_simultaneous_enumeration_no_touch() {
             continue;
         }
         let is_bridge = device.usage_page() == 0xFF00
-            && device.usage() == 0x0001
+            && device.usage() == 0x0002
             && is_target_rp2040_bridge(device.serial_number());
         if is_bridge {
             bridge_nodes += 1;

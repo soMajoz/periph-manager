@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -11,19 +10,6 @@ use crate::macro_vault::MacroVault;
 use crate::presets::{MacroPreset, PresetStore};
 
 pub const DEVICE_ARCHIVE_VERSION: u32 = 1;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchiveFile {
-    pub file_name: String,
-    #[serde(with = "base64_bytes")]
-    pub contents: Vec<u8>,
-}
-
-impl ArchiveFile {
-    pub fn new(file_name: impl Into<String>, contents: Vec<u8>) -> Self {
-        Self { file_name: file_name.into(), contents }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultFile {
@@ -70,7 +56,6 @@ pub struct DeviceArchive {
     pub format_version: u32,
     pub created_at_utc: String,
     pub control_state: SavedControlState,
-    pub sara_script: Option<ArchiveFile>,
     pub macro_vault: VaultArchive,
     #[serde(default)]
     pub presets: BTreeMap<String, MacroPreset>,
@@ -79,80 +64,47 @@ pub struct DeviceArchive {
 #[derive(Clone, Debug)]
 pub struct RestoredState {
     pub control_state: SavedControlState,
-    pub sara_path: Option<PathBuf>,
 }
 
 impl DeviceArchive {
     pub fn from_session(control_state: &SavedControlState) -> Result<Vec<u8>, String> {
-        let sara_script = control_state.sara_script_path.as_deref().map(|path| {
-            let path = Path::new(path);
-            let file_name = safe_file_name(path.file_name().and_then(|name| name.to_str()).unwrap_or("profile.lua"));
-            fs::read(path).map(|contents| ArchiveFile::new(file_name, contents)).map_err(|error| format!("Cannot read SARA script {}: {error}", path.display()))
-        }).transpose()?;
-        Self::from_parts(control_state.clone(), sara_script, MacroVault::export_archive()?, PresetStore::snapshot())
+        Self::from_parts(control_state.clone(), MacroVault::export_archive()?, PresetStore::snapshot())
     }
 
     pub fn from_parts(
-        mut control_state: SavedControlState,
-        sara_script: Option<ArchiveFile>,
+        control_state: SavedControlState,
         macro_vault: VaultArchive,
         presets: BTreeMap<String, MacroPreset>,
     ) -> Result<Vec<u8>, String> {
         macro_vault.validate()?;
-        control_state.sara_script_path = None;
         serde_json::to_vec(&Self {
             format_version: DEVICE_ARCHIVE_VERSION,
             created_at_utc: Utc::now().to_rfc3339(),
             control_state,
-            sara_script,
             macro_vault,
             presets,
         }).map_err(|error| format!("Cannot serialize device archive: {error}"))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let mut archive: Self = serde_json::from_slice(bytes).map_err(|error| format!("Invalid device archive: {error}"))?;
+        let archive: Self = serde_json::from_slice(bytes).map_err(|error| format!("Invalid device archive: {error}"))?;
         if archive.format_version != DEVICE_ARCHIVE_VERSION {
             return Err(format!("Unsupported device archive format {}.", archive.format_version));
         }
         archive.macro_vault.validate()?;
-        if let Some(script) = &mut archive.sara_script {
-            script.file_name = safe_file_name(&script.file_name);
-        }
-        archive.control_state.sara_script_path = None;
-        archive.control_state.sanitize();
         Ok(archive)
     }
 
     pub fn restore_to_runtime(bytes: &[u8]) -> Result<RestoredState, String> {
         let archive = Self::decode(bytes)?;
         MacroVault::replace_archive(&archive.macro_vault)?;
-        let sara_path = archive.sara_script.as_ref().map(write_restored_sara).transpose()?;
-        let mut control_state = archive.control_state;
-        control_state.sara_script_path = sara_path.as_ref().map(|path| path.display().to_string());
         PresetStore::replace(archive.presets.clone());
-        Ok(RestoredState { control_state, sara_path })
+        Ok(RestoredState { control_state: archive.control_state })
     }
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
-}
-
-fn write_restored_sara(script: &ArchiveFile) -> Result<PathBuf, String> {
-    let directory = SavedControlState::runtime_root().join("ImportedSara");
-    fs::create_dir_all(&directory).map_err(|error| format!("Cannot create imported SARA directory: {error}"))?;
-    let target = directory.join(&script.file_name);
-    let temporary = directory.join(format!("{}.tmp", script.file_name));
-    fs::write(&temporary, &script.contents).map_err(|error| format!("Cannot write restored SARA script: {error}"))?;
-    if target.exists() { fs::remove_file(&target).map_err(|error| format!("Cannot replace restored SARA script: {error}"))?; }
-    fs::rename(&temporary, &target).map_err(|error| format!("Cannot activate restored SARA script: {error}"))?;
-    Ok(target)
-}
-
-fn safe_file_name(name: &str) -> String {
-    let name: String = name.chars().map(|character| if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') { character } else { '_' }).collect();
-    if name.is_empty() || name == "." || name == ".." { "profile.lua".to_string() } else { name }
 }
 
 mod base64_bytes {
@@ -191,12 +143,11 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::app_state::{ControlSettings, SavedControlState, WeaponSettings};
-    use crate::device_state::{ArchiveFile, DeviceArchive, VaultArchive, VaultFile};
+    use crate::device_state::{DeviceArchive, VaultArchive, VaultFile};
     use crate::presets::MacroPreset;
 
     fn state() -> SavedControlState {
         SavedControlState {
-            sara_script_path: Some("C:/machine-specific/profile.lua".to_string()),
             selected_weapon: Some("AK47".to_string()),
             control: ControlSettings::default(),
             weapons: BTreeMap::from([("AK47".to_string(), WeaponSettings::default())]),
@@ -206,47 +157,61 @@ mod tests {
     }
 
     #[test]
-    fn archive_round_trip_preserves_state_sara_and_opaque_vault_files() {
+    fn archive_round_trip_preserves_state_and_opaque_vault_files_without_lua() {
         let bytes = DeviceArchive::from_parts(
             state(),
-            Some(ArchiveFile::new("profile.lua", b"qwnvnw473={}".to_vec())),
             VaultArchive {
                 index_pvault: Some(vec![9, 8, 7]),
                 pack_files: vec![VaultFile::new("packs/rust/ak47.pmacro", vec![1, 2, 3])],
             },
             BTreeMap::from([("Aggressive".to_string(), MacroPreset { name: "Aggressive".to_string(), ..Default::default() })]),
-        )
-        .expect("archive serializes");
+        ).expect("archive serializes");
 
         let restored = DeviceArchive::decode(&bytes).expect("archive validates");
-
         assert_eq!(restored.control_state.selected_weapon.as_deref(), Some("AK47"));
-        assert_eq!(restored.control_state.sara_script_path, None);
-        assert_eq!(restored.sara_script.expect("script is preserved").contents, b"qwnvnw473={}");
         assert_eq!(restored.macro_vault.index_pvault, Some(vec![9, 8, 7]));
-        assert_eq!(restored.macro_vault.pack_files[0].contents, vec![1, 2, 3]);
-        assert_eq!(restored.presets["Aggressive"].name, "Aggressive");
+        assert!(!String::from_utf8_lossy(&bytes).contains("sara_script"));
+    }
+
+    #[test]
+    fn legacy_archive_ignores_sara_script_without_restoring_a_file() {
+        let bytes = br#"{"format_version":1,"created_at_utc":"2026-08-02T00:00:00Z","control_state":{"sara_script_path":"C:/profiles/main.lua"},"sara_script":{"file_name":"profile.lua","contents":"cXdubj"},"macro_vault":{"index_pvault":null,"pack_files":[]}}"#;
+        let archive = DeviceArchive::decode(bytes).expect("legacy archive remains readable");
+        assert!(archive.control_state.selected_weapon.is_none());
+        let encoded = serde_json::to_vec(&archive).expect("archive re-encodes");
+        assert!(!String::from_utf8_lossy(&encoded).contains("sara_script"));
     }
 
     #[test]
     fn archive_rejects_vault_path_traversal_before_restore() {
         let result = DeviceArchive::from_parts(
             state(),
-            None,
-            VaultArchive {
-                index_pvault: None,
-                pack_files: vec![VaultFile::new("../outside.pmacro", vec![1])],
-            },
+            VaultArchive { index_pvault: None, pack_files: vec![VaultFile::new("../outside.pmacro", vec![1])] },
             BTreeMap::new(),
         );
-
         assert!(result.is_err());
     }
 
     #[test]
     fn archive_rejects_unknown_schema_version() {
         let bytes = br#"{"format_version":999,"created_at_utc":"2026-08-02T00:00:00Z","control_state":{},"sara_script":null,"macro_vault":{"index_pvault":null,"pack_files":[]}}"#;
-
         assert!(DeviceArchive::decode(bytes).is_err());
+    }
+
+    #[test]
+    fn smg_profile_selection_and_per_profile_settings_survive_restore() {
+        let mut smg = state();
+        smg.selected_weapon = Some("Custom SMG".to_string());
+        smg.profile_order = vec!["AK47".to_string(), "Custom SMG".to_string()];
+        smg.weapons.insert("Custom SMG".to_string(), WeaponSettings {
+            hipfire_multiplier: 0.85,
+            gas: true,
+            ..Default::default()
+        });
+        let bytes = DeviceArchive::from_parts(smg, VaultArchive::default(), BTreeMap::new()).expect("archive");
+        let restored = DeviceArchive::decode(&bytes).expect("decode");
+        assert_eq!(restored.control_state.selected_weapon.as_deref(), Some("Custom SMG"));
+        assert_eq!(restored.control_state.weapons["Custom SMG"].hipfire_multiplier, 0.85);
+        assert!(restored.control_state.weapons["Custom SMG"].gas);
     }
 }

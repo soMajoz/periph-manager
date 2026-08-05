@@ -477,7 +477,11 @@ static void process_mi01_transport(void)
     if (tud_hid_n_ready(ITF_NUM_VENDOR) && mi01_tx_ring.count > 0) {
         uint8_t tx_frame[PM1_FRAME_SIZE];
         if (ring_peek(&mi01_tx_ring, tx_frame) &&
-            tud_hid_n_report(ITF_NUM_VENDOR, 0, tx_frame, PM1_FRAME_SIZE)) {
+            // The report ID is carried by TinyUSB separately from the
+            // descriptor payload. PM1_FRAME_SIZE includes it for the private
+            // ring, so expose only the remaining 19 bytes on the endpoint.
+            tud_hid_n_report(ITF_NUM_VENDOR, VENDOR_REPORT_ID_LONG,
+                             &tx_frame[1], PM1_FRAME_SIZE - 1)) {
             (void)ring_pop(&mi01_tx_ring, tx_frame);
         }
     }

@@ -1,0 +1,798 @@
+#include "profile_runtime.hpp"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "esp_log.h"
+
+namespace {
+
+constexpr const char *TAG = "profile_runtime";
+constexpr uint8_t PROFILE_MAGIC[] = {'P', 'M', 'F', 'W'};
+constexpr uint16_t PROFILE_VERSION = 2;
+constexpr size_t HEADER_BYTES = 16;
+constexpr size_t PROFILE_HEADER_BYTES = 20;
+constexpr size_t POINT_BYTES = 8;
+constexpr size_t MAX_PROFILES = 64;
+constexpr size_t MAX_NAME_BYTES = 48;
+constexpr size_t MAX_BIND_BYTES = 48;
+constexpr size_t MAX_PATTERN_POINTS_PER_PROFILE = 512;
+constexpr size_t MAX_TOTAL_PATTERN_POINTS = 4096;
+constexpr size_t MAX_SHOTS = 512;
+// PMFW's semi-auto timing waits 20 ms after the click event before applying
+// that shot's recoil table. Keep the same phase when clicks are generated as
+// HID reports by the controller.
+constexpr int64_t SEMI_AUTO_CLICK_TO_RECOIL_US = 20000;
+
+constexpr uint16_t CAP_HOLOSIGHT = 1u << 0;
+constexpr uint16_t CAP_SIMPLE_SIGHT = 1u << 1;
+constexpr uint16_t CAP_SMALL_SCOPE = 1u << 2;
+constexpr uint16_t CAP_X8_SCOPE = 1u << 3;
+constexpr uint16_t CAP_X16_SCOPE = 1u << 4;
+constexpr uint16_t CAP_HANDMADE_SIGHT = 1u << 5;
+constexpr uint16_t CAP_MUZZLE_BRAKE = 1u << 6;
+constexpr uint16_t CAP_MUZZLE_BOOST = 1u << 7;
+constexpr uint16_t CAP_SILENCER = 1u << 8;
+constexpr uint16_t CAP_BURST_MODULE = 1u << 9;
+constexpr uint16_t CAP_GAS_COMPRESSION = 1u << 10;
+constexpr uint16_t CAP_EXTENDED_MAGS = 1u << 11;
+
+enum Stance : uint8_t { Crouch = 0, Stand = 1, HipFire = 2 };
+enum Sight : uint8_t { SightNone, Holo, Simple, Small, X8, X16, Handmade };
+enum Muzzle : uint8_t { MuzzleNone, Brake, Boost, Silencer };
+
+struct RawPoint {
+    float x;
+    float y;
+};
+
+struct ProfileOptions {
+    Sight sight = SightNone;
+    Muzzle muzzle = MuzzleNone;
+    bool burst = false;
+    bool gas = false;
+    bool extended_mags = false;
+    bool auto_clicker = false;
+    float hipfire_multiplier = 1.0f;
+};
+
+struct ProfileDefinition {
+    char id[MAX_NAME_BYTES + 1] = {};
+    char label[MAX_NAME_BYTES + 1] = {};
+    bool semi_auto = false;
+    uint16_t capabilities = 0;
+    uint16_t first_point = 0;
+    uint16_t pattern_count = 0;
+    uint16_t shots = 0;
+    float shot_period_ms = 0;
+    float attack_ms = 0;
+    uint8_t activation_button = 0;
+    ProfileOptions options;
+};
+
+struct RuntimeSettings {
+    float sensitivity = 0.7f;
+    float ads_sensitivity = 0.7f;
+    float fov = 90.0f;
+    bool humanizer_enabled = false;
+    float humanizer_strength = 1.0f;
+    float hipfire_multiplier = 1.0f;
+    float stand_timing_percent = 100.0f;
+    float crouch_timing_percent = 100.0f;
+    bool ads_only = true;
+    uint8_t ads_button = 2;
+    bool crouch_enabled = true;
+    uint8_t crouch_button = 0;
+    bool hipfire_enabled = false;
+    uint8_t cycle_button = 0;
+    uint8_t pause_button = 0;
+    char crouch_bind[MAX_BIND_BYTES + 1] = "Left Ctrl";
+    char ads_bind[MAX_BIND_BYTES + 1] = "Mouse Right";
+    char cycle_bind[MAX_BIND_BYTES + 1] = "Left Alt";
+    char pause_bind[MAX_BIND_BYTES + 1] = "Unbound";
+    bool keyboard_crouch = false;
+    bool keyboard_ads = false;
+    bool keyboard_cycle = false;
+    bool keyboard_pause = false;
+    bool enabled = true;
+};
+
+ProfileDefinition profiles[MAX_PROFILES];
+RawPoint pattern_points[MAX_TOTAL_PATTERN_POINTS];
+size_t profile_count = 0;
+size_t point_count = 0;
+int active_profile = -1;
+RuntimeSettings settings;
+uint8_t current_buttons = 0;
+uint8_t previous_buttons = 0;
+bool macro_enabled_changed = false;
+bool active_profile_changed = false;
+
+bool sequence_started = false;
+bool sequence_finished = false;
+bool shot_active = false;
+bool waiting_between_shots = false;
+uint16_t bullet_index = 0;
+uint16_t smoothing_tick = 0;
+uint16_t smoothing_ticks_total = 0;
+int32_t target_x = 0;
+int32_t target_y = 0;
+int32_t sent_x = 0;
+int32_t sent_y = 0;
+float residual_x = 0;
+float residual_y = 0;
+float fractional_period = 0;
+int64_t next_due_us = 0;
+bool synthetic_left_pressed = false;
+bool synthetic_clicker_active = false;
+int64_t synthetic_click_release_us = 0;
+int64_t synthetic_click_next_us = 0;
+int64_t synthetic_click_hold_us = 0;
+uint32_t synthetic_click_sequence = 0;
+
+uint16_t read_u16(const uint8_t *bytes) {
+    return static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8);
+}
+
+uint32_t read_u32(const uint8_t *bytes) {
+    return static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8)
+        | (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+}
+
+float read_f32(const uint8_t *bytes) {
+    uint32_t raw = read_u32(bytes);
+    float value = 0;
+    memcpy(&value, &raw, sizeof(value));
+    return value;
+}
+
+uint32_t crc32_update(uint32_t crc, uint8_t value) {
+    crc ^= value;
+    for (uint8_t index = 0; index < 8; ++index) {
+        crc = (crc & 1u) ? (crc >> 1u) ^ 0xEDB88320u : crc >> 1u;
+    }
+    return crc;
+}
+
+bool read_exact(FILE *file, uint8_t *output, size_t length) {
+    return fread(output, 1, length, file) == length;
+}
+
+int profile_index(const char *id) {
+    if (id == nullptr) return -1;
+    for (size_t index = 0; index < profile_count; ++index) {
+        if (strcasecmp(profiles[index].id, id) == 0) return static_cast<int>(index);
+    }
+    return -1;
+}
+
+uint8_t mouse_button_from_label(const char *value) {
+    if (value == nullptr) return 0;
+    if (strcasecmp(value, "Mouse Left") == 0) return 1;
+    if (strcasecmp(value, "Mouse Right") == 0) return 2;
+    if (strcasecmp(value, "Mouse Middle") == 0) return 3;
+    unsigned parsed = 0;
+    if (sscanf(value, "Mouse %u", &parsed) == 1 && parsed >= 1 && parsed <= 8) {
+        return static_cast<uint8_t>(parsed);
+    }
+    return 0;
+}
+
+bool parse_bool(const char *value, bool fallback) {
+    if (value == nullptr) return fallback;
+    if (strcmp(value, "1") == 0) return true;
+    if (strcmp(value, "0") == 0) return false;
+    return fallback;
+}
+
+float parse_float(const char *value, float fallback) {
+    if (value == nullptr) return fallback;
+    char *end = nullptr;
+    const float parsed = strtof(value, &end);
+    return end != value && isfinite(parsed) && parsed > 0.0f ? parsed : fallback;
+}
+
+
+uint32_t deterministic_cadence_ms(uint32_t minimum, uint32_t maximum) {
+    if (maximum <= minimum) return minimum;
+    // Click cadence must not depend on an unbounded entropy source.  A short,
+    // deterministic phase sequence keeps the generated HID edges stable for
+    // identical controller state and leaves the low-frequency tremor model as
+    // the only movement humanizer.
+    const uint32_t phase = synthetic_click_sequence++;
+    const uint32_t span = maximum - minimum + 1u;
+    return minimum + ((phase * 7u + 3u) % span);
+}
+
+int32_t round_kinematic(float value) {
+    return value >= 0.0f ? static_cast<int32_t>(floorf(value + 0.5f))
+                         : static_cast<int32_t>(ceilf(value - 0.5f));
+}
+
+bool is_pressed(uint8_t button) {
+    return button != 0 && (current_buttons & (1u << (button - 1u))) != 0;
+}
+
+bool bind_matches(const char *received, const char *configured) {
+    if (received == nullptr || configured == nullptr) return false;
+    if (strcasecmp(received, configured) == 0) return true;
+    // Keep keyboard aliases interchangeable across Raw Input backends and
+    // saved profiles.  The desktop normally emits "Left Ctrl", while some
+    // HID stacks report "Left Control" or the compact "LCtrl" spelling.
+    auto is_left_ctrl = [](const char *value) {
+        return strcasecmp(value, "Left Ctrl") == 0 ||
+               strcasecmp(value, "Left Control") == 0 ||
+               strcasecmp(value, "LCtrl") == 0;
+    };
+    auto is_right_ctrl = [](const char *value) {
+        return strcasecmp(value, "Right Ctrl") == 0 ||
+               strcasecmp(value, "Right Control") == 0 ||
+               strcasecmp(value, "RCtrl") == 0;
+    };
+    auto is_left_alt = [](const char *value) {
+        return strcasecmp(value, "Left Alt") == 0 ||
+               strcasecmp(value, "LAlt") == 0;
+    };
+    auto is_right_alt = [](const char *value) {
+        return strcasecmp(value, "Right Alt") == 0 ||
+               strcasecmp(value, "RAlt") == 0;
+    };
+    return (is_left_ctrl(received) && is_left_ctrl(configured)) ||
+           (is_right_ctrl(received) && is_right_ctrl(configured)) ||
+           (is_left_alt(received) && is_left_alt(configured)) ||
+           (is_right_alt(received) && is_right_alt(configured));
+}
+
+void reset_sequence() {
+    sequence_started = false;
+    sequence_finished = false;
+    shot_active = false;
+    waiting_between_shots = false;
+    bullet_index = 0;
+    smoothing_tick = 0;
+    smoothing_ticks_total = 0;
+    target_x = target_y = sent_x = sent_y = 0;
+    residual_x = residual_y = fractional_period = 0.0f;
+    next_due_us = 0;
+    synthetic_left_pressed = false;
+    synthetic_clicker_active = false;
+    synthetic_click_release_us = 0;
+    synthetic_click_next_us = 0;
+    synthetic_click_hold_us = 0;
+    synthetic_click_sequence = 0;
+}
+
+void select_profile(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= profile_count) return;
+    active_profile = index;
+    reset_sequence();
+}
+
+void cycle_profile(int direction) {
+    if (profile_count == 0) return;
+    const int base = active_profile >= 0 ? active_profile : 0;
+    int next = base + direction;
+    if (next < 0) next = static_cast<int>(profile_count) - 1;
+    if (next >= static_cast<int>(profile_count)) next = 0;
+    select_profile(next);
+}
+
+bool should_stream() {
+    if (!settings.enabled || active_profile < 0 || !is_pressed(1)) return false;
+    const bool aiming = is_pressed(settings.ads_button) || settings.keyboard_ads;
+    return !settings.ads_only || aiming || settings.hipfire_enabled;
+}
+
+bool clicker_should_run() {
+    if (!settings.enabled || active_profile < 0 || !should_stream()) return false;
+    const ProfileDefinition &profile = profiles[active_profile];
+    return profile.semi_auto && profile.options.auto_clicker;
+}
+
+// One source of truth for the fire cadence. The PMFW runtime applies these
+// modifiers to both AT and ST; using the same factor for the generated HID
+// click interval keeps a held semi-auto trigger and the recoil table on the
+// same shot clock. In particular, Gas Compression must lengthen the time
+// between clicks, not only the movement sequence.
+float fire_rate_multiplier(const ProfileDefinition &profile) {
+    float multiplier = 1.0f;
+    if (profile.options.muzzle == Boost) multiplier *= 0.9f;
+    if (profile.options.burst) multiplier *= 0.70f;
+    if (profile.options.gas) multiplier *= 1.20f;
+    return multiplier;
+}
+
+bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) {
+    if (buttons == nullptr) return false;
+    const uint8_t physical_buttons = current_buttons;
+    const bool should_click = clicker_should_run();
+    bool changed = false;
+    if (!should_click) {
+        changed = synthetic_clicker_active || synthetic_left_pressed;
+        synthetic_clicker_active = false;
+        synthetic_left_pressed = false;
+        synthetic_click_release_us = 0;
+        synthetic_click_next_us = 0;
+        synthetic_click_hold_us = 0;
+        *buttons = physical_buttons;
+        return changed;
+    }
+
+    const ProfileDefinition &profile = profiles[active_profile];
+    const int64_t period_us = static_cast<int64_t>(fmaxf(5.0f,
+        profile.shot_period_ms * fire_rate_multiplier(profile)) * 1000.0f);
+    if (!synthetic_clicker_active) {
+        // Start with a real press. Subsequent transitions are emitted through
+        // the same UART mouse-event stream, so RP2040 exposes normal HID
+        // button edges to the operating system.
+        synthetic_clicker_active = true;
+        synthetic_left_pressed = true;
+        synthetic_click_hold_us = static_cast<int64_t>(deterministic_cadence_ms(22, 38)) * 1000;
+        synthetic_click_release_us = now_us + synthetic_click_hold_us;
+        synthetic_click_next_us = 0;
+        changed = true;
+    } else if (synthetic_left_pressed && now_us >= synthetic_click_release_us) {
+        synthetic_left_pressed = false;
+        const int64_t cadence_offset_us = static_cast<int64_t>(deterministic_cadence_ms(0, 10)) * 1000 - 5000;
+        const int64_t gap_us = period_us - synthetic_click_hold_us + cadence_offset_us;
+        synthetic_click_next_us = now_us + (gap_us > 5000 ? gap_us : 5000);
+        changed = true;
+    } else if (!synthetic_left_pressed && now_us >= synthetic_click_next_us) {
+        synthetic_left_pressed = true;
+        synthetic_click_hold_us = static_cast<int64_t>(deterministic_cadence_ms(22, 38)) * 1000;
+        synthetic_click_release_us = now_us + synthetic_click_hold_us;
+        changed = true;
+    }
+    *buttons = static_cast<uint8_t>((physical_buttons & ~1u) | (synthetic_left_pressed ? 1u : 0u));
+    return changed;
+}
+
+Stance current_stance() {
+    const bool aiming = is_pressed(settings.ads_button) || settings.keyboard_ads;
+    // Crouch is an independent modifier.  It must remain active when the
+    // player presses crouch before firing, and it must also work when the
+    // controller is configured for hip-fire (no ADS button held).
+    if (settings.crouch_enabled && (is_pressed(settings.crouch_button) || settings.keyboard_crouch)) return Crouch;
+    if (!aiming && settings.hipfire_enabled) return HipFire;
+    return Stand;
+}
+
+bool scope_uses_short_multiplier(const ProfileDefinition &profile) {
+    return strcasecmp(profile.id, "LR300") == 0 || strcasecmp(profile.id, "MP5A4") == 0 ||
+           strcasecmp(profile.id, "M249") == 0;
+}
+
+bool smg_silencer_profile(const ProfileDefinition &profile) {
+    return strcasecmp(profile.id, "THOMPSON") == 0 || strcasecmp(profile.id, "Custom SMG") == 0;
+}
+
+float sight_multiplier(const ProfileDefinition &profile) {
+    switch (profile.options.sight) {
+        case Holo: return 1.2f;
+        case Simple: return 0.8f;
+        case Small: return 3.8f;
+        case X8: return scope_uses_short_multiplier(profile) ? 6.9f : 7.35f;
+        case X16: return scope_uses_short_multiplier(profile) ? 13.5f : 14.7f;
+        case Handmade: return 0.8f;
+        default: return 1.0f;
+    }
+}
+
+bool profile_key_field(const char *key, const ProfileDefinition &profile, const char *&field) {
+    char prefix[2 + MAX_NAME_BYTES + 2] = "w_";
+    size_t written = 2;
+    for (const char *read = profile.id; *read != '\0' && written + 2 < sizeof(prefix); ++read) {
+        prefix[written++] = *read == ' ' ? '_' : *read;
+    }
+    prefix[written++] = '_';
+    prefix[written] = '\0';
+    const size_t prefix_length = strlen(prefix);
+    if (strncmp(key, prefix, prefix_length) != 0) return false;
+    field = key + prefix_length;
+    return true;
+}
+
+Sight parse_sight(const char *value) {
+    if (strcasecmp(value, "Holosight") == 0) return Holo;
+    if (strcasecmp(value, "Simple Sight") == 0) return Simple;
+    if (strcasecmp(value, "Small Scope") == 0) return Small;
+    if (strcasecmp(value, "X8 Scope") == 0) return X8;
+    if (strcasecmp(value, "X16 Scope") == 0) return X16;
+    if (strcasecmp(value, "Handmade") == 0) return Handmade;
+    return SightNone;
+}
+
+uint16_t sight_capability(Sight sight) {
+    switch (sight) {
+        case Holo: return CAP_HOLOSIGHT;
+        case Simple: return CAP_SIMPLE_SIGHT;
+        case Small: return CAP_SMALL_SCOPE;
+        case X8: return CAP_X8_SCOPE;
+        case X16: return CAP_X16_SCOPE;
+        case Handmade: return CAP_HANDMADE_SIGHT;
+        default: return 0;
+    }
+}
+
+Muzzle parse_muzzle(const char *value) {
+    if (strcasecmp(value, "Muzzle Brake") == 0) return Brake;
+    if (strcasecmp(value, "Muzzle Boost") == 0) return Boost;
+    if (strcasecmp(value, "Silencer") == 0 || strcasecmp(value, "Oil Silencer") == 0 ||
+        strcasecmp(value, "Soda Silencer") == 0) return Silencer;
+    return MuzzleNone;
+}
+
+uint16_t muzzle_capability(Muzzle muzzle) {
+    switch (muzzle) {
+        case Brake: return CAP_MUZZLE_BRAKE;
+        case Boost: return CAP_MUZZLE_BOOST;
+        case Silencer: return CAP_SILENCER;
+        default: return 0;
+    }
+}
+
+void prepare_shot(const ProfileDefinition &profile, Stance stance) {
+    const RawPoint &raw = pattern_points[profile.first_point + (bullet_index < profile.pattern_count ? bullet_index : profile.pattern_count - 1)];
+    const float sensitivity = fmaxf(settings.sensitivity, 0.01f);
+    const float ads_sensitivity = fmaxf(settings.ads_sensitivity, 0.01f);
+    const float fov = fmaxf(settings.fov, 1.0f);
+    const float divisor = -0.03f * sensitivity * ads_sensitivity * 3.6f * fov / 100.0f;
+    float recoil_multiplier = 1.0f;
+    float timing_multiplier = fire_rate_multiplier(profile);
+    if (profile.options.muzzle == Brake) recoil_multiplier *= 0.5f;
+    if (profile.options.muzzle == Silencer && smg_silencer_profile(profile)) recoil_multiplier *= 0.9f;
+    if (profile.options.burst) recoil_multiplier *= 0.65f;
+    if (profile.options.gas) recoil_multiplier *= 1.10f;
+    const bool smg = smg_silencer_profile(profile);
+    const float standing_multiplier = smg ? 2.0f : 1.98f;
+    float coefficient = stance == Crouch ? 1.0f : standing_multiplier;
+    coefficient *= sight_multiplier(profile) * recoil_multiplier / divisor;
+    if (stance == HipFire) coefficient = coefficient / ads_sensitivity * profile.options.hipfire_multiplier;
+    const float intended_x = residual_x + raw.x * coefficient;
+    const float intended_y = residual_y + raw.y * coefficient;
+    target_x = round_kinematic(intended_x);
+    target_y = round_kinematic(intended_y);
+    residual_x = intended_x - static_cast<float>(target_x);
+    residual_y = intended_y - static_cast<float>(target_y);
+    smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(profile.attack_ms * timing_multiplier)));
+    smoothing_tick = 1;
+    sent_x = sent_y = 0;
+    shot_active = true;
+}
+
+int64_t inter_shot_pause_us(const ProfileDefinition &profile, Stance stance) {
+    const float timing_multiplier = fire_rate_multiplier(profile);
+    const float period = profile.shot_period_ms * timing_multiplier;
+    const float attack = profile.attack_ms * timing_multiplier;
+    float pause = period - attack;
+    fractional_period += period - floorf(period);
+    if (strcasecmp(profile.id, "AK47") != 0 && fractional_period > 1.0f) {
+        pause += 1.0f;
+        fractional_period -= 1.0f;
+    }
+    pause *= (stance == Crouch ? settings.crouch_timing_percent : settings.stand_timing_percent) / 100.0f;
+    return static_cast<int64_t>(fmaxf(0.0f, roundf(pause))) * 1000;
+}
+
+} // namespace
+
+bool profile_runtime_take_output_buttons(int64_t now_us, uint8_t *buttons) {
+    return profile_runtime_take_output_buttons_impl(now_us, buttons);
+}
+
+bool profile_runtime_load_file(const char *path) {
+    profile_runtime_unload();
+    if (path == nullptr) return false;
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr) {
+        ESP_LOGW(TAG, "cannot open profile firmware %s", path);
+        return false;
+    }
+    uint8_t header[HEADER_BYTES] = {};
+    if (!read_exact(file, header, sizeof(header)) || memcmp(header, PROFILE_MAGIC, sizeof(PROFILE_MAGIC)) != 0 ||
+        read_u16(&header[4]) != PROFILE_VERSION) {
+        fclose(file);
+        ESP_LOGW(TAG, "invalid profile firmware header");
+        return false;
+    }
+    const size_t declared_profiles = read_u16(&header[6]);
+    const uint32_t payload_length = read_u32(&header[8]);
+    const uint32_t expected_crc = read_u32(&header[12]);
+    if (declared_profiles == 0 || declared_profiles > MAX_PROFILES || payload_length == 0) {
+        fclose(file);
+        return false;
+    }
+
+    uint32_t crc = 0xFFFFFFFFu;
+    size_t consumed = 0;
+    auto read_payload = [&](uint8_t *output, size_t length) -> bool {
+        if (consumed + length > payload_length || !read_exact(file, output, length)) return false;
+        for (size_t index = 0; index < length; ++index) crc = crc32_update(crc, output[index]);
+        consumed += length;
+        return true;
+    };
+
+    for (size_t profile_index_value = 0; profile_index_value < declared_profiles; ++profile_index_value) {
+        uint8_t profile_header[PROFILE_HEADER_BYTES] = {};
+        if (!read_payload(profile_header, sizeof(profile_header))) goto invalid;
+        const size_t id_length = profile_header[0];
+        const size_t label_length = profile_header[1];
+        const size_t pattern_count = read_u16(&profile_header[4]);
+        const uint16_t shots = read_u16(&profile_header[6]);
+        const float period = read_f32(&profile_header[8]);
+        const float attack = read_f32(&profile_header[12]);
+        if (id_length == 0 || id_length > MAX_NAME_BYTES || label_length > MAX_NAME_BYTES || pattern_count == 0 ||
+            pattern_count > MAX_PATTERN_POINTS_PER_PROFILE || point_count + pattern_count > MAX_TOTAL_PATTERN_POINTS || shots == 0 ||
+            shots > MAX_SHOTS || !isfinite(period) || !isfinite(attack) || period <= 0.0f || attack <= 0.0f) goto invalid;
+        ProfileDefinition &profile = profiles[profile_count];
+        profile.semi_auto = (profile_header[2] & 1u) != 0;
+        profile.capabilities = read_u16(&profile_header[16]);
+        profile.pattern_count = static_cast<uint16_t>(pattern_count);
+        profile.shots = shots;
+        profile.shot_period_ms = period;
+        profile.attack_ms = attack;
+        if (!read_payload(reinterpret_cast<uint8_t *>(profile.id), id_length)) goto invalid;
+        profile.id[id_length] = '\0';
+        if (label_length > 0) {
+            if (!read_payload(reinterpret_cast<uint8_t *>(profile.label), label_length)) goto invalid;
+            profile.label[label_length] = '\0';
+        } else {
+            strcpy(profile.label, profile.id);
+        }
+        if (profile_index(profile.id) >= 0) goto invalid;
+        profile.first_point = static_cast<uint16_t>(point_count);
+        for (size_t point = 0; point < pattern_count; ++point) {
+            uint8_t encoded[POINT_BYTES] = {};
+            if (!read_payload(encoded, sizeof(encoded))) goto invalid;
+            const float x = read_f32(&encoded[0]);
+            const float y = read_f32(&encoded[4]);
+            if (!isfinite(x) || !isfinite(y)) goto invalid;
+            pattern_points[point_count++] = {x, y};
+        }
+        ++profile_count;
+    }
+    if (consumed != payload_length || (crc ^ 0xFFFFFFFFu) != expected_crc || fgetc(file) != EOF) goto invalid;
+    fclose(file);
+    select_profile(0);
+    ESP_LOGI(TAG, "loaded %u prepared profiles, %u curve points", static_cast<unsigned>(profile_count), static_cast<unsigned>(point_count));
+    return true;
+
+invalid:
+    fclose(file);
+    profile_runtime_unload();
+    ESP_LOGW(TAG, "profile firmware validation failed");
+    return false;
+}
+
+void profile_runtime_unload() {
+    memset(profiles, 0, sizeof(profiles));
+    profile_count = 0;
+    point_count = 0;
+    active_profile = -1;
+    current_buttons = 0;
+    previous_buttons = 0;
+    macro_enabled_changed = false;
+    active_profile_changed = false;
+    reset_sequence();
+}
+
+void profile_runtime_reset_configuration() {
+    settings = RuntimeSettings{};
+    current_buttons = 0;
+    previous_buttons = 0;
+    macro_enabled_changed = false;
+    active_profile_changed = false;
+    for (size_t index = 0; index < profile_count; ++index) {
+        profiles[index].activation_button = 0;
+        profiles[index].options = ProfileOptions{};
+    }
+    if (profile_count > 0) {
+        select_profile(0);
+    } else {
+        reset_sequence();
+    }
+}
+
+bool profile_runtime_loaded() { return profile_count > 0 && active_profile >= 0; }
+
+const char *profile_runtime_active_profile() {
+    return active_profile >= 0 ? profiles[active_profile].id : "";
+}
+
+bool profile_runtime_macro_enabled() { return settings.enabled; }
+
+bool profile_runtime_is_streaming() { return should_stream(); }
+
+bool profile_runtime_keyboard_crouch() { return settings.keyboard_crouch; }
+
+bool profile_runtime_keyboard_ads() { return settings.keyboard_ads; }
+
+bool profile_runtime_is_crouching() {
+    return current_stance() == Crouch;
+}
+
+bool profile_runtime_take_macro_enabled_change(bool *enabled) {
+    if (!macro_enabled_changed || enabled == nullptr) return false;
+    *enabled = settings.enabled;
+    macro_enabled_changed = false;
+    return true;
+}
+
+bool profile_runtime_take_active_profile_change(char *output, size_t output_size) {
+    if (!active_profile_changed || output == nullptr || output_size == 0 || active_profile < 0) return false;
+    strncpy(output, profiles[active_profile].id, output_size - 1);
+    output[output_size - 1] = '\0';
+    active_profile_changed = false;
+    return true;
+}
+
+void profile_runtime_apply_parameter(const char *key, const char *value) {
+    if (key == nullptr || value == nullptr) return;
+    if (strcmp(key, "active_weapon") == 0) {
+        select_profile(profile_index(value));
+    } else if (strcmp(key, "sensitivity") == 0) {
+        settings.sensitivity = parse_float(value, settings.sensitivity);
+    } else if (strcmp(key, "ads_sensitivity") == 0) {
+        settings.ads_sensitivity = parse_float(value, settings.ads_sensitivity);
+    } else if (strcmp(key, "fov") == 0) {
+        settings.fov = fminf(90.0f, parse_float(value, settings.fov));
+    } else if (strcmp(key, "humanizer_enabled") == 0) {
+        settings.humanizer_enabled = parse_bool(value, settings.humanizer_enabled);
+    } else if (strcmp(key, "humanizer_strength") == 0) {
+        settings.humanizer_strength = fminf(2.0f, fmaxf(0.1f, parse_float(value, settings.humanizer_strength)));
+    } else if (strcmp(key, "hipfire_mult") == 0) {
+        settings.hipfire_multiplier = parse_float(value, settings.hipfire_multiplier);
+    } else if (strcmp(key, "stp_crouch") == 0) {
+        settings.crouch_timing_percent = parse_float(value, settings.crouch_timing_percent);
+    } else if (strcmp(key, "stp_stand") == 0) {
+        settings.stand_timing_percent = parse_float(value, settings.stand_timing_percent);
+    } else if (strcmp(key, "ads_only") == 0) {
+        settings.ads_only = parse_bool(value, settings.ads_only);
+    } else if (strcmp(key, "ads_bind") == 0) {
+        strncpy(settings.ads_bind, value, MAX_BIND_BYTES);
+        settings.ads_bind[MAX_BIND_BYTES] = '\0';
+        settings.keyboard_ads = false;
+        settings.ads_button = mouse_button_from_label(value);
+    } else if (strcmp(key, "crouch_enabled") == 0) {
+        settings.crouch_enabled = parse_bool(value, settings.crouch_enabled);
+    } else if (strcmp(key, "crouch_bind") == 0) {
+        strncpy(settings.crouch_bind, value, MAX_BIND_BYTES);
+        settings.crouch_bind[MAX_BIND_BYTES] = '\0';
+        settings.keyboard_crouch = false;
+        settings.crouch_button = mouse_button_from_label(value);
+    } else if (strcmp(key, "hipfire_en") == 0) {
+        settings.hipfire_enabled = parse_bool(value, settings.hipfire_enabled);
+    } else if (strcmp(key, "cycle_bind") == 0) {
+        strncpy(settings.cycle_bind, value, MAX_BIND_BYTES);
+        settings.cycle_bind[MAX_BIND_BYTES] = '\0';
+        settings.keyboard_cycle = false;
+        settings.cycle_button = mouse_button_from_label(value);
+    } else if (strcmp(key, "toggle_bind") == 0) {
+        strncpy(settings.pause_bind, value, MAX_BIND_BYTES);
+        settings.pause_bind[MAX_BIND_BYTES] = '\0';
+        settings.keyboard_pause = false;
+        settings.pause_button = mouse_button_from_label(value);
+    } else if (strcmp(key, "macro_enabled") == 0) {
+        settings.enabled = parse_bool(value, settings.enabled);
+    }
+    for (size_t index = 0; index < profile_count; ++index) {
+        ProfileDefinition &profile = profiles[index];
+        const char *field = nullptr;
+        if (!profile_key_field(key, profile, field)) continue;
+        if (strcmp(field, "bind") == 0) profile.activation_button = mouse_button_from_label(value);
+        else if (strcmp(field, "sight") == 0) {
+            const Sight sight = parse_sight(value);
+            if (sight == SightNone || (profile.capabilities & sight_capability(sight)) != 0) profile.options.sight = sight;
+        } else if (strcmp(field, "muzzle") == 0) {
+            const Muzzle muzzle = parse_muzzle(value);
+            if (muzzle == MuzzleNone || (profile.capabilities & muzzle_capability(muzzle)) != 0) profile.options.muzzle = muzzle;
+        } else if (strcmp(field, "burst") == 0 && (profile.capabilities & CAP_BURST_MODULE) != 0) {
+            profile.options.burst = parse_bool(value, profile.options.burst);
+            // Burst and Gas Compression are alternative fire-control
+            // modules in the source macro.  Never leave both active when a
+            // command arrives from an older desktop or a second client.
+            if (profile.options.burst) profile.options.gas = false;
+        } else if (strcmp(field, "gas") == 0 && (profile.capabilities & CAP_GAS_COMPRESSION) != 0) {
+            profile.options.gas = parse_bool(value, profile.options.gas);
+            if (profile.options.gas) profile.options.burst = false;
+        } else if (strcmp(field, "extmag") == 0 && (profile.capabilities & CAP_EXTENDED_MAGS) != 0) {
+            profile.options.extended_mags = parse_bool(value, profile.options.extended_mags);
+        } else if (strcmp(field, "clicker") == 0 && profile.semi_auto) {
+            profile.options.auto_clicker = parse_bool(value, profile.options.auto_clicker);
+        } else if (strcmp(field, "hipfire") == 0) {
+            profile.options.hipfire_multiplier = fminf(3.0f, fmaxf(0.1f, parse_float(value, profile.options.hipfire_multiplier)));
+        }
+    }
+    reset_sequence();
+}
+
+void profile_runtime_on_keyboard_binding(const char *bind, bool pressed) {
+    if (bind == nullptr || *bind == '\0') return;
+    if (bind_matches(bind, settings.crouch_bind)) settings.keyboard_crouch = pressed;
+    if (bind_matches(bind, settings.ads_bind)) settings.keyboard_ads = pressed;
+    if (bind_matches(bind, settings.cycle_bind)) settings.keyboard_cycle = pressed;
+    if (bind_matches(bind, settings.pause_bind)) {
+        if (pressed && !settings.keyboard_pause) {
+            settings.enabled = !settings.enabled;
+            macro_enabled_changed = true;
+            reset_sequence();
+        }
+        settings.keyboard_pause = pressed;
+    }
+}
+
+void profile_runtime_on_mouse_report(uint8_t buttons, int8_t wheel) {
+    const int previous_profile = active_profile;
+    const uint8_t pressed = buttons & ~previous_buttons;
+    if (settings.pause_button != 0 && (pressed & (1u << (settings.pause_button - 1u))) != 0) {
+        settings.enabled = !settings.enabled;
+        macro_enabled_changed = true;
+        reset_sequence();
+    }
+    for (size_t index = 0; index < profile_count; ++index) {
+        const uint8_t button = profiles[index].activation_button;
+        if (button != 0 && (pressed & (1u << (button - 1u))) != 0) select_profile(static_cast<int>(index));
+    }
+    current_buttons = buttons;
+    if ((settings.keyboard_cycle || (settings.cycle_button != 0 && is_pressed(settings.cycle_button))) && wheel != 0) {
+        cycle_profile(wheel > 0 ? 1 : -1);
+    }
+    if (active_profile != previous_profile) active_profile_changed = true;
+    previous_buttons = buttons;
+    if (!should_stream()) reset_sequence();
+}
+
+bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
+    if (x == nullptr || y == nullptr || !should_stream() || sequence_finished || active_profile < 0) return false;
+    ProfileDefinition &profile = profiles[active_profile];
+    if (!sequence_started) {
+        sequence_started = true;
+        const int64_t click_offset = profile.semi_auto && profile.options.auto_clicker
+            ? SEMI_AUTO_CLICK_TO_RECOIL_US
+            : 5000;
+        next_due_us = now_us + click_offset;
+        return false;
+    }
+    if (now_us < next_due_us) return false;
+    const Stance stance = current_stance();
+    const uint16_t max_shots = static_cast<uint16_t>(fminf(static_cast<float>(MAX_SHOTS),
+        profile.shots * (profile.options.extended_mags ? 1.5f : 1.0f)));
+    if (waiting_between_shots) {
+        waiting_between_shots = false;
+        ++bullet_index;
+        if (bullet_index >= max_shots) {
+            sequence_finished = true;
+            return false;
+        }
+        shot_active = false;
+    }
+    if (!shot_active) prepare_shot(profile, stance);
+    int32_t intended_x = round_kinematic(static_cast<float>(target_x) * smoothing_tick / smoothing_ticks_total);
+    int32_t intended_y = round_kinematic(static_cast<float>(target_y) * smoothing_tick / smoothing_ticks_total);
+    if (settings.humanizer_enabled && smoothing_tick < smoothing_ticks_total) {
+        // FPU-accelerated WindMouse biomechanical kinematic damping and physiological tremor simulation (~10 Hz)
+        const float amplitude = fmaxf(0.05f, 0.75f * settings.humanizer_strength);
+        const float damping = 1.0f - (static_cast<float>(smoothing_tick) / static_cast<float>(smoothing_ticks_total));
+        const float rad = static_cast<float>(smoothing_tick) * 0.06283185f;
+        intended_x = round_kinematic(static_cast<float>(intended_x) + (sinf(rad) * amplitude * damping));
+        intended_y = round_kinematic(static_cast<float>(intended_y) + (cosf(rad + 1.570796f) * amplitude * damping));
+    }
+    const int32_t delta_x = intended_x - sent_x;
+    const int32_t delta_y = intended_y - sent_y;
+    sent_x = intended_x;
+    sent_y = intended_y;
+    ++smoothing_tick;
+    if (smoothing_tick > smoothing_ticks_total) {
+        shot_active = false;
+        waiting_between_shots = true;
+        next_due_us = now_us + inter_shot_pause_us(profile, stance);
+    } else {
+        next_due_us = now_us + 1000;
+    }
+    *x = static_cast<int16_t>(delta_x);
+    *y = static_cast<int16_t>(delta_y);
+    return true;
+}

@@ -1,0 +1,236 @@
+# Live USB/HID dump: emulator vs Logitech G502 HERO
+
+Capture date: 2026-08-04. Data was read from the live Windows USB/HID stack. The HID blocks below are the raw report descriptors returned by HIDAPI; the device/configuration blocks are raw USB descriptors returned through the USB hub IOCTL.
+
+## Device descriptors
+
+### SABRE emulator, root hub port 1
+
+VID:PID `1B1C:1B79`, serial `1302200CAA3E5303284728A6AA9C1A4B`, USB speed Full-Speed.
+
+```text
+12 01 00 02 00 00 00 40 1C 1B 79 1B 00 01 01 02 03 01
+```
+
+### Logitech G502 HERO, root hub port 3
+
+VID:PID `046D:C08B`, serial `157832713332`, USB speed Full-Speed.
+
+```text
+12 01 00 02 00 00 00 40 6D 04 8B C0 03 27 01 02 03 01
+```
+
+## Configuration descriptors
+
+### SABRE emulator (`wTotalLength = 0x0074`)
+
+```text
+09 02 74 00 04 01 00 A0 32
+09 04 00 00 01 03 01 02 00
+09 21 11 01 00 01 22 50 00
+07 05 81 03 0B 00 01
+09 04 01 00 02 03 00 00 00
+09 21 11 01 00 01 22 22 00
+07 05 02 03 40 00 01
+07 05 82 03 40 00 01
+09 04 02 00 01 03 00 00 00
+09 21 11 01 00 01 22 15 00
+07 05 83 03 40 00 01
+09 04 03 00 01 03 00 00 00
+09 21 11 01 00 01 22 3B 00
+07 05 84 03 14 00 01
+```
+
+### Logitech G502 HERO (`wTotalLength = 0x003B`)
+
+```text
+09 02 3B 00 02 01 04 A0 96
+09 04 00 00 01 03 01 02 00
+09 21 11 01 00 01 22 43 00
+07 05 81 03 08 00 01
+09 04 01 00 01 03 00 00 00
+09 21 11 01 00 01 22 97 00
+07 05 82 03 14 00 01
+```
+
+## Raw USB string descriptors
+
+The first two bytes are the descriptor length and type (`03`); the remaining bytes are UTF-16LE.
+
+### SABRE emulator
+
+```text
+iManufacturer (1): 10 03 43 00 6F 00 72 00 73 00 61 00 69 00 72 00
+iProduct      (2): 46 03 43 00 4F 00 52 00 53 00 41 00 49 00 52 00 20 00 53 00 41 00 42 00 52 00 45 00 20 00 52 00 47 00 42 00 20 00 50 00 52 00 4F 00 20 00 47 00 61 00 6D 00 69 00 6E 00 67 00 20 00 4D 00 6F 00 75 00 73 00 65 00
+iSerialNumber (3): 42 03 31 00 33 00 30 00 32 00 32 00 30 00 30 00 43 00 41 00 41 00 33 00 45 00 35 00 33 00 30 00 33 00 32 00 38 00 34 00 37 00 32 00 38 00 41 00 36 00 41 00 41 00 39 00 43 00 31 00 41 00 34 00 42 00
+```
+
+### Logitech G502 HERO
+
+```text
+iManufacturer (1): 12 03 4C 00 6F 00 67 00 69 00 74 00 65 00 63 00 68 00
+iProduct      (2): 2E 03 47 00 35 00 30 00 32 00 20 00 48 00 45 00 52 00 4F 00 20 00 47 00 61 00 6D 00 69 00 6E 00 67 00 20 00 4D 00 6F 00 75 00 73 00 65 00
+iSerialNumber (3): 1A 03 31 00 35 00 37 00 38 00 33 00 32 00 37 00 31 00 33 00 33 00 33 00 32 00
+```
+
+## Descriptor fingerprints
+
+SHA-256 of the complete returned configuration descriptor:
+
+| Device | Configuration SHA-256 |
+|---|---|
+| SABRE emulator | `61E3882B1C1123A7F302781AF8CAC041F4AF5F77548C76C5E50E4EADCF1DF56E` |
+| G502 HERO | `7E903769D9E9DA3D965F2257D7510E8E75BCDB5FAD4D15FADF2346E6080A1FAD` |
+
+## Windows PnP / device-tree data
+
+### SABRE emulator
+
+```text
+InstanceId: USB\VID_1B1C&PID_1B79\1302200CAA3E5303284728A6AA9C1A4B
+Location:   Port_#0001.Hub_#0001
+Parent:     USB\ROOT_HUB30\4&11fd050c&0&0
+HardwareId: USB\VID_1B1C&PID_1B79&REV_0100
+            USB\VID_1B1C&PID_1B79
+Container:  {0F700ACF-D4D7-52BF-B716-8930361C1C30}
+Service:    usbccgp
+```
+
+### Logitech G502 HERO
+
+```text
+InstanceId: USB\VID_046D&PID_C08B\157832713332
+Location:   Port_#0003.Hub_#0001
+Parent:     USB\ROOT_HUB30\4&11fd050c&0&0
+HardwareId: USB\VID_046D&PID_C08B&REV_2703
+            USB\VID_046D&PID_C08B
+Container:  {BE53A9BA-0C43-5072-AC5D-56BEEBDB00C0}
+Service:    usbccgp
+```
+
+## Raw HID report descriptors
+
+### SABRE emulator: `0001:0002`, 80 bytes
+
+```text
+05 01 09 02 A1 01 09 01 A1 00 05 09 19 01 29 05
+15 00 25 01 75 01 95 05 81 02 75 03 95 01 81 03
+05 01 09 30 09 31 16 01 80 26 FF 7F 75 10 95 02
+81 06 09 38 15 81 25 7F 75 08 95 01 81 06 06 00
+FF 09 F1 15 00 26 FF 00 75 08 95 05 81 00 C0 C0
+```
+
+### SABRE emulator: `FF42:0001`, 34 bytes
+
+```text
+06 42 FF 09 01 A1 01 09 01 15 00 26 FF 00 75 08
+95 40 81 02 09 01 15 00 26 FF 00 75 08 95 40 91
+02 C0
+```
+
+### SABRE emulator: `FF42:0002`, 21 bytes
+
+```text
+06 42 FF 09 02 A1 01 09 02 15 00 26 FF 00 75 08
+95 40 81 02 C0
+```
+
+### SABRE emulator: `0001:0006`, 59 bytes
+
+```text
+05 01 09 06 A1 01 05 07 19 E0 29 E7 15 00 25 01
+75 01 95 08 81 02 19 00 29 97 15 00 25 01 75 01
+95 98 81 02 05 08 19 01 29 03 15 00 25 01 75 01
+95 03 91 02 75 05 95 01 91 03 C0
+```
+
+### G502 HERO: `0001:0002`, 73 bytes
+
+```text
+05 01 09 02 A1 01 09 01 A1 00 05 09 19 01 29 10
+15 00 25 01 75 01 95 10 81 02 05 01 09 30 09 31
+16 01 80 26 FF 7F 75 10 95 02 81 06 09 38 15 81
+25 7F 75 08 95 01 81 06 05 0C 0A 38 02 15 81 25
+7F 75 08 95 01 81 06 C0 C0
+```
+
+### G502 HERO: `0001:0006`, 46 bytes
+
+```text
+05 01 09 06 A1 01 85 01 05 07 19 E0 29 E7 15 00
+25 01 75 01 95 08 81 02 75 08 95 01 81 03 19 00
+29 A4 15 00 26 A4 00 75 08 95 06 81 00 C0
+```
+
+### G502 HERO: `0001:0080`, 31 bytes
+
+```text
+05 01 09 80 A1 01 85 04 09 82 09 81 09 83 15 01
+25 03 75 02 95 01 81 60 75 06 95 01 81 03 C0
+```
+
+### G502 HERO: `000C:0001`, 25 bytes
+
+```text
+05 0C 09 01 A1 01 85 03 19 01 2A 8C 02 15 01 26
+8C 02 75 10 95 02 81 00 C0
+```
+
+### G502 HERO: `FF00:0001`, 36 bytes
+
+```text
+06 00 FF 09 01 A1 01 85 10 09 01 15 00 26 FF 00
+75 08 95 06 81 00 09 01 15 00 26 FF 00 75 08 95
+06 91 00 C0
+```
+
+### G502 HERO: `FF00:0002`, 36 bytes
+
+```text
+06 00 FF 09 02 A1 01 85 11 09 02 15 00 26 FF 00
+75 08 95 13 81 00 09 02 15 00 26 FF 00 75 08 95
+13 91 00 C0
+```
+
+### G502 HERO: `0059:0001`, 343 bytes
+
+```text
+05 59 09 01 A1 01 09 02 A1 02 85 01 09 03 15 00
+27 FF FF 00 00 75 10 95 01 B1 03 09 04 09 05 09
+06 09 07 09 08 15 00 27 FF FF FF 7F 75 20 95 05
+B1 03 C0 09 20 A1 02 85 02 09 21 15 00 27 FF FF
+00 00 75 10 95 01 B1 02 C0 09 22 A1 02 85 03 09
+21 15 00 27 FF FF 00 00 75 10 95 01 B1 02 09 23
+09 24 09 25 09 27 09 26 15 00 27 FF FF FF 7F 75
+20 95 05 B1 02 09 28 09 29 09 2A 09 2B 09 2C 09
+2D 15 00 26 FF 00 75 08 95 06 B1 02 C0 09 50 A1
+02 85 04 09 03 09 55 15 00 25 08 75 08 95 02 B1
+02 09 21 15 00 27 FF FF 00 00 75 10 95 08 B1 02
+09 51 09 52 09 53 09 54 09 51 09 52 09 53 09 54
+09 51 09 52 09 53 09 54 09 51 09 52 09 53 09 54
+09 51 09 52 09 53 09 54 09 51 09 52 09 53 09 54
+09 51 09 52 09 53 09 54 09 51 09 52 09 53 09 54
+15 00 26 FF 00 75 08 95 20 B1 02 C0 09 60 A1 02
+85 05 09 55 15 00 25 08 75 08 95 01 B1 02 09 61
+09 62 15 00 27 FF FF 00 00 75 10 95 02 B1 02 09
+51 09 52 09 53 09 54 15 00 26 FF 00 75 08 95 04
+B1 02 C0 09 70 A1 02 85 06 09 71 15 00 25 01 75
+08 95 01 B1 02 C0 85 07 05 0A 09 01 15 00 25 01
+75 08 95 01 81 02 C0  
+```
+
+## Live HID collection summary
+
+| Device | Usage | Input | Output | Feature | Interface |
+|---|---|---:|---:|---:|---:|
+| SABRE emulator | `0001:0002` | 12 | 0 | 0 | 0 |
+| SABRE emulator | `FF42:0001` | 65 | 65 | 0 | 1 |
+| SABRE emulator | `FF42:0002` | 65 | 0 | 0 | 2 |
+| SABRE emulator | `0001:0006` | 21 | 2 | 0 | 3 |
+| G502 HERO | `0001:0002` | 9 | 0 | 0 | 0 |
+| G502 HERO | `0001:0006` | 9 | 0 | 0 | 1/col01 |
+| G502 HERO | `000C:0001` | 5 | 0 | 0 | 1/col02 |
+| G502 HERO | `0001:0080` | 2 | 0 | 0 | 1/col03 |
+| G502 HERO | `FF00:0001` | 7 | 7 | 0 | 1/col04 |
+| G502 HERO | `FF00:0002` | 20 | 20 | 0 | 1/col05 |
+```

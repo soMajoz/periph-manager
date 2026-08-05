@@ -7,24 +7,32 @@ use hidapi::{HidApi, HidDevice};
 use parking_lot::Mutex;
 use serialport::{SerialPort, SerialPortType};
 
+use crate::profile_firmware::ProfileFirmware;
+
 const PM1_CHUNK_RAW_BYTES: usize = 180;
 const PM1_MAX_LINE_BYTES: usize = 512;
+const PM1_MAX_TRANSFER_BYTES: usize = 3_500_000;
 const PM1_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const PM1_HID_REPLY_TIMEOUT: Duration = Duration::from_millis(350);
-const HID_REPORT_ID: u8 = 0x10;
-const HID_REPORT_BYTES: usize = 64;
-const HID_FRAGMENT_BYTES: usize = 60;
+// MI_01's long vendor collection is Report ID 0x11: one report-ID byte plus
+// the 19-byte interrupt payload declared by the RP2040 descriptor. Opening
+// the short 0x10 collection or sending a 64-byte buffer makes Win32 reject
+// HidD_SetOutputReport with ERROR_INVALID_PARAMETER (87).
+const HID_REPORT_ID: u8 = 0x11;
+const HID_REPORT_BYTES: usize = 20;
+const HID_FRAGMENT_BYTES: usize = HID_REPORT_BYTES - 3;
 const HID_FLAG_START: u8 = 0x80;
 const HID_FLAG_END: u8 = 0x40;
-#[allow(dead_code)]
-const HID_FLAG_RESET: u8 = 0x20;
+const HID_RESET_FLAG: u8 = 0x80;
 
 fn is_rp2040_hidden_bridge(device: &hidapi::DeviceInfo) -> bool {
     matches!(
         (device.vendor_id(), device.product_id()),
         (0xCAFE, 0x4001) | (0x046D, 0xC08B)
     ) && device.usage_page() == 0xFF00
-        && device.usage() == 0x0001
+        // Usage 2 is the long 19-byte MI_01 collection. Usage 1 is the
+        // six-byte legacy collection and cannot carry PM1 fragments.
+        && device.usage() == 0x0002
         && periph_manager::buffer_norm::is_target_rp2040_bridge(device.serial_number())
 }
 
@@ -39,6 +47,16 @@ pub struct DeviceCapabilities {
     pub free_bytes: u64,
     pub active_length: u64,
     pub active_crc32: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControllerRuntimeStatus {
+    pub macro_enabled: bool,
+    pub streaming: bool,
+    pub active_profile: String,
+    pub crouching: bool,
+    pub keyboard_crouch: bool,
+    pub keyboard_ads: bool,
 }
 
 pub fn parse_pm1_caps(line: &str) -> Result<DeviceCapabilities, String> {
@@ -133,11 +151,11 @@ impl BusInterface {
                 if is_rp2040_hidden_bridge(info) {
                     let device = info.open_device(&api)
                         .map_err(|error| format!("Could not open bridge: {error}"))?;
-                    let mut probe = [0_u8; 65];
-                    probe[0] = 0x00;
-                    probe[1] = HID_REPORT_ID;
-                    device.write(&probe)
-                        .map_err(|error| format!("Bridge read fault: {error}"))?;
+                    // Start every HID session with the explicit MI_01 reset
+                    // handshake. A zero-length probe is not a protocol
+                    // frame and leaves stale RP2040/ESP32 UART fragments in
+                    // the queue, which later appears as a sync timeout.
+                    Self::hid_reset_link(&device)?;
                     self.active_stream = Some(ControllerTransport::Rp2040Hid(device));
                     self.device_path = port.to_string();
                     return Ok(format!("Controller synchronized on {port}"));
@@ -163,8 +181,26 @@ impl BusInterface {
         self.device_path.clear();
     }
 
+    /// Releases persistent operating system handles to eliminate open-handle traces in kernel monitoring tables
+    /// while preserving device coordinates for automatic transactional re-attachment upon next transmission.
+    pub fn release_os_handle(&mut self) {
+        self.active_stream = None;
+    }
+
     pub fn is_active(&self) -> bool {
-        self.active_stream.is_some()
+        self.active_stream.is_some() || !self.device_path.is_empty()
+    }
+
+    fn ensure_attached(&mut self) -> Result<(), String> {
+        if self.active_stream.is_none() && !self.device_path.is_empty() {
+            let path = self.device_path.clone();
+            let _ = self.attach(&path);
+        }
+        if self.active_stream.is_some() {
+            Ok(())
+        } else {
+            Err("Controller disconnected".to_string())
+        }
     }
 
     pub fn transmit_packet(&mut self, payload: &str) -> Result<(), String> {
@@ -172,10 +208,12 @@ impl BusInterface {
         if !buf.ends_with('\n') && !buf.ends_with('\r') {
             buf.push('\n');
         }
+        self.ensure_attached()?;
         match self.active_stream.as_mut() {
             Some(ControllerTransport::Rp2040Hid(device)) => {
                 if let Err(error) = Self::hid_send_line(device, buf.as_bytes()) {
                     self.active_stream = None;
+                    self.device_path.clear();
                     return Err(error);
                 }
                 Ok(())
@@ -183,6 +221,7 @@ impl BusInterface {
             Some(ControllerTransport::DirectEsp32(stream)) => {
                 if let Err(e) = stream.write_all(buf.as_bytes()) {
                     self.active_stream = None;
+                    self.device_path.clear();
                     return Err(format!("Stream fault: {}", e));
                 }
                 let _ = stream.flush();
@@ -192,16 +231,101 @@ impl BusInterface {
         }
     }
 
-    pub fn dispatch_vector(&mut self, delta_x: i32, delta_y: i32) -> Result<(), String> {
-        if delta_x != 0 || delta_y != 0 {
-            let cmd = format!("M {} {}\n", delta_x, delta_y);
-            self.transmit_packet(&cmd)?;
-        }
-        Ok(())
-    }
-
     pub fn device_capabilities(&mut self) -> Result<DeviceCapabilities, String> {
         parse_pm1_caps(&self.request_line("Q")?)
+    }
+
+    pub fn runtime_status(&mut self) -> Result<ControllerRuntimeStatus, String> {
+        parse_runtime_status(&self.request_line("T")?)
+    }
+
+    pub fn set_hot_parameter(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if key.is_empty() || key.len() > 48 || value.len() > 512 || value.contains(['\r', '\n']) {
+            return Err("Controller parameter is unsafe.".to_string());
+        }
+        let response = self.request_line(&format!("S {key} {value}"))?;
+        let expected = format!("PM1 PARAM_OK {key}");
+        if response == expected {
+            Ok(())
+        } else {
+            Err(format!("Controller rejected parameter {key}: {response}"))
+        }
+    }
+
+    pub fn load_profile_firmware(&mut self) -> Result<Option<Vec<u8>>, String> {
+        self.load_profile_firmware_with_progress(|_, _| {})
+    }
+
+    pub fn load_profile_firmware_with_progress<F: FnMut(usize, usize)>(
+        &mut self,
+        mut progress: F,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let header = self.request_line("F")?;
+        let Some((expected_length, expected_crc)) = parse_pmfw_data_header(&header)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::with_capacity(expected_length);
+        progress(0, expected_length);
+        loop {
+            let line = self.read_response_line()?;
+            if line == "PM1 FWEND" {
+                break;
+            }
+            let encoded = line
+                .strip_prefix("F ")
+                .ok_or_else(|| format!("Unexpected profile firmware data line: {line}"))?;
+            let chunk = BASE64_STANDARD
+                .decode(encoded)
+                .map_err(|_| "Controller sent invalid profile firmware data.".to_string())?;
+            if bytes.len().saturating_add(chunk.len()) > expected_length {
+                return Err("Profile firmware exceeds its announced length.".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+            progress(clamp_transfer_progress(bytes.len(), expected_length).0, expected_length);
+        }
+        if bytes.len() != expected_length {
+            return Err(format!(
+                "Profile firmware length mismatch: expected {expected_length}, received {}.",
+                bytes.len()
+            ));
+        }
+        if crc32fast::hash(&bytes) != expected_crc {
+            return Err("Profile firmware checksum mismatch.".to_string());
+        }
+        ProfileFirmware::parse(&bytes).map_err(|error| format!("Invalid profile firmware: {error}"))?;
+        Ok(Some(bytes))
+    }
+
+    pub fn save_profile_firmware(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.save_profile_firmware_with_progress(bytes, |_, _| {})
+    }
+
+    pub fn save_profile_firmware_with_progress<F: FnMut(usize, usize)>(
+        &mut self,
+        bytes: &[u8],
+        mut progress: F,
+    ) -> Result<(), String> {
+        if bytes.is_empty() || bytes.len() > PM1_MAX_TRANSFER_BYTES {
+            return Err("Profile firmware size is unsafe.".to_string());
+        }
+        ProfileFirmware::parse(bytes).map_err(|error| format!("Invalid profile firmware: {error}"))?;
+        let checksum = crc32fast::hash(bytes);
+        let ready = self.request_line(&format!("U {} {checksum}", bytes.len()))?;
+        self.expect_prefix(&ready, "PM1 FW_READY")?;
+        progress(0, bytes.len());
+        let mut completed = 0;
+        for chunk in bytes.chunks(PM1_CHUNK_RAW_BYTES) {
+            let accepted = self.request_line(&format!("X {}", BASE64_STANDARD.encode(chunk)))?;
+            self.expect_prefix(&accepted, "PM1 FW_NEXT")?;
+            completed += chunk.len();
+            progress(clamp_transfer_progress(completed, bytes.len()).0, bytes.len());
+        }
+        let saved = self.request_line("Y")?;
+        let expected = format!("PM1 FW_SAVED {} {checksum}", bytes.len());
+        if saved != expected {
+            return Err(format!("Controller did not confirm profile firmware save: {saved}"));
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -290,6 +414,7 @@ impl BusInterface {
     }
 
     fn read_response_line(&mut self) -> Result<String, String> {
+        self.ensure_attached()?;
         match self.active_stream.as_mut() {
             Some(ControllerTransport::Rp2040Hid(device)) => Self::hid_read_line_with_timeout(device, PM1_HID_REPLY_TIMEOUT),
             Some(ControllerTransport::DirectEsp32(stream)) => Self::serial_read_line_with_timeout(stream, PM1_REPLY_TIMEOUT),
@@ -334,10 +459,9 @@ impl BusInterface {
                 | (if (index + 1) * HID_FRAGMENT_BYTES >= bytes.len() { HID_FLAG_END } else { 0 });
             report[2] = part.len() as u8;
             report[3..3 + part.len()].copy_from_slice(part);
-            let mut write_buf = [0_u8; 65];
-            write_buf[0] = 0x00;
-            write_buf[1..65].copy_from_slice(&report);
-            device.write(&write_buf)
+            // hidapi expects the report ID in byte zero; the remaining 19
+            // bytes are the descriptor's interrupt OUT payload.
+            device.write(&report)
                 .map_err(|error| format!("RP2040 HID write failed: {error}"))?;
         }
         Ok(())
@@ -347,16 +471,13 @@ impl BusInterface {
     fn hid_reset_link(device: &HidDevice) -> Result<(), String> {
         let mut report = [0_u8; HID_REPORT_BYTES];
         report[0] = HID_REPORT_ID;
-        report[1] = HID_FLAG_RESET;
+        report[1] = HID_RESET_FLAG;
         report[2] = 0;
-        let mut write_buf = [0_u8; 65];
-        write_buf[0] = 0x00;
-        write_buf[1..65].copy_from_slice(&report);
-        device.write(&write_buf)
+        device.write(&report)
             .map_err(|error| format!("RP2040 HID reset failed: {error}"))?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            let mut read_buf = [0_u8; 65];
+            let mut read_buf = [0_u8; HID_REPORT_BYTES + 1];
             let received = device.read_timeout(&mut read_buf, 50)
                 .map_err(|error| format!("RP2040 HID reset read failed: {error}"))?;
             if received == 0 {
@@ -364,7 +485,7 @@ impl BusInterface {
             }
             if let Ok(response) = periph_manager::buffer_norm::normalize_hid_read(&read_buf, received) {
                 if response.len() >= 3 && response[0] == HID_REPORT_ID &&
-                    response[1] == HID_FLAG_RESET && response[2] == 0 {
+                    response[1] == HID_RESET_FLAG && response[2] == 0 {
                     return Ok(());
                 }
             }
@@ -378,7 +499,7 @@ impl BusInterface {
         let mut started = false;
         while Instant::now() < deadline {
             let remaining_ms = (deadline.saturating_duration_since(Instant::now()).as_millis() as i32).max(1);
-            let mut read_buf = [0_u8; 65];
+            let mut read_buf = [0_u8; HID_REPORT_BYTES + 1];
             let received = device.read_timeout(&mut read_buf, remaining_ms)
                 .map_err(|error| format!("RP2040 HID read failed: {error}"))?;
             if received == 0 {
@@ -425,7 +546,11 @@ pub type SharedBus = Arc<Mutex<BusInterface>>;
 
 #[cfg(test)]
 mod tests {
-    use super::{check_capacity, clamp_transfer_progress, parse_pm1_caps, DeviceCapabilities};
+    use super::{
+        check_capacity, clamp_transfer_progress, parse_pm1_caps, parse_pmfw_data_header,
+        parse_runtime_status,
+        DeviceCapabilities,
+    };
 
     #[test]
     fn capabilities_identify_an_empty_device() {
@@ -455,4 +580,93 @@ mod tests {
     fn archive_progress_clamps_completed_bytes_to_the_announced_total() {
         assert_eq!(clamp_transfer_progress(600, 540), (540, 540));
     }
+
+    #[test]
+    fn transactional_handle_hygiene_preserves_active_status() {
+        let mut bus = super::BusInterface::create_instance();
+        assert!(!bus.is_active());
+        bus.device_path = "COM_TEST".to_string();
+        assert!(bus.is_active());
+        bus.release_os_handle();
+        assert!(bus.is_active());
+        bus.detach();
+        assert!(!bus.is_active());
+    }
+
+    #[test]
+    fn parses_profile_firmware_header_and_empty_reply() {
+        assert_eq!(parse_pmfw_data_header("PM1 FW_EMPTY").unwrap(), None);
+        assert_eq!(
+            parse_pmfw_data_header("PM1 FWDATA 6156 1234").unwrap(),
+            Some((6156, 1234))
+        );
+        assert!(parse_pmfw_data_header("PM1 DATA 6156 1234").is_err());
+    }
+
+    #[test]
+    fn parses_controller_runtime_status_as_the_authoritative_state() {
+        let status = parse_runtime_status(
+            "PM1 RUNTIME enabled=0 streaming=1 active=SAR crouch=1 k_crouch=1 k_ads=0",
+        )
+        .expect("runtime status");
+
+        assert!(!status.macro_enabled);
+        assert!(status.streaming);
+        assert_eq!(status.active_profile, "SAR");
+        assert!(status.crouching);
+        assert!(status.keyboard_crouch);
+        assert!(!status.keyboard_ads);
+    }
+}
+
+fn parse_pmfw_data_header(line: &str) -> Result<Option<(usize, u32)>, String> {
+    if line == "PM1 FW_EMPTY" {
+        return Ok(None);
+    }
+    let values: Vec<_> = line.split_whitespace().collect();
+    if values.len() != 4 || values[0] != "PM1" || values[1] != "FWDATA" {
+        return Err(format!("Unexpected profile firmware response: {line}"));
+    }
+    let length = values[2]
+        .parse::<usize>()
+        .map_err(|_| "Invalid profile firmware length.".to_string())?;
+    let checksum = values[3]
+        .parse::<u32>()
+        .map_err(|_| "Invalid profile firmware checksum.".to_string())?;
+    if length == 0 || length > PM1_MAX_TRANSFER_BYTES {
+        return Err(format!("Unsafe profile firmware length: {length}"));
+    }
+    Ok(Some((length, checksum)))
+}
+
+fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
+    let payload = line
+        .strip_prefix("PM1 RUNTIME ")
+        .ok_or_else(|| format!("Unexpected runtime response: {line}"))?;
+    let mut values = std::collections::BTreeMap::new();
+    for field in payload.split_whitespace() {
+        let (key, value) = field
+            .split_once('=')
+            .ok_or_else(|| format!("Malformed runtime field: {field}"))?;
+        values.insert(key, value);
+    }
+    let bool_field = |key: &str| match values.get(key).copied() {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(value) => Err(format!("Invalid runtime flag {key}={value}")),
+        None => Err(format!("Missing runtime field {key}")),
+    };
+    let active_profile = values
+        .get("active")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Missing runtime field active".to_string())?
+        .to_string();
+    Ok(ControllerRuntimeStatus {
+        macro_enabled: bool_field("enabled")?,
+        streaming: bool_field("streaming")?,
+        active_profile,
+        crouching: bool_field("crouch")?,
+        keyboard_crouch: bool_field("k_crouch")?,
+        keyboard_ads: bool_field("k_ads")?,
+    })
 }

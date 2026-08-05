@@ -12,6 +12,10 @@ pub struct ControlSettings {
     pub crouch_bind: String,
     pub humanizer_enabled: bool,
     pub humanizer_strength: f32,
+    pub hipfire_enabled: bool,
+    pub hipfire_multiplier: f32,
+    pub crouch_timing_percent: f32,
+    pub stand_timing_percent: f32,
     pub profile_cycle_bind: String,
     pub macro_toggle_bind: String,
     pub ads_only_enabled: bool,
@@ -28,6 +32,10 @@ impl Default for ControlSettings {
             crouch_bind: "Left Ctrl".to_string(),
             humanizer_enabled: false,
             humanizer_strength: 1.0,
+            hipfire_enabled: false,
+            hipfire_multiplier: 1.0,
+            crouch_timing_percent: 100.0,
+            stand_timing_percent: 100.0,
             profile_cycle_bind: "Left Alt".to_string(),
             macro_toggle_bind: "Unbound".to_string(),
             ads_only_enabled: true,
@@ -37,21 +45,43 @@ impl Default for ControlSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WeaponSettings {
     pub activation_bind: String,
     pub sight: String,
+    pub muzzle: String,
     pub silencer: bool,
     pub muzzle_boost: bool,
+    pub burst: bool,
+    pub gas: bool,
+    pub extended_mags: bool,
+    pub auto_clicker: bool,
+    /// Per-profile hip-fire scale.  Unlike the global switch this value is
+    /// tuned with the controller profile, so SMGs and rifles do not share an
+    /// overly aggressive downward correction.
+    pub hipfire_multiplier: f32,
 }
 
 impl Default for WeaponSettings {
-    fn default() -> Self { Self { activation_bind: "Unbound".to_string(), sight: "None".to_string(), silencer: false, muzzle_boost: false } }
+    fn default() -> Self {
+        Self {
+            activation_bind: "Unbound".to_string(),
+            sight: "None".to_string(),
+            muzzle: "None".to_string(),
+            silencer: false,
+            muzzle_boost: false,
+            burst: false,
+            gas: false,
+            extended_mags: false,
+            auto_clicker: false,
+            hipfire_multiplier: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SavedControlState {
-    pub sara_script_path: Option<String>,
     pub selected_weapon: Option<String>,
     pub control: ControlSettings,
     pub weapons: BTreeMap<String, WeaponSettings>,
@@ -112,13 +142,26 @@ impl SavedControlState {
     }
 
     pub fn sanitize(&mut self) {
+        self.weapons.retain(|profile, _| !is_legacy_t1_smg(profile));
+        if self.selected_weapon.as_deref().is_some_and(is_legacy_t1_smg) {
+            self.selected_weapon = None;
+        }
+        self.profile_order.retain(|profile| !is_legacy_t1_smg(profile));
+        self.profile_names.retain(|profile, _| !is_legacy_t1_smg(profile));
         self.control.fov = self.control.fov.clamp(1.0, 90.0);
+        self.control.sensitivity = self.control.sensitivity.clamp(0.01, 10.0);
+        self.control.ads_sensitivity = self.control.ads_sensitivity.clamp(0.01, 10.0);
+        self.control.humanizer_strength = self.control.humanizer_strength.clamp(0.1, 2.0);
+        self.control.hipfire_multiplier = self.control.hipfire_multiplier.clamp(0.1, 3.0);
+        self.control.crouch_timing_percent = self.control.crouch_timing_percent.clamp(0.0, 100.0);
+        self.control.stand_timing_percent = self.control.stand_timing_percent.clamp(0.0, 100.0);
         self.control.crouch_bind = normalize_bind(&self.control.crouch_bind);
         self.control.profile_cycle_bind = normalize_bind(&self.control.profile_cycle_bind);
         self.control.macro_toggle_bind = normalize_bind(&self.control.macro_toggle_bind);
         self.control.ads_bind = normalize_bind(&self.control.ads_bind);
         for settings in self.weapons.values_mut() {
             settings.activation_bind = normalize_bind(&settings.activation_bind);
+            settings.hipfire_multiplier = settings.hipfire_multiplier.clamp(0.1, 3.0);
         }
         let mut seen_profiles = BTreeSet::new();
         self.profile_order.retain(|profile| !profile.trim().is_empty() && seen_profiles.insert(profile.clone()));
@@ -128,9 +171,10 @@ impl SavedControlState {
         });
     }
 
-    pub fn runtime_root() -> std::path::PathBuf {
-        crate::runtime_storage::root()
-    }
+}
+
+fn is_legacy_t1_smg(profile: &str) -> bool {
+    profile.replace('_', " ").trim().eq_ignore_ascii_case("T1 SMG")
 }
 
 pub fn normalize_bind(bind: &str) -> String {
@@ -198,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn old_saved_state_without_profile_library_fields_keeps_the_sara_import() {
+    fn old_saved_state_without_profile_library_fields_discards_legacy_lua_path() {
         let mut raw = serde_json::to_value(SavedControlState::default()).expect("default state serializes");
         let object = raw.as_object_mut().expect("saved state is an object");
         object.remove("profile_order");
@@ -207,7 +251,6 @@ mod tests {
 
         let state: SavedControlState = serde_json::from_value(raw).expect("old saved state remains readable");
 
-        assert_eq!(state.sara_script_path.as_deref(), Some("C:/profiles/main.lua"));
         assert!(state.profile_order.is_empty());
         assert!(state.profile_names.is_empty());
     }
@@ -218,5 +261,21 @@ mod tests {
 
         assert_eq!(state.selected_weapon, None);
         assert!(state.weapons.is_empty());
+    }
+
+    #[test]
+    fn sanitize_removes_the_legacy_t1_smg_profile_from_saved_state() {
+        let mut state = SavedControlState::default();
+        state.selected_weapon = Some("T1_SMG".to_string());
+        state.profile_order = vec!["AK47".to_string(), "T1_SMG".to_string()];
+        state.profile_names.insert("T1_SMG".to_string(), "T1_SMG".to_string());
+        state.weapons.insert("T1_SMG".to_string(), WeaponSettings::default());
+
+        state.sanitize();
+
+        assert_eq!(state.selected_weapon, None);
+        assert_eq!(state.profile_order, vec!["AK47".to_string()]);
+        assert!(!state.weapons.contains_key("T1_SMG"));
+        assert!(!state.profile_names.contains_key("T1_SMG"));
     }
 }

@@ -10,7 +10,8 @@ enum {
 };
 
 #define EPNUM_MOUSE   0x81
-#define EPNUM_VENDOR  0x82
+#define EPNUM_VENDOR_OUT 0x02
+#define EPNUM_VENDOR_IN  0x82
 
 #define CFG_TUD_HID_EP_BUFSIZE_MOUSE   8
 #define CFG_TUD_HID_EP_BUFSIZE_VENDOR  20

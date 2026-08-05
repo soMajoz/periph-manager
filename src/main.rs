@@ -6,18 +6,16 @@ mod device_sync;
 mod event_dispatcher;
 mod macro_vault;
 mod port_bus;
+mod profile_firmware;
+mod profile_engine;
 mod presets;
 mod runtime_storage;
-mod sara_engine;
-mod status_hud;
 mod vector_profiles;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
 use parking_lot::Mutex;
@@ -28,10 +26,9 @@ use app_state::{SavedControlState, WeaponSettings};
 use device_state::RestoredState;
 use device_sync::{DeviceSyncController, DeviceSyncResult, SyncProgress, SyncStage};
 use macro_vault::MacroVault;
-use port_bus::{BusInterface, SharedBus};
+use port_bus::{BusInterface, ControllerRuntimeStatus, SharedBus};
 use presets::{MacroPreset, PresetStore};
-use sara_engine::{HumanizeMode, SaraOptions, SaraScriptEngine};
-use status_hud::NotificationDisplay;
+use profile_engine::{HumanizeMode, ProfileEngine, ProfileOptions};
 use vector_profiles::{ControllerConfig, SharedState};
 
 const BACKGROUND: Color32 = Color32::from_rgb(7, 11, 19);
@@ -84,28 +81,17 @@ fn main() -> Result<(), eframe::Error> {
         options,
         Box::new(|cc| {
             setup_custom_styles(&cc.egui_ctx);
-            let mut saved_control = SavedControlState::load();
-            let mut sara = SaraScriptEngine::new();
-            let sara_status = match saved_control.sara_script_path.as_deref() {
-                Some(path) => sara.load_from_file(path).unwrap_or_else(|error| {
-                    saved_control.sara_script_path = None;
-                    error
-                }),
-                None => "Import a SARA Lua script to populate the profile library.".to_string(),
-            };
-            let sara_weapon = saved_control.selected_weapon.clone().filter(|weapon| SaraScriptEngine::weapon_names().contains(&weapon.as_str())).unwrap_or_else(|| "AK47".to_string());
+            let saved_control = SavedControlState::load();
+            let profile_engine = ProfileEngine::new();
+            let profile_status = "Connect the controller to load its PMFW profile package.".to_string();
+            let selected_profile = saved_control.selected_weapon.clone().unwrap_or_default();
             EventDispatcher::synchronize_profile_bindings(
                 saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
             );
             EventDispatcher::synchronize_runtime_controls(&saved_control.control);
-            let available_profiles = SaraScriptEngine::weapon_names();
             EventDispatcher::synchronize_profile_catalog(
-                if sara.is_loaded() {
-                    saved_control.ordered_profiles(&available_profiles)
-                } else {
-                    Vec::new()
-                },
-                Some(sara_weapon.clone()),
+                Vec::new(),
+                (!selected_profile.is_empty()).then(|| selected_profile.clone()),
             );
             Ok(Box::new(TelebotDashboard {
                 state,
@@ -120,9 +106,9 @@ fn main() -> Result<(), eframe::Error> {
                 preset_draft: MacroPreset::default(),
                 preset_status: String::new(),
                 pending_preset_delete: None,
-                sara,
-                sara_weapon,
-                sara_status,
+                profile_engine,
+                selected_profile,
+                profile_status,
                 saved_control,
                 binding_capture: None,
                 binding_message: String::new(),
@@ -132,16 +118,17 @@ fn main() -> Result<(), eframe::Error> {
                 profile_scroll_drag_grab: None,
                 active_controls_scroll_offset: 0.0,
                 active_controls_scroll_drag_grab: None,
+                active_modules_scroll_offset: 0.0,
+                active_modules_scroll_drag_grab: None,
                 rename_dialog_profile: None,
                 rename_dialog_draft: String::new(),
                 rename_dialog_anchor: None,
                 device_sync: DeviceSyncController::new(),
-                sara_import: SaraImportModalState::Idle,
+                runtime_status: None,
             }))
         }),
     )
 }
-
 fn setup_custom_styles(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
 
@@ -190,9 +177,9 @@ struct TelebotDashboard {
     preset_draft: MacroPreset,
     preset_status: String,
     pending_preset_delete: Option<String>,
-    sara: SaraScriptEngine,
-    sara_weapon: String,
-    sara_status: String,
+    profile_engine: ProfileEngine,
+    selected_profile: String,
+    profile_status: String,
     saved_control: SavedControlState,
     binding_capture: Option<BindCaptureTarget>,
     binding_message: String,
@@ -202,38 +189,13 @@ struct TelebotDashboard {
     profile_scroll_drag_grab: Option<f32>,
     active_controls_scroll_offset: f32,
     active_controls_scroll_drag_grab: Option<f32>,
+    active_modules_scroll_offset: f32,
+    active_modules_scroll_drag_grab: Option<f32>,
     rename_dialog_profile: Option<String>,
     rename_dialog_draft: String,
     rename_dialog_anchor: Option<egui::Pos2>,
     device_sync: DeviceSyncController,
-    sara_import: SaraImportModalState,
-}
-
-enum SaraImportResult {
-    Loaded {
-        engine: SaraScriptEngine,
-        path: PathBuf,
-        message: String,
-    },
-    Failed(String),
-}
-
-enum SaraImportModalState {
-    Idle,
-    Importing {
-        receiver: Receiver<SaraImportResult>,
-    },
-    Success {
-        message: String,
-        visible_until: Instant,
-    },
-    Error(String),
-}
-
-impl SaraImportModalState {
-    fn blocks_dashboard(&self) -> bool {
-        !matches!(self, Self::Idle)
-    }
+    runtime_status: Option<ControllerRuntimeStatus>,
 }
 
 impl Drop for TelebotDashboard {
@@ -241,13 +203,12 @@ impl Drop for TelebotDashboard {
         runtime_storage::cleanup();
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DashboardPage {
     Control,
     MacroPacks,
     Presets,
-    Sara,
+    Firmware,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -278,11 +239,9 @@ struct ProfileTileEvents {
 impl eframe::App for TelebotDashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_device_sync();
-        self.poll_sara_import();
         self.activate_bound_profile();
-        self.notify_macro_execution_change();
         self.handle_bind_capture(ctx);
-        let blocking_modal_open = self.device_sync.blocks_interaction() || self.sara_import.blocks_dashboard();
+        let blocking_modal_open = self.device_sync.blocks_interaction();
         ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() || blocking_modal_open { 16 } else { 60 }));
         egui::CentralPanel::default()
             .frame(Frame::default().fill(BACKGROUND).inner_margin(Margin {
@@ -310,7 +269,7 @@ impl eframe::App for TelebotDashboard {
                             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match page {
                                 DashboardPage::MacroPacks => self.render_macro_packs_page(ui),
                                 DashboardPage::Presets => self.render_presets_page(ui),
-                                DashboardPage::Sara => self.render_sara_page(ui),
+                                DashboardPage::Firmware => self.render_firmware_page(ui),
                                 DashboardPage::Control => unreachable!(),
                             });
                         }
@@ -330,7 +289,6 @@ impl eframe::App for TelebotDashboard {
                 );
             });
         self.render_device_sync_modal(ctx);
-        self.render_sara_import_modal(ctx);
     }
 }
 
@@ -339,9 +297,9 @@ impl TelebotDashboard {
         ui.columns(4, |columns| {
             for (index, (page, label)) in [
                 (DashboardPage::Control, "CONTROL"),
-                (DashboardPage::MacroPacks, "MACRO PACKS"),
+                (DashboardPage::MacroPacks, "METHOD PACKS"),
                 (DashboardPage::Presets, "PRESETS"),
-                (DashboardPage::Sara, "SARA SCRIPTS"),
+                (DashboardPage::Firmware, "PROFILE FIRMWARE"),
             ].into_iter().enumerate() {
                 let selected = self.page == page;
                 let button = egui::Button::new(RichText::new(label).size(10.0).strong().color(if selected { TEXT } else { MUTED }))
@@ -355,7 +313,7 @@ impl TelebotDashboard {
     fn render_control_page(&mut self, ui: &mut egui::Ui) {
         ui.columns(2, |columns| {
             render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 168.0, |ui, this| this.render_connection(ui), self);
-            render_panel_card(&mut columns[1], "MACRO SETTINGS", "Global sensitivity values for the active SARA engine.", 168.0, |ui, this| this.render_macro_settings(ui), self);
+            render_panel_card(&mut columns[1], "BASE SETTINGS", "Global sensitivity values for the active PMFW profile.", 168.0, |ui, this| this.render_macro_settings(ui), self);
         });
         ui.add_space(8.0);
         render_panel_card(ui, "PROFILE LIBRARY", "Choose the active controller profile.", 156.0, |ui, this| this.render_profiles(ui), self);
@@ -367,12 +325,12 @@ impl TelebotDashboard {
     }
 
     fn render_macro_packs_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "MACRO PACK LIBRARY", "Import compatible .lua, .json or .amc files into the encrypted session vault.", 0.0, |ui, this| {
+        render_panel_card(ui, "PERIPHVAULT", "Import compatible method packs into the encrypted controller archive.", 0.0, |ui, this| {
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("IMPORT FILE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Macro packs", &["lua", "json", "amc"]).pick_file() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Method packs", &["json", "amc"]).pick_file() {
                         let result = MacroVault::import_file(path);
-                        this.vault_status = if result.success { format!("Imported {} macro(s) into {}.", result.macros.len(), result.pack_name) } else { result.errors.join(" ") };
+                        this.vault_status = if result.success { format!("Imported {} method(s) into {}.", result.macros.len(), result.pack_name) } else { result.errors.join(" ") };
                         this.selected_pack = (!result.pack_name.is_empty()).then_some(result.pack_name);
                         if result.success { this.mark_device_changed(); }
                     }
@@ -380,21 +338,21 @@ impl TelebotDashboard {
                 if ui.button(RichText::new("IMPORT FOLDER").size(11.0).color(ACCENT_BRIGHT)).clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                         let result = MacroVault::import_directory(path);
-                        this.vault_status = if result.success { format!("Imported {} macro(s).", result.macros.len()) } else { result.errors.join(" ") };
+                        this.vault_status = if result.success { format!("Imported {} method(s).", result.macros.len()) } else { result.errors.join(" ") };
                         if result.success { this.mark_device_changed(); }
                     }
                 }
             });
             ui.add_space(8.0);
             let packs = MacroVault::list_packs();
-            if packs.is_empty() { ui.label(RichText::new("No macro packs have been imported yet.").color(MUTED)); }
+            if packs.is_empty() { ui.label(RichText::new("No method packs have been imported yet.").color(MUTED)); }
             for pack in packs {
                 let selected = this.selected_pack.as_deref() == Some(pack.as_str());
                 if ui.selectable_label(selected, RichText::new(&pack).color(if selected { TEXT } else { ACCENT_BRIGHT })).clicked() { this.selected_pack = Some(pack); }
             }
             if let Some(pack) = this.selected_pack.clone() {
                 ui.add_space(8.0); ui.separator(); ui.add_space(5.0);
-                ui.label(RichText::new(format!("MACROS IN {pack}")).size(10.0).strong().color(MUTED));
+                ui.label(RichText::new(format!("METHODS IN {pack}")).size(10.0).strong().color(MUTED));
                 for macro_name in MacroVault::list_macros(&pack) { ui.label(RichText::new(macro_name).color(TEXT)); }
                 let confirmation = this.pending_pack_delete.as_deref() == Some(pack.as_str());
                 if ui.button(RichText::new(if confirmation { "CONFIRM DELETE PACK" } else { "DELETE PACK" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
@@ -415,7 +373,7 @@ impl TelebotDashboard {
     }
 
     fn render_presets_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "SAVED PRESETS", "Save and reuse macro settings and mouse bindings.", 0.0, |ui, this| {
+        render_panel_card(ui, "SAVED PRESETS", "Save and reuse base settings and mouse bindings.", 0.0, |ui, this| {
             ui.columns(2, |columns| {
                 columns[0].label(RichText::new("AVAILABLE PRESETS").size(10.0).strong().color(MUTED));
                 for name in PresetStore::list().into_keys() {
@@ -423,7 +381,7 @@ impl TelebotDashboard {
                 }
                 columns[1].label(RichText::new("PRESET DETAILS").size(10.0).strong().color(MUTED));
                 columns[1].horizontal(|ui| { ui.label("Name"); ui.text_edit_singleline(&mut this.preset_draft.name); });
-                columns[1].horizontal(|ui| { ui.label("Macro"); ui.text_edit_singleline(&mut this.preset_draft.macro_name); });
+                columns[1].horizontal(|ui| { ui.label("Method"); ui.text_edit_singleline(&mut this.preset_draft.macro_name); });
                 columns[1].horizontal(|ui| { ui.label("Sensitivity"); ui.add(egui::DragValue::new(&mut this.preset_draft.sensitivity).speed(0.01)); });
                 columns[1].horizontal(|ui| { ui.label("ADS"); ui.add(egui::DragValue::new(&mut this.preset_draft.ads_sensitivity).speed(0.01)); });
                 columns[1].horizontal(|ui| { ui.label("Delay (ms)"); ui.add(egui::DragValue::new(&mut this.preset_draft.delay_ms).range(1..=1000)); });
@@ -456,70 +414,30 @@ impl TelebotDashboard {
         }, self);
     }
 
-    fn render_sara_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "SARA SCRIPT ENGINE", "Load a SARA Lua table and calculate the selected hardware sequence.", 0.0, |ui, this| {
-            if ui.button(RichText::new("LOAD SARA .LUA FILE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("SARA scripts", &["lua"]).pick_file() {
-                    this.start_sara_import(path);
+    fn render_firmware_page(&mut self, ui: &mut egui::Ui) {
+        render_panel_card(ui, "PROFILE FIRMWARE", "The controller-owned PMFW package defines profiles, vectors, and module capabilities.", 0.0, |ui, this| {
+            ui.label(RichText::new(if this.profile_engine.is_loaded() { "PMFW package loaded" } else { "No PMFW package loaded" }).size(12.0).strong().color(TEXT));
+            ui.add_space(5.0);
+            ui.label(RichText::new(&this.profile_status).size(11.0).color(MUTED));
+            ui.add_space(9.0);
+            if ui.button(RichText::new("IMPORT .PMFW").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Profile firmware", &["pmfw"]).pick_file() {
+                    match std::fs::read(&path).map_err(|error| error.to_string()).and_then(|bytes| {
+                        let engine = ProfileEngine::from_bytes(&bytes)?;
+                        if this.connected {
+                            this.bus.lock().save_profile_firmware(&bytes)?;
+                        }
+                        Ok((engine, bytes.len()))
+                    }) {
+                        Ok((engine, bytes)) => {
+                            this.install_profile_engine(engine);
+                            this.profile_status = format!("Validated and uploaded PMFW ({bytes} bytes).");
+                        }
+                        Err(error) => this.profile_status = format!("PMFW import failed: {error}"),
+                    }
                 }
             }
-            ui.add_space(7.0);
-            egui::ComboBox::from_id_source("sara_weapon").selected_text(&this.sara_weapon).show_ui(ui, |ui| {
-                for weapon in SaraScriptEngine::weapon_names() { ui.selectable_value(&mut this.sara_weapon, weapon.to_string(), weapon); }
-            });
-            if ui.button(RichText::new("CALCULATE SEQUENCE").size(11.0).color(ACCENT_BRIGHT)).clicked() { this.sara_status = this.sara.summary(&this.sara_weapon, &this.active_sara_options()); }
-            ui.add_space(8.0); ui.label(RichText::new(&this.sara_status).size(11.0).color(MUTED));
         }, self);
-    }
-
-    fn start_sara_import(&mut self, path: PathBuf) {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut engine = SaraScriptEngine::new();
-            let result = match engine.load_from_file(&path) {
-                Ok(message) => SaraImportResult::Loaded { engine, path, message },
-                Err(error) => SaraImportResult::Failed(error),
-            };
-            let _ = sender.send(result);
-        });
-        self.sara_status = "Importing SARA Lua script…".to_string();
-        self.sara_import = SaraImportModalState::Importing { receiver };
-    }
-
-    fn poll_sara_import(&mut self) {
-        let result = match &self.sara_import {
-            SaraImportModalState::Importing { receiver } => match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(SaraImportResult::Failed(
-                    "SARA import worker stopped unexpectedly.".to_string(),
-                )),
-            },
-            _ => None,
-        };
-        if let Some(result) = result {
-            match result {
-                SaraImportResult::Loaded { engine, path, message } => {
-                    self.sara = engine;
-                    self.saved_control.sara_script_path = Some(path.display().to_string());
-                    self.persist_control_state();
-                    self.sara_status = message.clone();
-                    self.sara_import = SaraImportModalState::Success {
-                        message,
-                        visible_until: Instant::now() + Duration::from_millis(900),
-                    };
-                }
-                SaraImportResult::Failed(error) => {
-                    self.sara_status = error.clone();
-                    self.sara_import = SaraImportModalState::Error(error);
-                }
-            }
-        }
-        if let SaraImportModalState::Success { visible_until, .. } = &self.sara_import {
-            if Instant::now() >= *visible_until {
-                self.sara_import = SaraImportModalState::Idle;
-            }
-        }
     }
 
     fn render_header(&self, ui: &mut egui::Ui) {
@@ -589,11 +507,14 @@ impl TelebotDashboard {
                 self.connected = false;
                 self.log_status = "Device link disconnected.".to_string();
                 self.device_sync.on_disconnected();
+                self.runtime_status = None;
+                self.install_profile_engine(ProfileEngine::new());
             } else {
                 match self.bus.lock().attach(&current_port) {
                     Ok(message) => {
                         self.state.lock().is_attached = true;
                         self.connected = true;
+                        self.runtime_status = None;
                         self.log_status = message;
                         self.device_sync.begin_connection_sync(self.bus.clone(), self.saved_control.clone());
                     }
@@ -606,8 +527,14 @@ impl TelebotDashboard {
         ui.separator();
         ui.add_space(7.0);
         ui.label(RichText::new("CONNECTION STATUS").size(10.0).strong().color(MUTED));
-        ui.label(RichText::new(&self.log_status).size(11.5).color(if self.connected { ACCENT_BRIGHT } else { MUTED }));
-        ui.label(RichText::new(self.device_sync.status()).size(9.5).color(MUTED));
+        egui::ScrollArea::vertical()
+            .id_source("connection_status_log")
+            .max_height(42.0)
+            .auto_shrink([false, false])
+            .show(ui, |log_ui| {
+                log_ui.label(RichText::new(&self.log_status).size(11.5).color(if self.connected { ACCENT_BRIGHT } else { MUTED }));
+                log_ui.label(RichText::new(self.device_sync.status()).size(9.5).color(MUTED));
+            });
     }
 
     fn render_device_sync_modal(&mut self, ctx: &egui::Context) {
@@ -675,109 +602,26 @@ impl TelebotDashboard {
         }
     }
 
-    fn render_sara_import_modal(&mut self, ctx: &egui::Context) {
-        let (title, message, progress_value, progress_text, error) = match &self.sara_import {
-            SaraImportModalState::Idle => return,
-            SaraImportModalState::Importing { .. } => (
-                "IMPORTING SARA SCRIPT",
-                "Reading and validating the Lua profile table.".to_string(),
-                0.2,
-                "PLEASE WAIT…",
-                false,
-            ),
-            SaraImportModalState::Success { message, .. } => (
-                "SARA SCRIPT IMPORTED",
-                message.clone(),
-                1.0,
-                "IMPORTED",
-                false,
-            ),
-            SaraImportModalState::Error(message) => (
-                "SARA IMPORT FAILED",
-                message.clone(),
-                1.0,
-                "IMPORT ERROR",
-                true,
-            ),
-        };
-        let accent = if error {
-            Color32::from_rgb(255, 140, 150)
-        } else if progress_value >= 1.0 {
-            Color32::from_rgb(74, 220, 156)
-        } else {
-            ACCENT_BRIGHT
-        };
-        let mut close_error = false;
-        let screen_rect = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("sara_import_modal"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen_rect.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                ui.set_min_size(screen_rect.size());
-                let backdrop = ui.max_rect();
-                ui.painter().rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
-                ui.allocate_rect(backdrop, egui::Sense::click());
-                let modal_rect = egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, 164.0));
-                ui.allocate_ui_at_rect(modal_rect, |modal_ui| {
-                    Frame::default()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, accent))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(18.0, 16.0))
-                        .show(modal_ui, |modal_ui| {
-                            modal_ui.set_width(modal_rect.width() - 36.0);
-                            modal_ui.label(RichText::new(title).size(12.0).strong().color(accent));
-                            modal_ui.add_space(6.0);
-                            modal_ui.label(RichText::new(message).size(12.0).color(TEXT));
-                            modal_ui.add_space(13.0);
-                            modal_ui.add(
-                                egui::ProgressBar::new(progress_value)
-                                    .animate(progress_value < 1.0)
-                                    .fill(accent)
-                                    .desired_height(10.0)
-                                    .text(RichText::new(progress_text).size(10.0).color(TEXT)),
-                            );
-                            if error {
-                                modal_ui.add_space(12.0);
-                                if modal_ui
-                                    .add_sized(
-                                        [modal_ui.available_width(), 28.0],
-                                        egui::Button::new(RichText::new("CLOSE").size(10.0).strong().color(ACCENT_BRIGHT)),
-                                    )
-                                    .clicked()
-                                {
-                                    close_error = true;
-                                }
-                            }
-                        });
-                });
-            });
-        if close_error {
-            self.sara_import = SaraImportModalState::Idle;
-        }
-    }
-
     fn render_profiles(&mut self, ui: &mut egui::Ui) {
-        if self.sara.is_loaded() {
-            self.render_sara_profiles(ui);
+        if self.profile_engine.is_loaded() {
+            self.render_profile_firmware_profiles(ui);
             return;
         }
         ui.add_space(18.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("NO SARA PROFILE LIBRARY").size(11.0).strong().color(MUTED));
+            ui.label(RichText::new("NO PMFW PROFILE PACKAGE").size(11.0).strong().color(MUTED));
             ui.add_space(6.0);
-            ui.label(RichText::new("Import a SARA Lua script to populate this list.").size(11.0).color(MUTED));
+            ui.label(RichText::new("Connect the controller or import a validated .pmfw package.").size(11.0).color(MUTED));
             ui.add_space(10.0);
-            if ui.button(RichText::new("OPEN SARA SCRIPTS").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() { self.page = DashboardPage::Sara; }
+            if ui.button(RichText::new("OPEN PROFILE FIRMWARE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() { self.page = DashboardPage::Firmware; }
         });
     }
 
-    fn render_sara_profiles(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("IMPORTED SARA PROFILES").size(10.0).strong().color(ACCENT_BRIGHT));
+    fn render_profile_firmware_profiles(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("CONTROLLER PMFW PROFILES").size(10.0).strong().color(ACCENT_BRIGHT));
         ui.add_space(4.0);
         let profile_hint = if self.binding_message.is_empty() {
-            "All profiles from the loaded SARA script are available below."
+            "Profiles supplied by the validated controller package are available below."
         } else {
             self.binding_message.as_str()
         };
@@ -788,8 +632,9 @@ impl TelebotDashboard {
         );
         ui.add_space(5.0);
 
-        let available_weapons = SaraScriptEngine::weapon_names();
-        let weapons = self.saved_control.ordered_profiles(&available_weapons);
+        let available_profiles = self.profile_engine.profile_ids();
+        let available_refs = available_profiles.iter().map(String::as_str).collect::<Vec<_>>();
+        let weapons = self.saved_control.ordered_profiles(&available_refs);
         self.profile_tile_positions.retain(|profile, _| weapons.contains(profile));
         let mut selected_profile = None;
         let pointer_released = ui.input(|input| input.pointer.any_released());
@@ -882,7 +727,7 @@ impl TelebotDashboard {
                         target_rect.min
                     };
                     let visual_rect = egui::Rect::from_min_size(visual_min, target_rect.size());
-                    let selected = self.sara_weapon == *weapon;
+                    let selected = self.selected_profile == *weapon;
                     let binding = self
                         .saved_control
                         .weapons
@@ -972,7 +817,7 @@ impl TelebotDashboard {
             }
         }
         if let Some(profile) = selected_profile {
-            self.select_sara_profile(&profile);
+            self.select_profile(&profile);
         }
         self.render_rename_profile_dialog(ui.ctx());
     }
@@ -1082,7 +927,7 @@ impl TelebotDashboard {
             BindCaptureTarget::MacroToggle => {
                 self.saved_control.control.macro_toggle_bind = bind.clone();
                 self.persist_control_state();
-                self.binding_message = format!("Macro pause: {bind}");
+                self.binding_message = format!("Execution pause: {bind}");
             },
             BindCaptureTarget::Ads => {
                 self.saved_control.control.ads_bind = bind.clone();
@@ -1093,16 +938,52 @@ impl TelebotDashboard {
     }
 
     fn render_weapon_modules(&mut self, ui: &mut egui::Ui) {
-        if !self.sara.is_loaded() { ui.label(RichText::new("Select a SARA script and profile to configure modules.").size(11.0).color(MUTED)); return; }
-        let Some(availability) = SaraScriptEngine::module_availability(&self.sara_weapon) else { return; };
-        ui.label(RichText::new(&self.sara_weapon).size(15.0).strong().color(TEXT));
+        let viewport_height = ui.available_height().max(0.0);
+        let scroll_output = egui::ScrollArea::vertical()
+            .id_source("active_modules_scroll")
+            .max_height(viewport_height)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .enable_scrolling(false)
+            .vertical_scroll_offset(self.active_modules_scroll_offset)
+            .show(ui, |scroll_ui| self.render_weapon_modules_content(scroll_ui));
+        render_external_scrollbar(
+            ui,
+            scroll_output.inner_rect,
+            scroll_output.content_size.y,
+            &mut self.active_modules_scroll_offset,
+            &mut self.active_modules_scroll_drag_grab,
+            egui::Id::new("active_modules_external_scrollbar"),
+        );
+    }
+
+    fn render_weapon_modules_content(&mut self, ui: &mut egui::Ui) {
+        if !self.profile_engine.is_loaded() { ui.label(RichText::new("Load the controller PMFW package to configure modules.").size(11.0).color(MUTED)); return; }
+        let Some(availability) = self.profile_engine.module_availability(&self.selected_profile) else { return; };
+        ui.label(RichText::new(&self.selected_profile).size(15.0).strong().color(TEXT));
         ui.add_space(5.0);
         let mut changed = false;
+        let semi_auto = self.profile_engine.profile(&self.selected_profile).is_some_and(|profile| profile.semi_auto);
         {
-            let settings = self.saved_control.weapons.entry(self.sara_weapon.clone()).or_insert_with(WeaponSettings::default);
+            let settings = self.saved_control.weapons.entry(self.selected_profile.clone()).or_insert_with(WeaponSettings::default);
             if !availability.sights.contains(&settings.sight.as_str()) {
                 settings.sight = "None".to_string();
                 changed = true;
+            }
+            // Migrate settings created by the older boolean-only UI into the
+            // single controller-compatible muzzle selector.
+            if !availability.muzzles.contains(&settings.muzzle.as_str()) {
+                settings.muzzle = "None".to_string();
+                changed = true;
+            }
+            if settings.muzzle == "None" {
+                if settings.silencer && availability.silencer {
+                    settings.muzzle = "Silencer".to_string();
+                    changed = true;
+                } else if settings.muzzle_boost && availability.muzzle_boost {
+                    settings.muzzle = "Muzzle Boost".to_string();
+                    changed = true;
+                }
             }
             if !availability.silencer && settings.silencer {
                 settings.silencer = false;
@@ -1110,6 +991,30 @@ impl TelebotDashboard {
             }
             if !availability.muzzle_boost && settings.muzzle_boost {
                 settings.muzzle_boost = false;
+                changed = true;
+            }
+            let selected_muzzle = settings.muzzle.clone();
+            let next_silencer = selected_muzzle == "Silencer";
+            let next_boost = selected_muzzle == "Muzzle Boost";
+            if settings.silencer != next_silencer || settings.muzzle_boost != next_boost {
+                settings.silencer = next_silencer;
+                settings.muzzle_boost = next_boost;
+                changed = true;
+            }
+            if !availability.burst && settings.burst {
+                settings.burst = false;
+                changed = true;
+            }
+            if !availability.gas && settings.gas {
+                settings.gas = false;
+                changed = true;
+            }
+            if !availability.extended_mags && settings.extended_mags {
+                settings.extended_mags = false;
+                changed = true;
+            }
+            if settings.burst && settings.gas {
+                settings.gas = false;
                 changed = true;
             }
             if availability.sights.len() > 1 {
@@ -1129,15 +1034,56 @@ impl TelebotDashboard {
                     });
                 });
             }
-            if availability.silencer {
-                changed |= ui.checkbox(&mut settings.silencer, RichText::new("Silencer").size(13.5).strong().color(TEXT)).changed();
+            if availability.muzzles.len() > 1 {
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Muzzle").size(13.5).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= egui::ComboBox::from_id_source("active_weapon_muzzle")
+                            .width(128.0)
+                            .selected_text(&settings.muzzle)
+                            .show_ui(ui, |ui| {
+                                for muzzle in &availability.muzzles {
+                                    ui.selectable_value(&mut settings.muzzle, muzzle.to_string(), *muzzle);
+                                }
+                            })
+                            .response
+                            .changed();
+                    });
+                });
             }
-            if availability.muzzle_boost {
-                changed |= ui.checkbox(&mut settings.muzzle_boost, RichText::new("Muzzle boost").size(13.5).strong().color(TEXT)).changed();
+            if availability.burst {
+                if ui.checkbox(&mut settings.burst, RichText::new("Burst module").size(13.5).strong().color(TEXT)).changed() {
+                    changed = true;
+                    if settings.burst { settings.gas = false; }
+                }
             }
+            if availability.gas {
+                if ui.checkbox(&mut settings.gas, RichText::new("Gas compression").size(13.5).strong().color(TEXT)).changed() {
+                    changed = true;
+                    if settings.gas { settings.burst = false; }
+                }
+            }
+            if availability.extended_mags {
+                changed |= ui.checkbox(&mut settings.extended_mags, RichText::new("Extended magazine").size(13.5).strong().color(TEXT)).changed();
+            }
+            if semi_auto {
+                changed |= ui.checkbox(&mut settings.auto_clicker, RichText::new("Auto clicker").size(13.5).strong().color(TEXT)).changed();
+            }
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Hip-fire scale").size(13.5).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed |= ui.add_sized(
+                        [80.0, 32.0],
+                        egui::DragValue::new(&mut settings.hipfire_multiplier)
+                            .range(0.1..=3.0)
+                            .speed(0.05)
+                            .fixed_decimals(2),
+                    ).changed();
+                });
+            });
         }
         if changed {
-            self.sara_status = self.sara.summary(&self.sara_weapon, &self.active_sara_options());
+            self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
             self.persist_control_state();
         }
     }
@@ -1171,26 +1117,32 @@ impl TelebotDashboard {
 
     fn activate_bound_profile(&mut self) {
         let Some(weapon) = EventDispatcher::take_activated_profile() else { return; };
-        if !SaraScriptEngine::weapon_names().contains(&weapon.as_str()) { return; }
-        self.sara_weapon = weapon.clone();
+        if self.profile_engine.profile(&weapon).is_none() { return; }
+        self.selected_profile = weapon.clone();
         self.saved_control.selected_weapon = Some(weapon.clone());
         self.persist_control_state();
-        self.sara_status = self.sara.summary(&weapon, &self.active_sara_options());
+        self.profile_status = self.profile_engine.summary(&weapon, &self.active_profile_options());
         self.binding_message = format!("{weapon} activated");
     }
 
-    fn notify_macro_execution_change(&self) {
-        let Some(enabled) = EventDispatcher::take_macro_execution_change() else { return; };
-        NotificationDisplay::trigger_badge(
-            if enabled { "MACROS RUNNING" } else { "MACROS PAUSED" },
-            "Macro pause toggle",
-            if enabled { (74, 220, 156) } else { (126, 158, 207) },
-        );
-    }
-
-    fn active_sara_options(&self) -> SaraOptions {
-        let weapon = self.saved_control.weapons.get(&self.sara_weapon).cloned().unwrap_or_default();
-        SaraOptions { sensitivity: self.saved_control.control.sensitivity, ads_sensitivity: self.saved_control.control.ads_sensitivity, fov: self.saved_control.control.fov, crouch: self.saved_control.control.crouch_enabled, humanize: if self.saved_control.control.humanizer_enabled { HumanizeMode::Basic } else { HumanizeMode::Off }, humanize_strength: self.saved_control.control.humanizer_strength, sight: weapon.sight, silencer: weapon.silencer, muzzle_boost: weapon.muzzle_boost, ..Default::default() }
+    fn active_profile_options(&self) -> ProfileOptions {
+        let weapon = self.saved_control.weapons.get(&self.selected_profile).cloned().unwrap_or_default();
+        ProfileOptions {
+            sensitivity: self.saved_control.control.sensitivity,
+            ads_sensitivity: self.saved_control.control.ads_sensitivity,
+            fov: self.saved_control.control.fov,
+            crouch: self.saved_control.control.crouch_enabled,
+            humanize: if self.saved_control.control.humanizer_enabled { HumanizeMode::Basic } else { HumanizeMode::Off },
+            humanize_strength: self.saved_control.control.humanizer_strength,
+            sight: weapon.sight,
+            muzzle_brake: weapon.muzzle == "Muzzle Brake",
+            silencer: weapon.silencer || weapon.muzzle == "Silencer",
+            muzzle_boost: weapon.muzzle_boost || weapon.muzzle == "Muzzle Boost",
+            burst: weapon.burst,
+            gas: weapon.gas,
+            extended_mags: weapon.extended_mags,
+            ..Default::default()
+        }
     }
 
     fn start_bind_capture(&mut self, target: BindCaptureTarget) {
@@ -1199,12 +1151,14 @@ impl TelebotDashboard {
         EventDispatcher::begin_bind_capture();
     }
 
-    fn select_sara_profile(&mut self, weapon: &str) {
-        self.sara_weapon = weapon.to_string();
-        self.saved_control.selected_weapon = Some(self.sara_weapon.clone());
+    fn select_profile(&mut self, weapon: &str) {
+        if self.profile_engine.profile(weapon).is_none() { return; }
+        self.selected_profile = weapon.to_string();
+        self.active_modules_scroll_offset = 0.0;
+        self.saved_control.selected_weapon = Some(self.selected_profile.clone());
         self.persist_control_state();
-        self.sara_status = self.sara.summary(&self.sara_weapon, &self.active_sara_options());
-        self.binding_message = format!("{} selected", self.sara_weapon);
+        self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
+        self.binding_message = format!("{} selected", self.selected_profile);
     }
 
     fn persist_control_state(&mut self) {
@@ -1218,14 +1172,22 @@ impl TelebotDashboard {
             self.saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
         );
         EventDispatcher::synchronize_runtime_controls(&self.saved_control.control);
+        let available = self.profile_engine.profile_ids();
+        let refs = available.iter().map(String::as_str).collect::<Vec<_>>();
         EventDispatcher::synchronize_profile_catalog(
-            if self.sara.is_loaded() {
-                self.saved_control.ordered_profiles(&SaraScriptEngine::weapon_names())
-            } else {
-                Vec::new()
-            },
-            Some(self.sara_weapon.clone()),
+            self.saved_control.ordered_profiles(&refs),
+            (!self.selected_profile.is_empty()).then(|| self.selected_profile.clone()),
         );
+    }
+
+    fn install_profile_engine(&mut self, engine: ProfileEngine) {
+        let available = engine.profile_ids();
+        self.profile_engine = engine;
+        if self.profile_engine.profile(&self.selected_profile).is_none() {
+            self.selected_profile = available.first().cloned().unwrap_or_default();
+            self.saved_control.selected_weapon = (!self.selected_profile.is_empty()).then(|| self.selected_profile.clone());
+        }
+        self.synchronize_control_runtime();
     }
 
     fn mark_device_changed(&mut self) {
@@ -1235,8 +1197,29 @@ impl TelebotDashboard {
     fn poll_device_sync(&mut self) {
         if let Some(result) = self.device_sync.poll() {
             match result {
-                DeviceSyncResult::Restored(restored) => self.apply_device_restore(restored),
-                DeviceSyncResult::Uploaded { .. } => {}
+                DeviceSyncResult::Restored { restored, firmware } => {
+                    self.apply_device_restore(restored);
+                    if let Some(bytes) = firmware {
+                        match ProfileEngine::from_bytes(&bytes) {
+                            Ok(engine) => {
+                                self.install_profile_engine(engine);
+                                self.profile_status = "Controller PMFW package restored and validated.".to_string();
+                            }
+                            Err(error) => self.profile_status = format!("Controller PMFW package rejected: {error}"),
+                        }
+                    }
+                }
+                DeviceSyncResult::Uploaded { firmware, .. } => {
+                    if let Some(bytes) = firmware {
+                        match ProfileEngine::from_bytes(&bytes) {
+                            Ok(engine) => {
+                                self.install_profile_engine(engine);
+                                self.profile_status = "Controller PMFW package loaded and validated.".to_string();
+                            }
+                            Err(error) => self.profile_status = format!("Controller PMFW package rejected: {error}"),
+                        }
+                    }
+                }
                 DeviceSyncResult::Failed { error, .. } => {
                     self.log_status = format!("Device state sync failed: {error}");
                     if let Some(interface) = self.bus.try_lock() {
@@ -1246,6 +1229,9 @@ impl TelebotDashboard {
                 }
             }
         }
+        if let Some(status) = self.device_sync.poll_runtime_status(self.bus.clone(), self.connected) {
+            self.apply_runtime_status(status);
+        }
         self.device_sync.begin_pending_export(
             self.bus.clone(),
             self.saved_control.clone(),
@@ -1253,25 +1239,26 @@ impl TelebotDashboard {
         );
     }
 
+    fn apply_runtime_status(&mut self, status: ControllerRuntimeStatus) {
+        EventDispatcher::set_macro_execution_enabled(status.macro_enabled);
+        if self.profile_engine.profile(&status.active_profile).is_some() {
+            self.selected_profile = status.active_profile.clone();
+            self.active_modules_scroll_offset = 0.0;
+            self.saved_control.selected_weapon = Some(status.active_profile.clone());
+            let available = self.profile_engine.profile_ids();
+            let refs = available.iter().map(String::as_str).collect::<Vec<_>>();
+            EventDispatcher::synchronize_profile_catalog(
+                self.saved_control.ordered_profiles(&refs),
+                Some(status.active_profile.clone()),
+            );
+        }
+        self.runtime_status = Some(status);
+    }
+
     fn apply_device_restore(&mut self, restored: RestoredState) {
         self.saved_control = restored.control_state;
-        self.sara = SaraScriptEngine::new();
-        self.sara_status = match restored.sara_path {
-            Some(path) => match self.sara.load_from_file(&path) {
-                Ok(message) => message,
-                Err(error) => {
-                    self.saved_control.sara_script_path = None;
-                    format!("Controller SARA script could not be loaded: {error}")
-                }
-            },
-            None => "Controller state restored without a SARA script.".to_string(),
-        };
-        self.sara_weapon = self
-            .saved_control
-            .selected_weapon
-            .clone()
-            .filter(|weapon| SaraScriptEngine::weapon_names().contains(&weapon.as_str()))
-            .unwrap_or_else(|| "AK47".to_string());
+        self.selected_profile = self.saved_control.selected_weapon.clone().unwrap_or_default();
+        self.profile_status = "Controller state restored; PMFW profile data remains controller-owned.".to_string();
         self.selected_pack = None;
         self.pending_pack_delete = None;
         self.pending_preset_delete = None;
@@ -1316,8 +1303,12 @@ impl TelebotDashboard {
             });
         });
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let macros_enabled = EventDispatcher::macro_execution_enabled();
-            ui.label(RichText::new("Macro pause · toggle").size(13.0).strong().color(TEXT));
+            let macros_enabled = self
+                .runtime_status
+                .as_ref()
+                .map(|status| status.macro_enabled)
+                .unwrap_or_else(EventDispatcher::macro_execution_enabled);
+            ui.label(RichText::new("Execution pause · toggle").size(13.0).strong().color(TEXT));
             ui.label(RichText::new(if macros_enabled { "RUNNING" } else { "PAUSED" }).size(9.0).strong().color(if macros_enabled { Color32::from_rgb(74, 220, 156) } else { MUTED }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let capturing = self.binding_capture == Some(BindCaptureTarget::MacroToggle);
@@ -1338,7 +1329,7 @@ impl TelebotDashboard {
             });
         });
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Humanizer").size(12.5).strong().color(TEXT)).changed();
+            changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Kinematic Tremor (WindMouse)").size(12.5).strong().color(TEXT)).on_hover_text("FPU-accelerated 8-12 Hz biomechanical tremor simulation with Fitts's Law damping").changed();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 changed |= ui.add_enabled(control.humanizer_enabled, egui::DragValue::new(&mut control.humanizer_strength).range(0.1..=2.0).speed(0.05).min_decimals(2).max_decimals(2)).changed();
             });
@@ -1353,20 +1344,33 @@ impl TelebotDashboard {
                 }
             });
         });
-        ui.add_space(5.0);
-        let preview_clicked = ui.add_sized(
-            [ui.available_width(), 30.0],
-            egui::Button::new(RichText::new("PREVIEW NOTIFICATION").size(10.5).strong().color(ACCENT_BRIGHT))
-                .fill(SURFACE_RAISED)
-                .stroke(Stroke::new(1.0, ACCENT_BRIGHT)),
-        ).clicked();
-        ui.add_space(5.0);
-        let _ = ui.add_sized(
-            [ui.available_width(), 30.0],
-            egui::Button::new(RichText::new("PC CLEANER").size(10.5).strong().color(ACCENT_BRIGHT))
-                .fill(SURFACE_RAISED)
-                .stroke(Stroke::new(1.0, ACCENT_BRIGHT)),
-        );
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            changed |= ui.checkbox(&mut control.hipfire_enabled, RichText::new("Hip-fire mode").size(12.5).strong().color(TEXT)).changed();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                changed |= ui.add_enabled(
+                    control.hipfire_enabled,
+                    egui::DragValue::new(&mut control.hipfire_multiplier)
+                        .range(0.1..=3.0)
+                        .speed(0.05)
+                        .min_decimals(2)
+                        .max_decimals(2),
+                ).changed();
+            });
+        });
+        for (label, value) in [
+            ("ST % (Crouch Timing)", &mut control.crouch_timing_percent),
+            ("ST % (Stand Timing)", &mut control.stand_timing_percent),
+        ] {
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(label).size(12.5).strong().color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed |= ui.add_sized(
+                        [80.0, 28.0],
+                        egui::DragValue::new(value).range(0.0..=100.0).speed(1.0).suffix("%"),
+                    ).changed();
+                });
+            });
+        }
         if let Some(target) = capture_target {
             self.start_bind_capture(target);
         }
@@ -1374,12 +1378,15 @@ impl TelebotDashboard {
             self.saved_control.control = control;
             self.persist_control_state();
         }
-        if preview_clicked {
-            NotificationDisplay::trigger_badge(
-                &self.sara_weapon,
-                "Active SARA profile preview",
-                (78, 163, 255),
-            );
+        ui.add_space(4.0);
+        if ui.add_sized(
+            [ui.available_width(), 32.0],
+            egui::Button::new(RichText::new("PC CLEANER").size(11.0).strong()),
+        ).clicked() {
+            self.log_status = match runtime_storage::clear_legacy_local_state() {
+                Ok(()) => "PC cleaner completed.".to_string(),
+                Err(error) => format!("PC cleaner failed: {error}"),
+            };
         }
     }
 }
@@ -1747,7 +1754,7 @@ mod profile_grid_tests {
         profile_tile_content_height, profile_tile_layout,
         preview_profile_order, render_bind_button, render_profile_clear_bind_button, setup_custom_styles,
         footer_label_position, footer_layout_height, sync_modal_detail, sync_modal_title, PROFILE_BIND_HEIGHT,
-        PROFILE_TILE_HEIGHT, SaraImportModalState,
+        PROFILE_TILE_HEIGHT,
     };
     use crate::device_sync::{SyncProgress, SyncStage};
 
@@ -1772,14 +1779,6 @@ mod profile_grid_tests {
     #[test]
     fn idle_progress_does_not_block_dashboard_interaction() {
         assert!(!SyncProgress::idle().blocks_interaction());
-    }
-
-    #[test]
-    fn sara_import_modal_blocks_dashboard_while_importing_or_reporting_an_error() {
-        let (_sender, receiver) = std::sync::mpsc::channel();
-        assert!(SaraImportModalState::Importing { receiver }.blocks_dashboard());
-        assert!(SaraImportModalState::Error("invalid SARA table".to_string()).blocks_dashboard());
-        assert!(!SaraImportModalState::Idle.blocks_dashboard());
     }
 
     #[test]
@@ -2288,61 +2287,4 @@ fn render_profile_drag_preview(ui: &mut egui::Ui, tile_width: f32, display_name:
                 .stroke(Stroke::new(1.0, BORDER)),
         );
     }
-}
-
-#[allow(dead_code)]
-fn render_profile_drag_preview_legacy(ui: &mut egui::Ui, tile_width: f32, display_name: &str, binding: &str) {
-    ui.set_width(tile_width);
-    ui.set_height(PROFILE_TILE_HEIGHT);
-    let inner_width = (tile_width - 16.0).max(0.0);
-    let has_clear_action = binding != "Unbound";
-    Frame::default()
-        .fill(Color32::from_rgb(24, 65, 113))
-        .stroke(Stroke::new(1.5, ACCENT_BRIGHT))
-        .rounding(Rounding::same(5.0))
-        .inner_margin(Margin::symmetric(8.0, PROFILE_TILE_VERTICAL_PADDING))
-        .show(ui, |content_ui| {
-            content_ui.set_width(inner_width);
-            content_ui.spacing_mut().item_spacing.y = 0.0;
-            content_ui.allocate_ui_with_layout(
-                Vec2::new(inner_width, PROFILE_TITLE_HEIGHT),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |row_ui| {
-                render_profile_marker(row_ui, true);
-                let title_width = row_ui.available_width().max(0.0);
-                row_ui.allocate_ui_with_layout(
-                    Vec2::new(title_width, PROFILE_TITLE_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |title_ui| {
-                        title_ui.add(
-                            egui::Label::new(RichText::new(display_name).size(11.5).strong().color(TEXT))
-                                .truncate(),
-                        );
-                    },
-                );
-            });
-            content_ui.add_space(PROFILE_TITLE_TO_BIND_GAP);
-            content_ui.allocate_ui_with_layout(
-                Vec2::new(inner_width, PROFILE_BIND_HEIGHT),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |row_ui| {
-                    row_ui.spacing_mut().item_spacing.x = PROFILE_BIND_GAP;
-                    let bind_width = profile_bind_width(inner_width, has_clear_action);
-                    let _ = render_bind_button(
-                        row_ui,
-                        binding,
-                        Vec2::new(bind_width, PROFILE_BIND_HEIGHT),
-                        false,
-                    );
-                    if has_clear_action {
-                        let _ = row_ui.add_sized(
-                            Vec2::new(PROFILE_BIND_CLEAR_WIDTH, PROFILE_BIND_HEIGHT),
-                            egui::Button::new("\u{00d7}")
-                                .fill(SURFACE)
-                                .stroke(Stroke::new(1.0, BORDER)),
-                        );
-                    }
-                },
-            );
-        });
 }

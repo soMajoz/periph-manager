@@ -1,0 +1,1009 @@
+// PM1 state protocol compatible with the desktop application's existing
+// ESP32 firmware. Archives live transactionally in two LittleFS slots; hot
+// parameters are individual NVS strings for low-latency updates.
+
+#include "state_protocol.hpp"
+#include "profile_runtime.hpp"
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern "C" {
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_littlefs.h"
+#include "mbedtls/base64.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+}
+
+namespace {
+
+constexpr const char *TAG = "pm1";
+constexpr size_t CMD_BUFFER_SIZE = 384;
+constexpr size_t PM1_MAX_DECODED_CHUNK = 180;
+constexpr const char *MOUNT_POINT = "/littlefs";
+constexpr const char *PARTITION_LABEL = "spiffs";
+constexpr const char *SLOT_A_PATH = "/littlefs/pm-state-a.json";
+constexpr const char *SLOT_B_PATH = "/littlefs/pm-state-b.json";
+constexpr const char *FIRMWARE_SLOT_A_PATH = "/littlefs/profile-fw-a.pmfw";
+constexpr const char *FIRMWARE_SLOT_B_PATH = "/littlefs/profile-fw-b.pmfw";
+constexpr const char *NVS_NAMESPACE = "periphmgr";
+constexpr size_t PARAM_KEY_MAX_LEN = 48;
+constexpr size_t PARAM_VALUE_MAX_LEN = 512;
+
+const char *const PARAM_KEYS[] = {
+    "sensitivity", "ads_sensitivity", "fov", "crouch_enabled", "crouch_bind",
+    "humanizer_enabled", "humanizer_strength", "cycle_bind", "toggle_bind",
+    "macro_enabled", "ads_only", "ads_bind", "active_weapon", "profile_order", "profile_names",
+    "hipfire_en", "hipfire_mult", "stp_crouch", "stp_stand", nullptr,
+};
+const char *const WEAPON_NAMES[] = {
+    "AK47", "LR300", "MP5A4", "THOMPSON", "Custom_SMG", "HMLMG", "M249", "SAR",
+    "M39", "P250", "M92", "PROTOTYPE_17", "PYTHON", "REVOLVER", "MINIGUN", "SKS", nullptr,
+};
+const char *const WEAPON_FIELDS[] = {
+    "bind", "sight", "muzzle", "burst", "gas", "extmag", "laser", "target", "clicker", "hipfire", "sil", "boost", nullptr,
+};
+
+enum class UploadState : uint8_t { Idle, Receiving };
+
+nvs_handle_t preferences = 0;
+bool storage_ready = false;
+UploadState upload_state = UploadState::Idle;
+FILE *upload_file = nullptr;
+char upload_slot = 'a';
+uint32_t upload_expected_length = 0;
+uint32_t upload_expected_crc = 0;
+uint32_t upload_received = 0;
+UploadState firmware_upload_state = UploadState::Idle;
+FILE *firmware_upload_file = nullptr;
+char firmware_upload_slot = 'a';
+uint32_t firmware_upload_expected_length = 0;
+uint32_t firmware_upload_expected_crc = 0;
+uint32_t firmware_upload_received = 0;
+LegacyMotionCallback legacy_motion = nullptr;
+ProtocolOutputCallback protocol_output = nullptr;
+
+// These values are deliberately coalesced.  A profile bind can generate a
+// burst of HID reports while the user is testing it; committing each report
+// synchronously in the USB callback stalls the HID host and loses the next
+// click.  The latest value is copied and committed by the mouse task below.
+portMUX_TYPE runtime_persist_mux = portMUX_INITIALIZER_UNLOCKED;
+bool pending_macro_enabled_valid = false;
+bool pending_macro_enabled = true;
+bool pending_active_profile_valid = false;
+char pending_active_profile[64] = {};
+
+void protocol_print(const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    char output[1024] = {};
+    const int written = vsnprintf(output, sizeof(output), format, arguments);
+    va_end(arguments);
+    if (written <= 0) {
+        return;
+    }
+    const size_t length = static_cast<size_t>(written >= static_cast<int>(sizeof(output))
+        ? sizeof(output) - 1 : written);
+    if (protocol_output != nullptr) {
+        protocol_output(reinterpret_cast<const uint8_t *>(output), length);
+    } else {
+        ESP_LOGW(TAG, "PM1 response dropped: no RP2040 transport");
+    }
+}
+
+void send_error(const char *code, const char *detail)
+{
+    protocol_print("PM1 ERROR %s %s\n", code, detail);
+}
+
+void skip_spaces(char *&value)
+{
+    while (*value == ' ' || *value == '\t') {
+        ++value;
+    }
+}
+
+bool parse_uint32(char *&value, uint32_t &output)
+{
+    skip_spaces(value);
+    if (*value < '0' || *value > '9') {
+        return false;
+    }
+    char *end = nullptr;
+    const unsigned long parsed = strtoul(value, &end, 10);
+    if (end == value || parsed > UINT32_MAX) {
+        return false;
+    }
+    value = end;
+    output = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+const char *path_for_slot(char slot) { return slot == 'b' ? SLOT_B_PATH : SLOT_A_PATH; }
+const char *length_key_for_slot(char slot) { return slot == 'b' ? "b_len" : "a_len"; }
+const char *crc_key_for_slot(char slot) { return slot == 'b' ? "b_crc" : "a_crc"; }
+const char *version_key_for_slot(char slot) { return slot == 'b' ? "b_ver" : "a_ver"; }
+const char *firmware_path_for_slot(char slot) { return slot == 'b' ? FIRMWARE_SLOT_B_PATH : FIRMWARE_SLOT_A_PATH; }
+const char *firmware_length_key_for_slot(char slot) { return slot == 'b' ? "fwb_len" : "fwa_len"; }
+const char *firmware_crc_key_for_slot(char slot) { return slot == 'b' ? "fwb_crc" : "fwa_crc"; }
+const char *firmware_version_key_for_slot(char slot) { return slot == 'b' ? "fwb_ver" : "fwa_ver"; }
+
+static void map_nvs_key(const char *key, char *mapped, size_t max_len)
+{
+    const size_t len = strlen(key);
+    if (len <= 15) {
+        strncpy(mapped, key, max_len - 1);
+        mapped[max_len - 1] = '\0';
+        return;
+    }
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        hash = (hash ^ static_cast<uint8_t>(key[i])) * 16777619u;
+    }
+    snprintf(mapped, max_len, "%.9s_%05x", key, (unsigned)(hash & 0xFFFFF));
+}
+
+bool nvs_string(const char *key, char *output, size_t output_size)
+{
+    char mkey[16] = {};
+    map_nvs_key(key, mkey, sizeof(mkey));
+    size_t length = output_size;
+    return nvs_get_str(preferences, mkey, output, &length) == ESP_OK;
+}
+
+bool nvs_has_string(const char *key)
+{
+    char mkey[16] = {};
+    map_nvs_key(key, mkey, sizeof(mkey));
+    size_t length = 0;
+    return nvs_get_str(preferences, mkey, nullptr, &length) == ESP_OK;
+}
+
+char configured_active_slot()
+{
+    char slot[4] = {};
+    return nvs_string("active", slot, sizeof(slot)) && strcmp(slot, "b") == 0 ? 'b' : 'a';
+}
+
+char configured_firmware_slot()
+{
+    char slot[4] = {};
+    return nvs_string("fw_active", slot, sizeof(slot)) && strcmp(slot, "b") == 0 ? 'b' : 'a';
+}
+
+uint32_t nvs_u32(const char *key)
+{
+    uint32_t value = 0;
+    nvs_get_u32(preferences, key, &value);
+    return value;
+}
+
+uint8_t nvs_u8(const char *key)
+{
+    uint8_t value = 0;
+    nvs_get_u8(preferences, key, &value);
+    return value;
+}
+
+uint32_t crc32_update(uint32_t crc, uint8_t value)
+{
+    crc ^= value;
+    for (uint8_t index = 0; index < 8; ++index) {
+        crc = (crc & 1u) ? (crc >> 1u) ^ 0xEDB88320u : crc >> 1u;
+    }
+    return crc;
+}
+
+bool crc32_file(const char *path, uint32_t &result)
+{
+    FILE *source = fopen(path, "rb");
+    if (source == nullptr) {
+        return false;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    uint8_t buffer[128];
+    size_t count = 0;
+    while ((count = fread(buffer, 1, sizeof(buffer), source)) != 0) {
+        for (size_t index = 0; index < count; ++index) {
+            crc = crc32_update(crc, buffer[index]);
+        }
+    }
+    const bool read_ok = !ferror(source);
+    fclose(source);
+    result = ~crc;
+    return read_ok;
+}
+
+bool file_size(const char *path, uint32_t &size)
+{
+    FILE *source = fopen(path, "rb");
+    if (source == nullptr) {
+        return false;
+    }
+    const bool valid = fseek(source, 0, SEEK_END) == 0;
+    const long result = valid ? ftell(source) : -1;
+    fclose(source);
+    if (result < 0 || static_cast<unsigned long>(result) > UINT32_MAX) {
+        return false;
+    }
+    size = static_cast<uint32_t>(result);
+    return true;
+}
+
+bool slot_is_valid(char slot)
+{
+    if (!storage_ready || nvs_u8(version_key_for_slot(slot)) != 1) {
+        return false;
+    }
+    uint32_t size = 0;
+    uint32_t crc = 0;
+    return file_size(path_for_slot(slot), size) && size == nvs_u32(length_key_for_slot(slot)) &&
+           crc32_file(path_for_slot(slot), crc) && crc == nvs_u32(crc_key_for_slot(slot));
+}
+
+bool active_archive(char &slot, uint32_t &length, uint32_t &crc)
+{
+    slot = configured_active_slot();
+    if (!slot_is_valid(slot)) {
+        return false;
+    }
+    length = nvs_u32(length_key_for_slot(slot));
+    crc = nvs_u32(crc_key_for_slot(slot));
+    return true;
+}
+
+bool firmware_slot_is_valid(char slot)
+{
+    if (!storage_ready || nvs_u8(firmware_version_key_for_slot(slot)) != 1) {
+        return false;
+    }
+    uint32_t size = 0;
+    uint32_t crc = 0;
+    return file_size(firmware_path_for_slot(slot), size) && size == nvs_u32(firmware_length_key_for_slot(slot)) &&
+           crc32_file(firmware_path_for_slot(slot), crc) && crc == nvs_u32(firmware_crc_key_for_slot(slot));
+}
+
+bool active_firmware(char &slot, uint32_t &length, uint32_t &crc)
+{
+    slot = configured_firmware_slot();
+    if (!firmware_slot_is_valid(slot)) {
+        return false;
+    }
+    length = nvs_u32(firmware_length_key_for_slot(slot));
+    crc = nvs_u32(firmware_crc_key_for_slot(slot));
+    return true;
+}
+
+void reset_upload(bool remove_file)
+{
+    if (upload_file != nullptr) {
+        fclose(upload_file);
+        upload_file = nullptr;
+    }
+    if (remove_file && storage_ready) {
+        remove(path_for_slot(upload_slot));
+    }
+    upload_state = UploadState::Idle;
+    upload_expected_length = 0;
+    upload_expected_crc = 0;
+    upload_received = 0;
+}
+
+void reset_firmware_upload(bool remove_file)
+{
+    if (firmware_upload_file != nullptr) {
+        fclose(firmware_upload_file);
+        firmware_upload_file = nullptr;
+    }
+    if (remove_file && storage_ready) {
+        remove(firmware_path_for_slot(firmware_upload_slot));
+    }
+    firmware_upload_state = UploadState::Idle;
+    firmware_upload_expected_length = 0;
+    firmware_upload_expected_crc = 0;
+    firmware_upload_received = 0;
+}
+
+bool base64_payload_valid(const char *payload)
+{
+    const size_t length = strlen(payload);
+    if (length == 0 || length % 4 != 0) {
+        return false;
+    }
+    for (size_t index = 0; index < length; ++index) {
+        const unsigned char value = static_cast<unsigned char>(payload[index]);
+        if (!(isalnum(value) || value == '+' || value == '/' || value == '=')) {
+            return false;
+        }
+        if (value == '=' && index + 2 < length) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool littlefs_info(size_t &total, size_t &used)
+{
+    return storage_ready && esp_littlefs_info(PARTITION_LABEL, &total, &used) == ESP_OK;
+}
+
+void send_capabilities()
+{
+    size_t total = 0;
+    size_t used = 0;
+    if (!littlefs_info(total, used)) {
+        send_error("STORAGE", "LittleFS unavailable");
+        return;
+    }
+    char slot = 'a';
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    const bool has_archive = active_archive(slot, length, crc);
+    protocol_print("PM1 CAPS %u %u %u %u\n", static_cast<unsigned>(total), static_cast<unsigned>(total - used),
+                   has_archive ? static_cast<unsigned>(length) : 0u,
+                   has_archive ? static_cast<unsigned>(crc) : 0u);
+}
+
+void start_upload(char *payload)
+{
+    size_t total = 0;
+    size_t used = 0;
+    if (!littlefs_info(total, used)) {
+        send_error("STORAGE", "LittleFS unavailable");
+        return;
+    }
+    // A desktop HID timeout may happen after W was accepted but before the
+    // final E response reached the host. The next save is authoritative and
+    // replaces that incomplete transaction instead of getting stuck forever.
+    if (upload_state != UploadState::Idle) reset_upload(true);
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    if (!parse_uint32(payload, length) || !parse_uint32(payload, crc)) {
+        send_error("ARGUMENT", "W requires length and crc");
+        return;
+    }
+    skip_spaces(payload);
+    if (*payload != '\0' || length == 0) {
+        send_error("ARGUMENT", "invalid archive metadata");
+        return;
+    }
+    if (length > total - used) {
+        send_error("SPACE", "archive exceeds free storage");
+        return;
+    }
+    upload_slot = configured_active_slot() == 'a' ? 'b' : 'a';
+    remove(path_for_slot(upload_slot));
+    upload_file = fopen(path_for_slot(upload_slot), "wb");
+    if (upload_file == nullptr) {
+        send_error("WRITE", "cannot open inactive slot");
+        return;
+    }
+    upload_expected_length = length;
+    upload_expected_crc = crc;
+    upload_received = 0;
+    upload_state = UploadState::Receiving;
+    protocol_print("PM1 READY %c\n", upload_slot);
+}
+
+void append_upload(char *payload)
+{
+    if (upload_state != UploadState::Receiving || upload_file == nullptr) {
+        send_error("STATE", "no upload active");
+        return;
+    }
+    skip_spaces(payload);
+    if (!base64_payload_valid(payload)) {
+        reset_upload(true);
+        send_error("BASE64", "invalid data");
+        return;
+    }
+    uint8_t decoded[PM1_MAX_DECODED_CHUNK + 1] = {};
+    size_t decoded_length = 0;
+    const int result = mbedtls_base64_decode(decoded, sizeof(decoded), &decoded_length,
+                                              reinterpret_cast<const unsigned char *>(payload), strlen(payload));
+    if (result != 0 || decoded_length == 0 || decoded_length > PM1_MAX_DECODED_CHUNK) {
+        reset_upload(true);
+        send_error("BASE64", "invalid decoded length");
+        return;
+    }
+    if (upload_received > upload_expected_length || decoded_length > upload_expected_length - upload_received ||
+        fwrite(decoded, 1, decoded_length, upload_file) != decoded_length || fflush(upload_file) != 0) {
+        reset_upload(true);
+        send_error("WRITE", "cannot append archive");
+        return;
+    }
+    upload_received += static_cast<uint32_t>(decoded_length);
+    protocol_print("PM1 NEXT %u\n", static_cast<unsigned>(upload_received));
+}
+
+void finalize_upload()
+{
+    if (upload_state != UploadState::Receiving) {
+        send_error("STATE", "no upload active");
+        return;
+    }
+    fclose(upload_file);
+    upload_file = nullptr;
+    uint32_t calculated_crc = 0;
+    if (upload_received != upload_expected_length || !crc32_file(path_for_slot(upload_slot), calculated_crc) ||
+        calculated_crc != upload_expected_crc) {
+        reset_upload(true);
+        send_error("CRC", "archive validation failed");
+        return;
+    }
+    const char *slot_value = upload_slot == 'b' ? "b" : "a";
+    if (nvs_set_u32(preferences, length_key_for_slot(upload_slot), upload_expected_length) != ESP_OK ||
+        nvs_set_u32(preferences, crc_key_for_slot(upload_slot), upload_expected_crc) != ESP_OK ||
+        nvs_set_u8(preferences, version_key_for_slot(upload_slot), 1) != ESP_OK ||
+        nvs_set_str(preferences, "active", slot_value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+        reset_upload(true);
+        send_error("WRITE", "cannot commit archive metadata");
+        return;
+    }
+    const uint32_t length = upload_expected_length;
+    const uint32_t crc = upload_expected_crc;
+    reset_upload(false);
+    protocol_print("PM1 SAVED %u %u\n", static_cast<unsigned>(length), static_cast<unsigned>(crc));
+}
+
+void send_firmware_capabilities()
+{
+    char slot = 'a';
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    const bool available = active_firmware(slot, length, crc);
+    protocol_print("PM1 FW %u %u\n", available ? static_cast<unsigned>(length) : 0u,
+                   available ? static_cast<unsigned>(crc) : 0u);
+}
+
+void send_active_profile_firmware()
+{
+    if (!storage_ready) {
+        send_error("STORAGE", "LittleFS unavailable");
+        return;
+    }
+    char slot = 'a';
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    if (!active_firmware(slot, length, crc)) {
+        protocol_print("PM1 FW_EMPTY\n");
+        return;
+    }
+    FILE *source = fopen(firmware_path_for_slot(slot), "rb");
+    if (source == nullptr) {
+        send_error("READ", "active profile firmware cannot open");
+        return;
+    }
+    protocol_print("PM1 FWDATA %u %u\n", static_cast<unsigned>(length), static_cast<unsigned>(crc));
+    uint8_t raw[PM1_MAX_DECODED_CHUNK];
+    size_t count = 0;
+    while ((count = fread(raw, 1, sizeof(raw), source)) != 0) {
+        unsigned char encoded[((PM1_MAX_DECODED_CHUNK + 2) / 3) * 4 + 1] = {};
+        size_t encoded_length = 0;
+        if (mbedtls_base64_encode(encoded, sizeof(encoded), &encoded_length, raw, count) != 0) {
+            fclose(source);
+            send_error("BASE64", "cannot encode profile firmware");
+            return;
+        }
+        protocol_print("F %.*s\n", static_cast<int>(encoded_length), encoded);
+    }
+    const bool read_ok = !ferror(source);
+    fclose(source);
+    if (!read_ok) {
+        send_error("READ", "profile firmware read failed");
+        return;
+    }
+    protocol_print("PM1 FWEND\n");
+}
+
+void apply_runtime_parameters()
+{
+    char value[PARAM_VALUE_MAX_LEN + 1] = {};
+    for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+        if (nvs_string(PARAM_KEYS[index], value, sizeof(value))) {
+            profile_runtime_apply_parameter(PARAM_KEYS[index], value);
+        }
+    }
+    char key[PARAM_KEY_MAX_LEN + 1] = {};
+    for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
+        for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
+            snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
+            if (nvs_string(key, value, sizeof(value))) {
+                profile_runtime_apply_parameter(key, value);
+            }
+        }
+    }
+}
+
+bool load_active_profile_firmware()
+{
+    char slot = 'a';
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    if (!active_firmware(slot, length, crc)) {
+        profile_runtime_unload();
+        return false;
+    }
+    if (!profile_runtime_load_file(firmware_path_for_slot(slot))) {
+        return false;
+    }
+    apply_runtime_parameters();
+    return true;
+}
+
+void clear_legacy_controller_state()
+{
+    // Preserve the validated prepared package currently selected by the
+    // controller, but discard every old archive and configuration key.  This
+    // is deliberately namespace-scoped: other ESP32 applications' NVS data
+    // cannot be affected.
+    char active_slot = 'a';
+    uint32_t firmware_length = 0;
+    uint32_t firmware_crc = 0;
+    const bool keep_firmware = active_firmware(active_slot, firmware_length, firmware_crc);
+    if (nvs_erase_all(preferences) != ESP_OK) {
+        send_error("WRITE", "cannot clear controller settings");
+        return;
+    }
+    if (keep_firmware) {
+        const char *slot_value = active_slot == 'b' ? "b" : "a";
+        if (nvs_set_u32(preferences, firmware_length_key_for_slot(active_slot), firmware_length) != ESP_OK ||
+            nvs_set_u32(preferences, firmware_crc_key_for_slot(active_slot), firmware_crc) != ESP_OK ||
+            nvs_set_u8(preferences, firmware_version_key_for_slot(active_slot), 1) != ESP_OK ||
+            nvs_set_str(preferences, "fw_active", slot_value) != ESP_OK) {
+            send_error("WRITE", "cannot preserve prepared package");
+            return;
+        }
+    }
+    if (nvs_commit(preferences) != ESP_OK) {
+        send_error("WRITE", "cannot commit controller reset");
+        return;
+    }
+    remove(SLOT_A_PATH);
+    remove(SLOT_B_PATH);
+    if (keep_firmware) {
+        remove(firmware_path_for_slot(active_slot == 'a' ? 'b' : 'a'));
+        profile_runtime_reset_configuration();
+    } else {
+        remove(FIRMWARE_SLOT_A_PATH);
+        remove(FIRMWARE_SLOT_B_PATH);
+        profile_runtime_unload();
+    }
+    protocol_print("PM1 RESET complete package=%u\n", keep_firmware ? 1u : 0u);
+}
+
+void start_firmware_upload(char *payload)
+{
+    size_t total = 0;
+    size_t used = 0;
+    if (!littlefs_info(total, used)) {
+        send_error("STORAGE", "LittleFS unavailable");
+        return;
+    }
+    if (firmware_upload_state != UploadState::Idle) reset_firmware_upload(true);
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    if (!parse_uint32(payload, length) || !parse_uint32(payload, crc)) {
+        send_error("ARGUMENT", "U requires length and crc");
+        return;
+    }
+    skip_spaces(payload);
+    if (*payload != '\0' || length == 0) {
+        send_error("ARGUMENT", "invalid profile firmware metadata");
+        return;
+    }
+    firmware_upload_slot = configured_firmware_slot() == 'a' ? 'b' : 'a';
+    // The inactive slot is disposable.  Free it before checking capacity so
+    // replacing a package never needs room for three package copies.
+    remove(firmware_path_for_slot(firmware_upload_slot));
+    if (!littlefs_info(total, used) || length > total - used) {
+        send_error("SPACE", "profile firmware exceeds free storage");
+        return;
+    }
+    firmware_upload_file = fopen(firmware_path_for_slot(firmware_upload_slot), "wb");
+    if (firmware_upload_file == nullptr) {
+        send_error("WRITE", "cannot open inactive profile firmware slot");
+        return;
+    }
+    firmware_upload_expected_length = length;
+    firmware_upload_expected_crc = crc;
+    firmware_upload_received = 0;
+    firmware_upload_state = UploadState::Receiving;
+    protocol_print("PM1 FW_READY %c\n", firmware_upload_slot);
+}
+
+void append_firmware_upload(char *payload)
+{
+    if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr) {
+        send_error("STATE", "no profile firmware upload active");
+        return;
+    }
+    skip_spaces(payload);
+    if (!base64_payload_valid(payload)) {
+        reset_firmware_upload(true);
+        send_error("BASE64", "invalid profile firmware data");
+        return;
+    }
+    uint8_t decoded[PM1_MAX_DECODED_CHUNK + 1] = {};
+    size_t decoded_length = 0;
+    const int result = mbedtls_base64_decode(decoded, sizeof(decoded), &decoded_length,
+                                              reinterpret_cast<const unsigned char *>(payload), strlen(payload));
+    if (result != 0 || decoded_length == 0 || decoded_length > PM1_MAX_DECODED_CHUNK ||
+        firmware_upload_received > firmware_upload_expected_length ||
+        decoded_length > firmware_upload_expected_length - firmware_upload_received ||
+        fwrite(decoded, 1, decoded_length, firmware_upload_file) != decoded_length || fflush(firmware_upload_file) != 0) {
+        reset_firmware_upload(true);
+        send_error("WRITE", "cannot append profile firmware");
+        return;
+    }
+    firmware_upload_received += static_cast<uint32_t>(decoded_length);
+    protocol_print("PM1 FW_NEXT %u\n", static_cast<unsigned>(firmware_upload_received));
+}
+
+void finalize_firmware_upload()
+{
+    if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr) {
+        send_error("STATE", "no profile firmware upload active");
+        return;
+    }
+    fclose(firmware_upload_file);
+    firmware_upload_file = nullptr;
+    uint32_t calculated_crc = 0;
+    if (firmware_upload_received != firmware_upload_expected_length ||
+        !crc32_file(firmware_path_for_slot(firmware_upload_slot), calculated_crc) ||
+        calculated_crc != firmware_upload_expected_crc ||
+        !profile_runtime_load_file(firmware_path_for_slot(firmware_upload_slot))) {
+        reset_firmware_upload(true);
+        // profile_runtime_load_file clears the in-memory tables before it
+        // validates. Restore the already committed slot on a rejected update.
+        load_active_profile_firmware();
+        send_error("CRC", "profile firmware validation failed");
+        return;
+    }
+    const char *slot_value = firmware_upload_slot == 'b' ? "b" : "a";
+    if (nvs_set_u32(preferences, firmware_length_key_for_slot(firmware_upload_slot), firmware_upload_expected_length) != ESP_OK ||
+        nvs_set_u32(preferences, firmware_crc_key_for_slot(firmware_upload_slot), firmware_upload_expected_crc) != ESP_OK ||
+        nvs_set_u8(preferences, firmware_version_key_for_slot(firmware_upload_slot), 1) != ESP_OK ||
+        nvs_set_str(preferences, "fw_active", slot_value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+        reset_firmware_upload(true);
+        load_active_profile_firmware();
+        send_error("WRITE", "cannot commit profile firmware metadata");
+        return;
+    }
+    apply_runtime_parameters();
+    const uint32_t length = firmware_upload_expected_length;
+    const uint32_t crc = firmware_upload_expected_crc;
+    reset_firmware_upload(false);
+    protocol_print("PM1 FW_SAVED %u %u\n", static_cast<unsigned>(length), static_cast<unsigned>(crc));
+}
+
+void send_active_archive()
+{
+    if (!storage_ready) {
+        send_error("STORAGE", "LittleFS unavailable");
+        return;
+    }
+    char slot = 'a';
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    if (!active_archive(slot, length, crc)) {
+        protocol_print("PM1 EMPTY\n");
+        return;
+    }
+    FILE *source = fopen(path_for_slot(slot), "rb");
+    if (source == nullptr) {
+        send_error("READ", "active archive cannot open");
+        return;
+    }
+    protocol_print("PM1 DATA %u %u\n", static_cast<unsigned>(length), static_cast<unsigned>(crc));
+    uint8_t raw[PM1_MAX_DECODED_CHUNK];
+    size_t count = 0;
+    while ((count = fread(raw, 1, sizeof(raw), source)) != 0) {
+        unsigned char encoded[((PM1_MAX_DECODED_CHUNK + 2) / 3) * 4 + 1] = {};
+        size_t encoded_length = 0;
+        if (mbedtls_base64_encode(encoded, sizeof(encoded), &encoded_length, raw, count) != 0) {
+            fclose(source);
+            send_error("BASE64", "cannot encode archive");
+            return;
+        }
+        protocol_print("D %.*s\n", static_cast<int>(encoded_length), encoded);
+    }
+    const bool read_ok = !ferror(source);
+    fclose(source);
+    if (!read_ok) {
+        send_error("READ", "archive read failed");
+        return;
+    }
+    protocol_print("PM1 END\n");
+}
+
+void set_hot_param(char *payload)
+{
+    skip_spaces(payload);
+    if (*payload == '\0') {
+        send_error("ARGUMENT", "S requires key and value");
+        return;
+    }
+    char *key = payload;
+    char *value = payload;
+    while (*value != '\0' && *value != ' ' && *value != '\t') {
+        ++value;
+    }
+    if (*value == '\0') {
+        send_error("ARGUMENT", "S requires a value after the key");
+        return;
+    }
+    *value++ = '\0';
+    skip_spaces(value);
+    if (strlen(key) > PARAM_KEY_MAX_LEN || strlen(value) > PARAM_VALUE_MAX_LEN) {
+        send_error("ARGUMENT", "key or value too long");
+        return;
+    }
+    char mkey[16] = {};
+    map_nvs_key(key, mkey, sizeof(mkey));
+    if (nvs_set_str(preferences, mkey, value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+        send_error("WRITE", "cannot store parameter");
+        return;
+    }
+    profile_runtime_apply_parameter(key, value);
+    protocol_print("PM1 PARAM_OK %s\n", key);
+}
+
+void send_hot_param_if_present(const char *key)
+{
+    char value[PARAM_VALUE_MAX_LEN + 1] = {};
+    if (nvs_string(key, value, sizeof(value))) {
+        protocol_print("%s %s\n", key, value);
+    }
+}
+
+void send_hot_params()
+{
+    uint32_t count = 0;
+    for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+        if (nvs_has_string(PARAM_KEYS[index])) {
+            ++count;
+        }
+    }
+    char key[PARAM_KEY_MAX_LEN + 1] = {};
+    for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
+        for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
+            snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
+            if (nvs_has_string(key)) {
+                ++count;
+            }
+        }
+    }
+    protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count));
+    for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+        send_hot_param_if_present(PARAM_KEYS[index]);
+    }
+    for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
+        for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
+            snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
+            send_hot_param_if_present(key);
+        }
+    }
+    protocol_print("PM1 PARAMS END\n");
+}
+
+void send_host_status()
+{
+    const HostBridgeStatus status = host_bridge_status();
+    protocol_print("USBH STATUS ready=%u active=%u addr=%u iface=%u buttons=%u events=%" PRIu32 " last=%" PRIu32 "\n",
+                   status.ready ? 1u : 0u, status.mouse_active ? 1u : 0u, status.address,
+                   status.interface_number, status.button_count, status.event_count, status.last_event);
+}
+
+void send_runtime_status()
+{
+    protocol_print("PM1 RUNTIME enabled=%u streaming=%u active=%s crouch=%u k_crouch=%u k_ads=%u\n",
+                   profile_runtime_macro_enabled() ? 1u : 0u,
+                   profile_runtime_is_streaming() ? 1u : 0u,
+                   profile_runtime_active_profile(),
+                   profile_runtime_is_crouching() ? 1u : 0u,
+                   profile_runtime_keyboard_crouch() ? 1u : 0u,
+                   profile_runtime_keyboard_ads() ? 1u : 0u);
+}
+
+void apply_keyboard_event(char *payload)
+{
+    skip_spaces(payload);
+    char *state = strrchr(payload, ' ');
+    if (state == nullptr) return;
+    *state++ = '\0';
+    skip_spaces(state);
+    skip_spaces(payload);
+    if (*payload == '\0' || (*state != '0' && *state != '1')) return;
+    profile_runtime_on_keyboard_binding(payload, *state == '1');
+}
+
+void process_command(char *command)
+{
+    if (command[0] == '\0') {
+        return;
+    }
+    if (command[0] == 'M' || command[0] == 'm') {
+        char *value = &command[1];
+        skip_spaces(value);
+        char *end = nullptr;
+        const long x = strtol(value, &end, 10);
+        if (end == value) {
+            send_error("ARGUMENT", "M requires x and y");
+            return;
+        }
+        value = end;
+        skip_spaces(value);
+        const long y = strtol(value, &end, 10);
+        if (end == value || legacy_motion == nullptr) {
+            send_error("ARGUMENT", "M requires x and y");
+            return;
+        }
+        legacy_motion(static_cast<int32_t>(x), static_cast<int32_t>(y));
+    } else if (strcmp(command, "P") == 0 || strcmp(command, "p") == 0) {
+        protocol_print("OK_SAKURA_V2\n");
+    } else if (strcmp(command, "R") == 0 || strcmp(command, "r") == 0) {
+        protocol_print("OK\n");
+    } else if (strcmp(command, "Q") == 0 || strcmp(command, "q") == 0) {
+        send_capabilities();
+    } else if (command[0] == 'W' || command[0] == 'w') {
+        start_upload(&command[1]);
+    } else if (command[0] == 'D' || command[0] == 'd') {
+        append_upload(&command[1]);
+    } else if (strcmp(command, "E") == 0 || strcmp(command, "e") == 0) {
+        finalize_upload();
+    } else if (strcmp(command, "G") == 0 || strcmp(command, "g") == 0) {
+        send_active_archive();
+    } else if (strcmp(command, "H") == 0 || strcmp(command, "h") == 0) {
+        send_host_status();
+    } else if (strcmp(command, "T") == 0 || strcmp(command, "t") == 0) {
+        send_runtime_status();
+    } else if (strcmp(command, "V") == 0 || strcmp(command, "v") == 0) {
+        send_firmware_capabilities();
+    } else if (strcmp(command, "F") == 0 || strcmp(command, "f") == 0) {
+        send_active_profile_firmware();
+    } else if (command[0] == 'U' || command[0] == 'u') {
+        start_firmware_upload(&command[1]);
+    } else if (command[0] == 'X' || command[0] == 'x') {
+        append_firmware_upload(&command[1]);
+    } else if (strcmp(command, "Y") == 0 || strcmp(command, "y") == 0) {
+        finalize_firmware_upload();
+    } else if (command[0] == 'S' || command[0] == 's') {
+        set_hot_param(&command[1]);
+    } else if (command[0] == 'K' || command[0] == 'k') {
+        // Fire-and-forget keyboard state forwarded by the desktop. No reply
+        // is emitted because this path is intentionally latency-sensitive.
+        apply_keyboard_event(&command[1]);
+    } else if (strcmp(command, "L") == 0 || strcmp(command, "l") == 0) {
+        send_hot_params();
+    } else if (strcmp(command, "Z") == 0 || strcmp(command, "z") == 0) {
+        clear_legacy_controller_state();
+    } else {
+        send_error("COMMAND", "unsupported");
+    }
+}
+
+} // namespace
+
+bool state_protocol_init()
+{
+    esp_err_t result = nvs_flash_init();
+    if (result == ESP_ERR_NVS_NO_FREE_PAGES || result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        // Never erase NVS here: it holds the user's saved controller state.
+        ESP_LOGE(TAG, "NVS needs recovery (%s); preservation mode refuses to erase it", esp_err_to_name(result));
+        return false;
+    }
+    if (result != ESP_OK || nvs_open(NVS_NAMESPACE, NVS_READWRITE, &preferences) != ESP_OK) {
+        ESP_LOGE(TAG, "NVS unavailable");
+        return false;
+    }
+    const esp_vfs_littlefs_conf_t config = {
+        .base_path = MOUNT_POINT,
+        .partition_label = PARTITION_LABEL,
+        .partition = nullptr,
+        .format_if_mount_failed = false,
+        .read_only = false,
+        .dont_mount = false,
+        .grow_on_mount = true,
+    };
+    result = esp_vfs_littlefs_register(&config);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "LittleFS unavailable (%s); existing data was not formatted", esp_err_to_name(result));
+        return false;
+    }
+    storage_ready = true;
+    size_t total = 0;
+    size_t used = 0;
+    esp_littlefs_info(PARTITION_LABEL, &total, &used);
+    ESP_LOGI(TAG, "PM1 storage ready: %u/%u bytes used", static_cast<unsigned>(used), static_cast<unsigned>(total));
+    load_active_profile_firmware();
+    return true;
+}
+
+void state_protocol_store_macro_enabled(bool enabled)
+{
+    portENTER_CRITICAL(&runtime_persist_mux);
+    pending_macro_enabled = enabled;
+    pending_macro_enabled_valid = true;
+    portEXIT_CRITICAL(&runtime_persist_mux);
+}
+
+void state_protocol_store_active_profile(const char *profile)
+{
+    if (profile == nullptr || *profile == '\0') return;
+    portENTER_CRITICAL(&runtime_persist_mux);
+    strncpy(pending_active_profile, profile, sizeof(pending_active_profile) - 1);
+    pending_active_profile[sizeof(pending_active_profile) - 1] = '\0';
+    pending_active_profile_valid = true;
+    portEXIT_CRITICAL(&runtime_persist_mux);
+}
+
+void state_protocol_flush_runtime_persistence()
+{
+    bool macro_valid = false;
+    bool macro_value = true;
+    bool profile_valid = false;
+    char profile[sizeof(pending_active_profile)] = {};
+    portENTER_CRITICAL(&runtime_persist_mux);
+    macro_valid = pending_macro_enabled_valid;
+    macro_value = pending_macro_enabled;
+    pending_macro_enabled_valid = false;
+    profile_valid = pending_active_profile_valid;
+    if (profile_valid) {
+        strncpy(profile, pending_active_profile, sizeof(profile) - 1);
+        profile[sizeof(profile) - 1] = '\0';
+    }
+    pending_active_profile_valid = false;
+    portEXIT_CRITICAL(&runtime_persist_mux);
+
+    if ((!macro_valid && !profile_valid) || !storage_ready || preferences == 0) {
+        return;
+    }
+    bool failed = false;
+    if (macro_valid) {
+        const char *value = macro_value ? "1" : "0";
+        failed = nvs_set_str(preferences, "macro_enabled", value) != ESP_OK || failed;
+    }
+    if (profile_valid) {
+        failed = nvs_set_str(preferences, "active_weapon", profile) != ESP_OK || failed;
+    }
+    if (nvs_commit(preferences) != ESP_OK) {
+        failed = true;
+    }
+    if (failed) {
+        ESP_LOGW(TAG, "cannot persist coalesced runtime state");
+    }
+}
+
+void state_protocol_start(LegacyMotionCallback callback)
+{
+    legacy_motion = callback;
+}
+
+void state_protocol_process_line(const uint8_t *bytes, size_t length, ProtocolOutputCallback output_callback)
+{
+    protocol_output = output_callback;
+    if (bytes == nullptr || length == 0) {
+        return;
+    }
+    if (length >= CMD_BUFFER_SIZE) {
+        send_error("COMMAND", "line too long");
+        return;
+    }
+    char command[CMD_BUFFER_SIZE] = {};
+    memcpy(command, bytes, length);
+    while (length > 0 && (command[length - 1] == '\r' || command[length - 1] == '\n')) {
+        command[--length] = '\0';
+    }
+    process_command(command);
+}

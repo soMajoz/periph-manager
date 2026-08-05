@@ -7,6 +7,7 @@ description = "System Peripheral & USB Device Synchronization Engine"
 [dependencies]
 eframe = { version = "0.28.1", default-features = true }
 egui = "0.28.1"
+hidapi = { version = "2.6.6", default-features = false, features = ["windows-native"] }
 serialport = "4.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -22,6 +23,8 @@ regex = "1.11"
 sha2 = "0.10"
 rfd = "0.14"
 ureq = { version = "2.12", features = ["json"] }
+winreg = "0.52"
+rusqlite = { version = "0.31", features = ["bundled"] }
 
 [dependencies.windows]
 version = "0.58.0"
@@ -36,6 +39,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_UI_Controls",
+    "Win32_System_Registry",
 ]
 
 [profile.release]

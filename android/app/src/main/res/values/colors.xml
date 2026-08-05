@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="pm_background">#070B13</color>
+    <color name="pm_surface">#0B121E</color>
+    <color name="pm_surface_raised">#101A2A</color>
+    <color name="pm_border">#264164</color>
+    <color name="pm_muted">#7E9ECF</color>
+    <color name="pm_text">#F4F8FF</color>
+    <color name="pm_accent">#4EA3FF</color>
+</resources>

@@ -1,2 +1,6 @@
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "--remap-path-prefix", "e:/PycharmProjects/periph_manager=/src",
+    "--remap-path-prefix", "C:/Users/gagar/.cargo=/cargo"
+]

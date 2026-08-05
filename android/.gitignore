@@ -1,0 +1,9 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+dashboard_*.png
+check_module.png
+check_*.png

@@ -1,20 +1,27 @@
+//! In-memory method-pack storage.
+//!
+//! The controller archive is the only durable source of state.  This module
+//! deliberately keeps imported packs in RAM for the current process and only
+//! serializes them when a device archive is being built.  Nothing is written
+//! to `%LOCALAPPDATA%`, `%TEMP%`, or a session directory.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::device_state::{VaultArchive, VaultFile};
 
-const VAULT_PASSWORD: &str = "S4kur4B0t_V4ult_K3y_2025";
+const VAULT_PASSWORD: &str = "PeriphVault_session_key_2025";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacroStep {
     pub dx: i32,
     pub dy: i32,
@@ -22,9 +29,7 @@ pub struct MacroStep {
     pub delay_ms: u64,
 }
 
-fn default_delay() -> u64 {
-    15
-}
+fn default_delay() -> u64 { 15 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MacroDefinition {
@@ -36,6 +41,13 @@ pub struct MacroDefinition {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct VaultIndex {
     packs: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+type PackStore = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
+static PACKS: OnceLock<Mutex<PackStore>> = OnceLock::new();
+
+fn packs() -> &'static Mutex<PackStore> {
+    PACKS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -53,42 +65,28 @@ impl MacroVault {
         let path = path.as_ref();
         let pack_name = path.file_stem().and_then(|name| name.to_str()).unwrap_or_default().to_string();
         let parsed = match parse_pack(path) {
-            Ok(macros) => macros,
+            Ok(items) => items,
             Err(error) => return VaultResult { pack_name, errors: vec![error], ..Default::default() },
         };
         if parsed.is_empty() {
-            return VaultResult { pack_name, errors: vec!["No macro movements were found in the selected file.".to_string()], ..Default::default() };
+            return VaultResult { pack_name, errors: vec!["No method movements were found in the selected file.".to_string()], ..Default::default() };
         }
 
-        let mut index = match Self::load_index() {
-            Ok(index) => index,
-            Err(error) => return VaultResult { pack_name, errors: vec![error], ..Default::default() },
-        };
-        let root = Self::root().join("packs").join(&pack_name);
-        if let Err(error) = fs::create_dir_all(&root) {
-            return VaultResult { pack_name, errors: vec![format!("Cannot create pack directory: {error}")], ..Default::default() };
-        }
-
-        let pack = index.packs.entry(pack_name.clone()).or_default();
+        let mut store = packs().lock().expect("method pack store poisoned");
+        let pack = store.entry(pack_name.clone()).or_default();
         let mut imported = Vec::new();
         let mut errors = Vec::new();
         for definition in parsed {
-            let file_name = format!("{}.pmacro", safe_file_name(&definition.name));
-            let target = root.join(&file_name);
-            match serde_json::to_vec(&definition)
-                .map_err(|err| err.to_string())
-                .and_then(|data| encrypt(&data).map_err(|err| err.to_string()))
-                .and_then(|data| fs::write(&target, data).map_err(|err| err.to_string()))
-            {
-                Ok(()) => {
-                    pack.insert(definition.name.clone(), format!("packs/{pack_name}/{file_name}"));
+            let encoded = serde_json::to_vec(&definition)
+                .map_err(|error| error.to_string())
+                .and_then(|data| encrypt(&data));
+            match encoded {
+                Ok(data) => {
+                    pack.insert(definition.name.clone(), data);
                     imported.push(definition.name);
                 }
                 Err(error) => errors.push(format!("{}: {error}", definition.name)),
             }
-        }
-        if let Err(error) = Self::save_index(&index) {
-            errors.push(error);
         }
         VaultResult { success: !imported.is_empty(), pack_name, macros: imported, errors }
     }
@@ -110,130 +108,82 @@ impl MacroVault {
         }
         result.success = !result.macros.is_empty();
         if !result.success && result.errors.is_empty() {
-            result.errors.push("No supported .lua, .json or .amc files found.".to_string());
+            result.errors.push("No supported .json or .amc files found.".to_string());
         }
         result
     }
 
     pub fn list_packs() -> Vec<String> {
-        Self::load_index().map(|index| index.packs.into_keys().collect()).unwrap_or_default()
+        packs().lock().expect("method pack store poisoned").keys().cloned().collect()
     }
 
     pub fn list_macros(pack_name: &str) -> Vec<String> {
-        Self::load_index()
-            .ok()
-            .and_then(|index| index.packs.get(pack_name).cloned())
-            .map(|pack| pack.into_keys().collect())
-            .unwrap_or_default()
+        packs().lock().expect("method pack store poisoned")
+            .get(pack_name).map(|pack| pack.keys().cloned().collect()).unwrap_or_default()
     }
 
     #[allow(dead_code)]
     pub fn load_macro(pack_name: &str, macro_name: &str) -> Option<MacroDefinition> {
-        let index = Self::load_index().ok()?;
-        let relative_path = index.packs.get(pack_name)?.get(macro_name)?;
-        let data = fs::read(Self::root().join(relative_path)).ok()?;
+        let data = packs().lock().ok()?.get(pack_name)?.get(macro_name)?.clone();
         let plain = decrypt(&data).ok()?;
         serde_json::from_slice(&plain).ok()
     }
 
+    /// Removes a pack from RAM. Returned paths are archive-relative labels,
+    /// retained only for the existing CLI/UI count message; no file is deleted.
     pub fn delete_pack(pack_name: &str) -> Result<Vec<PathBuf>, String> {
-        let mut index = Self::load_index()?;
-        let Some(files) = index.packs.remove(pack_name) else {
-            return Err(format!("Pack '{pack_name}' was not found."));
-        };
-        let mut removed = Vec::new();
-        for path in files.into_values() {
-            let target = Self::root().join(path);
-            if target.exists() {
-                fs::remove_file(&target).map_err(|err| format!("Cannot remove {}: {err}", target.display()))?;
-                removed.push(target);
-            }
-        }
-        let pack_dir = Self::root().join("packs").join(safe_file_name(pack_name));
-        if pack_dir.exists() {
-            let _ = fs::remove_dir(&pack_dir);
-        }
-        Self::save_index(&index)?;
-        Ok(removed)
+        let removed = packs().lock().expect("method pack store poisoned").remove(pack_name)
+            .ok_or_else(|| format!("Pack '{pack_name}' was not found."))?;
+        Ok(removed.keys().map(|name| PathBuf::from(format!("packs/{}/{}.pmethod", safe_file_name(pack_name), safe_file_name(name)))).collect())
     }
 
     pub fn export_archive() -> Result<VaultArchive, String> {
-        let root = Self::root();
-        let index_pvault = {
-            let path = root.join("index.pvault");
-            path.exists().then(|| fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))).transpose()?
-        };
+        let store = packs().lock().expect("method pack store poisoned");
+        let mut index = VaultIndex::default();
         let mut pack_files = Vec::new();
-        Self::collect_pack_files(&root, &root.join("packs"), &mut pack_files)?;
-        let archive = VaultArchive { index_pvault, pack_files };
+        for (pack_name, entries) in store.iter() {
+            let pack_index = index.packs.entry(pack_name.clone()).or_default();
+            for (method_name, contents) in entries {
+                let path = format!("packs/{}/{}.pmethod", safe_file_name(pack_name), safe_file_name(method_name));
+                pack_index.insert(method_name.clone(), path.clone());
+                pack_files.push(VaultFile::new(path, contents.clone()));
+            }
+        }
+        let index_bytes = serde_json::to_vec(&index).map_err(|error| error.to_string()).and_then(|data| encrypt(&data))?;
+        let archive = VaultArchive { index_pvault: Some(index_bytes), pack_files };
         archive.validate()?;
         Ok(archive)
     }
 
     pub fn replace_archive(archive: &VaultArchive) -> Result<(), String> {
         archive.validate()?;
-        let root = Self::root();
-        let parent = root.parent().ok_or_else(|| "Macro Vault has no parent directory.".to_string())?;
-        fs::create_dir_all(parent).map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
-        let temporary = parent.join("MacroVault.restore-tmp");
-        let backup = parent.join("MacroVault.restore-backup");
-        if temporary.exists() { fs::remove_dir_all(&temporary).map_err(|error| format!("Cannot clear temporary Macro Vault: {error}"))?; }
-        if backup.exists() { fs::remove_dir_all(&backup).map_err(|error| format!("Cannot clear Macro Vault backup: {error}"))?; }
-        fs::create_dir_all(&temporary).map_err(|error| format!("Cannot create temporary Macro Vault: {error}"))?;
-        if let Some(index) = &archive.index_pvault {
-            fs::write(temporary.join("index.pvault"), index).map_err(|error| format!("Cannot write vault index: {error}"))?;
-        }
-        for entry in &archive.pack_files {
-            let target = temporary.join(entry.relative_path());
-            let target_parent = target.parent().ok_or_else(|| "Invalid vault archive path.".to_string())?;
-            fs::create_dir_all(target_parent).map_err(|error| format!("Cannot create vault pack directory: {error}"))?;
-            fs::write(&target, &entry.contents).map_err(|error| format!("Cannot write {}: {error}", target.display()))?;
-        }
-        if root.exists() { fs::rename(&root, &backup).map_err(|error| format!("Cannot prepare Macro Vault restore: {error}"))?; }
-        if let Err(error) = fs::rename(&temporary, &root) {
-            if backup.exists() { let _ = fs::rename(&backup, &root); }
-            return Err(format!("Cannot activate restored Macro Vault: {error}"));
-        }
-        if backup.exists() { let _ = fs::remove_dir_all(&backup); }
-        Ok(())
-    }
-
-    fn collect_pack_files(root: &Path, directory: &Path, output: &mut Vec<VaultFile>) -> Result<(), String> {
-        if !directory.exists() { return Ok(()); }
-        for entry in fs::read_dir(directory).map_err(|error| format!("Cannot read {}: {error}", directory.display()))? {
-            let path = entry.map_err(|error| error.to_string())?.path();
-            if path.is_dir() {
-                Self::collect_pack_files(root, &path, output)?;
-            } else if path.is_file() {
-                let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
-                let relative = relative.to_string_lossy().replace('\\', "/");
-                output.push(VaultFile::new(relative, fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?));
+        let index = match &archive.index_pvault {
+            Some(bytes) => serde_json::from_slice::<VaultIndex>(&decrypt(bytes)?).map_err(|error| format!("Invalid vault index: {error}"))?,
+            None => VaultIndex::default(),
+        };
+        let by_path: BTreeMap<&str, &VaultFile> = archive.pack_files.iter().map(|file| (file.path.as_str(), file)).collect();
+        let had_index_entries = !index.packs.is_empty();
+        let mut restored = PackStore::new();
+        for (pack_name, entries) in index.packs {
+            let pack = restored.entry(pack_name).or_default();
+            for (method_name, path) in entries {
+                let Some(file) = by_path.get(path.as_str()) else { return Err(format!("Vault index references missing pack entry: {path}")); };
+                // Validate the encrypted payload before accepting it into RAM.
+                decrypt(&file.contents)?;
+                pack.insert(method_name, file.contents.clone());
             }
         }
+        // Archives created by older builds may not contain an index. Preserve
+        // their opaque entries under their archive names instead of writing them.
+        if !had_index_entries {
+            for file in &archive.pack_files {
+                if let Some((pack, name)) = file.path.strip_prefix("packs/").and_then(|value| value.split_once('/')) {
+                    restored.entry(pack.to_string()).or_default().insert(name.trim_end_matches(".pmacro").trim_end_matches(".pmethod").to_string(), file.contents.clone());
+                }
+            }
+        }
+        *packs().lock().expect("method pack store poisoned") = restored;
         Ok(())
-    }
-
-    fn root() -> PathBuf {
-        crate::runtime_storage::root().join("MacroVault")
-    }
-
-    fn index_path() -> PathBuf {
-        Self::root().join("index.pvault")
-    }
-
-    fn load_index() -> Result<VaultIndex, String> {
-        let path = Self::index_path();
-        if !path.exists() { return Ok(VaultIndex::default()); }
-        let encrypted = fs::read(&path).map_err(|err| format!("Cannot read vault index: {err}"))?;
-        let plain = decrypt(&encrypted)?;
-        serde_json::from_slice(&plain).map_err(|err| format!("Invalid vault index: {err}"))
-    }
-
-    fn save_index(index: &VaultIndex) -> Result<(), String> {
-        fs::create_dir_all(Self::root()).map_err(|err| format!("Cannot create vault directory: {err}"))?;
-        let data = serde_json::to_vec(index).map_err(|err| err.to_string())?;
-        let encrypted = encrypt(&data)?;
-        fs::write(Self::index_path(), encrypted).map_err(|err| format!("Cannot save vault index: {err}"))
     }
 }
 
@@ -244,8 +194,8 @@ fn encrypt(data: &[u8]) -> Result<Vec<u8>, String> {
     rand::thread_rng().fill_bytes(&mut nonce);
     let mut key = [0_u8; 32];
     pbkdf2_hmac::<Sha256>(VAULT_PASSWORD.as_bytes(), &salt, 100_000, &mut key);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|err| err.to_string())?;
-    let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), data).map_err(|err| err.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|error| error.to_string())?;
+    let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), data).map_err(|error| error.to_string())?;
     let mut output = vec![1];
     output.extend_from_slice(&salt);
     output.extend_from_slice(&nonce);
@@ -257,62 +207,35 @@ fn decrypt(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 30 || data[0] != 1 { return Err("Unsupported vault data format.".to_string()); }
     let mut key = [0_u8; 32];
     pbkdf2_hmac::<Sha256>(VAULT_PASSWORD.as_bytes(), &data[1..17], 100_000, &mut key);
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|err| err.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|error| error.to_string())?;
     cipher.decrypt(Nonce::from_slice(&data[17..29]), &data[29..]).map_err(|_| "Cannot decrypt vault data.".to_string())
 }
 
 fn supported_extension(path: &Path) -> bool {
-    matches!(path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_ascii_lowercase()).as_deref(), Some("lua" | "json" | "amc"))
+    matches!(path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_ascii_lowercase()).as_deref(), Some("json" | "amc"))
 }
 
 fn safe_file_name(name: &str) -> String {
     let value: String = name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' }).collect();
-    if value.is_empty() { "macro".to_string() } else { value }
+    if value.is_empty() { "item".to_string() } else { value }
 }
 
 fn parse_pack(path: &Path) -> Result<Vec<MacroDefinition>, String> {
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
     let raw = fs::read_to_string(path).map_err(|err| format!("Cannot read {}: {err}", path.display()))?;
     match extension.as_str() {
-        "lua" => Ok(parse_lua(&raw, path.file_stem().and_then(|name| name.to_str()).unwrap_or("Macro"))),
-        "json" => parse_json(&raw, path.file_stem().and_then(|name| name.to_str()).unwrap_or("Macro")),
-        "amc" => Ok(parse_amc(&raw, path.file_stem().and_then(|name| name.to_str()).unwrap_or("Macro"))),
-        _ => Err("Supported macro formats: .lua, .json, .amc.".to_string()),
+        "json" => parse_json(&raw, path.file_stem().and_then(|name| name.to_str()).unwrap_or("Method")),
+        "amc" => Ok(parse_amc(&raw, path.file_stem().and_then(|name| name.to_str()).unwrap_or("Method"))),
+        _ => Err("Supported method formats: .json, .amc.".to_string()),
     }
-}
-
-fn parse_lua(raw: &str, fallback_name: &str) -> Vec<MacroDefinition> {
-    let function = Regex::new(r"(?is)function\s+([\w_]+)\s*\(\s*\)(.*?)\bend\b").expect("valid regex");
-    let mut macros: Vec<_> = function.captures_iter(raw).filter_map(|capture| extract_definition(&capture[1], &capture[2])).collect();
-    if macros.is_empty() {
-        let section = Regex::new(r"(?m)^--\s*\[([^\]]+)\]").expect("valid regex");
-        let matches: Vec<_> = section.captures_iter(raw).collect();
-        for (index, section_match) in matches.iter().enumerate() {
-            let start = section_match.get(0).map(|item| item.end()).unwrap_or(0);
-            let end = matches.get(index + 1).and_then(|item| item.get(0)).map(|item| item.start()).unwrap_or(raw.len());
-            if let Some(definition) = extract_definition(&section_match[1], &raw[start..end]) { macros.push(definition); }
-        }
-    }
-    if macros.is_empty() {
-        if let Some(definition) = extract_definition(fallback_name, raw) { macros.push(definition); }
-    }
-    macros
-}
-
-fn extract_definition(name: &str, raw: &str) -> Option<MacroDefinition> {
-    let movement = Regex::new(r"(?i)MoveMouseRelative\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)").expect("valid regex");
-    let delay = Regex::new(r"(?i)Sleep\s*\(\s*(\d+)\s*\)").expect("valid regex");
-    let delay_ms = delay.captures(raw).and_then(|capture| capture[1].parse().ok()).unwrap_or(15);
-    let steps: Vec<_> = movement.captures_iter(raw).filter_map(|capture| Some(MacroStep { dx: capture[1].parse().ok()?, dy: capture[2].parse().ok()?, delay_ms })).collect();
-    (!steps.is_empty()).then(|| MacroDefinition { name: name.trim().to_string(), steps, delay_ms })
 }
 
 fn parse_json(raw: &str, fallback_name: &str) -> Result<Vec<MacroDefinition>, String> {
-    let data: serde_json::Value = serde_json::from_str(raw).map_err(|err| format!("Invalid JSON macro: {err}"))?;
+    let data: serde_json::Value = serde_json::from_str(raw).map_err(|error| format!("Invalid method JSON: {error}"))?;
     let entries = data.get("macros").and_then(|value| value.as_object()).cloned().unwrap_or_else(|| {
         let mut one = serde_json::Map::new(); one.insert(fallback_name.to_string(), data); one
     });
-    let mut macros = Vec::new();
+    let mut methods = Vec::new();
     for (name, entry) in entries {
         let delay_ms = entry.get("delay_ms").or_else(|| entry.get("delay")).and_then(|value| value.as_u64()).unwrap_or(15);
         let steps: Vec<MacroStep> = entry.get("steps").or_else(|| entry.get("pattern")).and_then(|value| value.as_array()).map(|steps| {
@@ -321,9 +244,9 @@ fn parse_json(raw: &str, fallback_name: &str) -> Result<Vec<MacroDefinition>, St
                 Some(MacroStep { dx: values.first()?.as_i64()? as i32, dy: values.get(1)?.as_i64()? as i32, delay_ms })
             }).collect()
         }).unwrap_or_default();
-        if !steps.is_empty() { macros.push(MacroDefinition { name, steps, delay_ms }); }
+        if !steps.is_empty() { methods.push(MacroDefinition { name, steps, delay_ms }); }
     }
-    Ok(macros)
+    Ok(methods)
 }
 
 fn parse_amc(raw: &str, fallback_name: &str) -> Vec<MacroDefinition> {
@@ -339,4 +262,22 @@ fn parse_amc(raw: &str, fallback_name: &str) -> Vec<MacroDefinition> {
     }
     steps.iter_mut().for_each(|step| step.delay_ms = delay_ms);
     (!steps.is_empty()).then(|| MacroDefinition { name: fallback_name.to_string(), steps, delay_ms }).into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MacroVault;
+    use std::fs;
+
+    #[test]
+    fn method_packs_round_trip_without_creating_a_vault_directory() {
+        let path = std::env::temp_dir().join(format!("periph-method-test-{}.json", std::process::id()));
+        fs::write(&path, r#"{"macros":{"test":{"steps":[[1,2]],"delay_ms":5}}}"#).expect("fixture");
+        let result = MacroVault::import_file(&path);
+        let _ = fs::remove_file(&path);
+        assert!(result.success);
+        let archive = MacroVault::export_archive().expect("archive");
+        assert!(!archive.pack_files.is_empty());
+        assert!(MacroVault::list_packs().iter().any(|name| name == &format!("periph-method-test-{}", std::process::id())));
+    }
 }

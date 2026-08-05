@@ -1,0 +1,36 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct HostBridgeStatus {
+    bool ready;
+    bool mouse_active;
+    uint8_t address;
+    uint8_t interface_number;
+    uint8_t button_count;
+    uint32_t event_count;
+    uint32_t last_event;
+};
+
+using LegacyMotionCallback = bool (*)(int32_t x, int32_t y);
+using ProtocolOutputCallback = void (*)(const uint8_t *bytes, size_t length);
+
+// The PM1 protocol stores its canonical state on the ESP32 only and never
+// formats an existing LittleFS partition.
+bool state_protocol_init();
+// Commands can arrive through either the direct ESP32 UART/COM port
+// or the RP2040 link.  Replies always return through the originating route.
+void state_protocol_start(LegacyMotionCallback legacy_motion_callback);
+void state_protocol_process_line(const uint8_t *bytes, size_t length, ProtocolOutputCallback output_callback);
+// Persists an execution-state change raised by the physical mouse callback.
+// This path has no desktop dependency.
+void state_protocol_store_macro_enabled(bool enabled);
+void state_protocol_store_active_profile(const char *profile);
+// Flushes coalesced hot-runtime persistence from a non-USB task context.
+// The USB HID callback only updates an in-memory pending value so profile
+// switching and pause binds never wait on an NVS flash commit.
+void state_protocol_flush_runtime_persistence();
+
+// Implemented by the USB Host bridge and used for the PM1 H command.
+HostBridgeStatus host_bridge_status();

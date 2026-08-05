@@ -30,11 +30,17 @@ target_link_libraries(rp2040_mouse_bridge
     tinyusb_board
 )
 
+set_target_properties(rp2040_mouse_bridge PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
 target_compile_features(rp2040_mouse_bridge PRIVATE c_std_11)
-target_compile_options(rp2040_mouse_bridge PRIVATE -Wall -Wextra -Werror)
+target_compile_options(rp2040_mouse_bridge PRIVATE
+    -Wall -Wextra -Werror
+)
 
 # USB is reserved for the HID mouse; diagnostic output is intentionally off.
 pico_enable_stdio_usb(rp2040_mouse_bridge 0)
 pico_enable_stdio_uart(rp2040_mouse_bridge 0)
 pico_add_extra_outputs(rp2040_mouse_bridge)
-

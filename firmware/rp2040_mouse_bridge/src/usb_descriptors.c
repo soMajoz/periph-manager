@@ -55,7 +55,7 @@ const uint8_t hid_report_desc_mi01[174] = {
 
 #define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + \
                           TUD_HID_DESC_LEN + \
-                          TUD_HID_DESC_LEN)
+                          TUD_HID_INOUT_DESC_LEN)
 
 static const uint8_t configuration_descriptor[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0x04, CONFIG_TOTAL_LEN,
@@ -66,10 +66,12 @@ static const uint8_t configuration_descriptor[] = {
                        sizeof(hid_report_desc_mi00), EPNUM_MOUSE,
                        CFG_TUD_HID_EP_BUFSIZE_MOUSE, 1),
 
-    // MI_01 (Interface 1): Vendor / Auxiliary (No boot protocol, EP 2 IN: 20 bytes, 1 ms interval)
-    TUD_HID_DESCRIPTOR(ITF_NUM_VENDOR, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(hid_report_desc_mi01), EPNUM_VENDOR,
-                       CFG_TUD_HID_EP_BUFSIZE_VENDOR, 1),
+    // MI_01 (Interface 1): Vendor / Auxiliary, isolated Interrupt OUT + IN.
+    // HIDAPI's WriteFile path requires a real interrupt OUT endpoint; an
+    // output item in the report descriptor alone is not sufficient on Windows.
+    TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_VENDOR, 0, HID_ITF_PROTOCOL_NONE,
+                             sizeof(hid_report_desc_mi01), EPNUM_VENDOR_OUT,
+                             EPNUM_VENDOR_IN, CFG_TUD_HID_EP_BUFSIZE_VENDOR, 1),
 };
 
 const uint8_t *tud_descriptor_device_cb(void)

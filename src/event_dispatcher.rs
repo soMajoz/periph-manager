@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
 
 use windows::core::w;
 use windows::Win32::Devices::HumanInterfaceDevice::{
@@ -21,16 +21,9 @@ use parking_lot::Mutex;
 
 use crate::app_state::ControlSettings;
 use crate::port_bus::SharedBus;
-use crate::status_hud::NotificationDisplay;
-use crate::vector_profiles::{DevicePreset, ProfileCatalog, SharedState};
 
-static PRIMARY_HELD: AtomicBool = AtomicBool::new(false);
-static SECONDARY_HELD: AtomicBool = AtomicBool::new(false);
 static CYCLE_HELD: AtomicBool = AtomicBool::new(false);
-static SCALE_HELD: AtomicBool = AtomicBool::new(false);
-static STREAM_BUSY: AtomicBool = AtomicBool::new(false);
 static MACRO_EXECUTION_ENABLED: AtomicBool = AtomicBool::new(true);
-static MACRO_EXECUTION_CHANGE: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
 static PROFILE_BINDINGS: Lazy<Mutex<BTreeMap<String, String>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 static ACTIVATED_PROFILE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 static PROFILE_CATALOG: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
@@ -42,17 +35,12 @@ static RAW_MOUSE_BUTTON_STATES: Lazy<Mutex<BTreeMap<usize, u32>>> = Lazy::new(||
 static HID_BUTTON_STATES: Lazy<Mutex<BTreeMap<usize, BTreeSet<String>>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 static HID_PREPARSED_DATA: Lazy<Mutex<BTreeMap<usize, Vec<u8>>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 
-static mut GLOBAL_STATE: Option<SharedState> = None;
-static mut GLOBAL_BUS: Option<SharedBus> = None;
+static GLOBAL_BUS: OnceLock<SharedBus> = OnceLock::new();
 
 #[derive(Clone)]
 struct RuntimeControls {
     cycle_bind: String,
     macro_toggle_bind: String,
-    ads_only_enabled: bool,
-    ads_bind: String,
-    crouch_enabled: bool,
-    crouch_bind: String,
 }
 
 impl Default for RuntimeControls {
@@ -60,10 +48,6 @@ impl Default for RuntimeControls {
         Self {
             cycle_bind: "Left Alt".to_string(),
             macro_toggle_bind: "Unbound".to_string(),
-            ads_only_enabled: true,
-            ads_bind: "Mouse Right".to_string(),
-            crouch_enabled: true,
-            crouch_bind: "Left Ctrl".to_string(),
         }
     }
 }
@@ -71,17 +55,8 @@ impl Default for RuntimeControls {
 pub struct EventDispatcher;
 
 impl EventDispatcher {
-    pub fn launch_engine(state: SharedState, bus: SharedBus) {
-        unsafe {
-            GLOBAL_STATE = Some(state.clone());
-            GLOBAL_BUS = Some(bus.clone());
-        }
-
-        let st_clone = state.clone();
-        let bs_clone = bus.clone();
-        thread::spawn(move || {
-            Self::processing_loop(st_clone, bs_clone);
-        });
+    pub fn launch_engine(_state: crate::vector_profiles::SharedState, bus: SharedBus) {
+        let _ = GLOBAL_BUS.set(bus);
 
         thread::spawn(|| {
             unsafe {
@@ -101,10 +76,6 @@ impl EventDispatcher {
         *RUNTIME_CONTROLS.lock() = RuntimeControls {
             cycle_bind: control.profile_cycle_bind.clone(),
             macro_toggle_bind: control.macro_toggle_bind.clone(),
-            ads_only_enabled: control.ads_only_enabled,
-            ads_bind: control.ads_bind.clone(),
-            crouch_enabled: control.crouch_enabled,
-            crouch_bind: control.crouch_bind.clone(),
         };
     }
 
@@ -120,10 +91,6 @@ impl EventDispatcher {
 
     pub fn macro_execution_enabled() -> bool {
         MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed)
-    }
-
-    pub fn take_macro_execution_change() -> Option<bool> {
-        MACRO_EXECUTION_CHANGE.lock().take()
     }
 
     pub fn set_macro_execution_enabled(enabled: bool) {
@@ -170,55 +137,6 @@ impl EventDispatcher {
         }
     }
 
-    fn processing_loop(state: SharedState, bus: SharedBus) {
-        loop {
-            if !MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) {
-                STREAM_BUSY.store(false, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            let runtime_controls = RUNTIME_CONTROLS.lock().clone();
-            let ads_ready = !runtime_controls.ads_only_enabled || SECONDARY_HELD.load(Ordering::Relaxed);
-            if PRIMARY_HELD.load(Ordering::Relaxed) && ads_ready {
-                let preset = {
-                    let cfg = state.lock();
-                    cfg.active_preset
-                };
-
-                if preset != DevicePreset::Standby {
-                    STREAM_BUSY.store(true, Ordering::Relaxed);
-                    let sequence = ProfileCatalog::fetch_trajectory(preset);
-
-                    for step in sequence {
-                        if !PRIMARY_HELD.load(Ordering::Relaxed) || !SECONDARY_HELD.load(Ordering::Relaxed) {
-                            break;
-                        }
-
-                        let (mut dx, mut dy) = (step.dx, step.dy);
-
-                        if runtime_controls.crouch_enabled && SCALE_HELD.load(Ordering::Relaxed) {
-                            dx /= 2;
-                            dy /= 2;
-                        }
-
-                        {
-                            let mut interface = bus.lock();
-                            let _ = interface.dispatch_vector(dx, dy);
-                        }
-
-                        thread::sleep(Duration::from_millis(step.interval_ms));
-                    }
-                    while PRIMARY_HELD.load(Ordering::Relaxed)
-                        && (!runtime_controls.ads_only_enabled || SECONDARY_HELD.load(Ordering::Relaxed))
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    STREAM_BUSY.store(false, Ordering::Relaxed);
-                }
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
 }
 
 unsafe fn create_raw_mouse_input_window() -> Option<HWND> {
@@ -492,6 +410,18 @@ fn dispatch_pointer_binding(bind: &str, pressed: bool) -> bool {
     false
 }
 
+/// Keyboard state is not visible to the ESP32 through the mouse HID report.
+/// Forward every captured keyboard transition to the controller so crouch,
+/// ADS, profile-cycle and pause state are evaluated by the same runtime that
+/// emits the recoil pattern.  The desktop keeps only a short-lived optimistic
+/// mirror until the next `T` snapshot arrives.
+fn forward_keyboard_binding(bind: &str, pressed: bool) {
+    let payload = format!("K {bind} {}", if pressed { 1 } else { 0 });
+    if let Some(bus) = GLOBAL_BUS.get() {
+        let _ = bus.lock().transmit_packet(&payload);
+    }
+}
+
 unsafe extern "system" fn keystroke_callback(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 {
         let k_struct = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
@@ -506,6 +436,9 @@ unsafe extern "system" fn keystroke_callback(n_code: i32, w_param: WPARAM, l_par
                 // message. The bound action is deliberately skipped here;
                 // it becomes available on the following physical press.
                 return CallNextHookEx(None, n_code, w_param, l_param);
+            }
+            if pressed || released {
+                forward_keyboard_binding(&bind, pressed);
             }
             if toggle_macro_execution(&bind, pressed) {
                 return CallNextHookEx(None, n_code, w_param, l_param);
@@ -592,12 +525,6 @@ fn update_runtime_hold(bind: &str, pressed: bool) {
     if controls.cycle_bind == bind {
         CYCLE_HELD.store(pressed, Ordering::Relaxed);
     }
-    if controls.ads_bind == bind {
-        SECONDARY_HELD.store(pressed, Ordering::Relaxed);
-    }
-    if controls.crouch_enabled && controls.crouch_bind == bind {
-        SCALE_HELD.store(pressed, Ordering::Relaxed);
-    }
 }
 
 fn toggle_macro_execution(bind: &str, pressed: bool) -> bool {
@@ -605,17 +532,13 @@ fn toggle_macro_execution(bind: &str, pressed: bool) -> bool {
     if !pressed || toggle_bind == "Unbound" || toggle_bind != bind {
         return false;
     }
-    let enabled = !MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed);
-    EventDispatcher::set_macro_execution_enabled(enabled);
-    *MACRO_EXECUTION_CHANGE.lock() = Some(enabled);
+    // The ESP32 applies the toggle and reports the resulting state through
+    // `T`; the desktop must not invent a second pause authority.
     true
 }
 
 fn clear_runtime_holds() {
-    PRIMARY_HELD.store(false, Ordering::Relaxed);
-    SECONDARY_HELD.store(false, Ordering::Relaxed);
     CYCLE_HELD.store(false, Ordering::Relaxed);
-    SCALE_HELD.store(false, Ordering::Relaxed);
 }
 
 fn cycle_active_profile(direction: i32) -> Option<String> {
@@ -623,7 +546,6 @@ fn cycle_active_profile(direction: i32) -> Option<String> {
         return None;
     }
     let profile = advance_active_profile(direction)?;
-    NotificationDisplay::trigger_badge(&profile, "Active SARA profile", (78, 163, 255));
     Some(profile)
 }
 
@@ -662,9 +584,6 @@ fn activate_bound_profile(bind: &str) {
     if let Some(profile) = profile {
         *CURRENT_PROFILE.lock() = Some(profile.clone());
         *ACTIVATED_PROFILE.lock() = Some(profile);
-        if let Some(profile) = CURRENT_PROFILE.lock().clone() {
-            NotificationDisplay::trigger_badge(&profile, "Active SARA profile", (78, 163, 255));
-        }
     }
 }
 
@@ -815,32 +734,7 @@ mod tests {
         };
 
         assert_eq!(hook_result.0, 0, "a macro-toggle bind must never block normal keyboard input");
-        assert!(!EventDispatcher::macro_execution_enabled());
-        EventDispatcher::set_macro_execution_enabled(true);
-    }
-
-    #[test]
-    fn macro_toggle_queues_the_new_execution_status_for_the_overlay() {
-        let _guard = GLOBAL_INPUT_TEST_LOCK.lock().expect("test lock is available");
-        let _ = EventDispatcher::take_macro_execution_change();
-        let mut controls = ControlSettings::default();
-        controls.macro_toggle_bind = "F7".to_string();
-        EventDispatcher::synchronize_runtime_controls(&controls);
-        EventDispatcher::set_macro_execution_enabled(true);
-
-        let mut event = KBDLLHOOKSTRUCT {
-            vkCode: 0x76, // F7
-            ..Default::default()
-        };
-        unsafe {
-            keystroke_callback(
-                0,
-                WPARAM(WM_KEYDOWN as usize),
-                LPARAM((&mut event as *mut KBDLLHOOKSTRUCT).cast::<()>() as isize),
-            );
-        }
-
-        assert_eq!(EventDispatcher::take_macro_execution_change(), Some(false));
+        assert!(EventDispatcher::macro_execution_enabled(), "pause state is updated from the controller T snapshot");
         EventDispatcher::set_macro_execution_enabled(true);
     }
 
