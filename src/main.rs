@@ -120,6 +120,8 @@ fn main() -> Result<(), eframe::Error> {
                 active_controls_scroll_drag_grab: None,
                 active_modules_scroll_offset: 0.0,
                 active_modules_scroll_drag_grab: None,
+                connection_log_scroll_offset: 0.0,
+                connection_log_scroll_drag_grab: None,
                 rename_dialog_profile: None,
                 rename_dialog_draft: String::new(),
                 rename_dialog_anchor: None,
@@ -191,6 +193,8 @@ struct TelebotDashboard {
     active_controls_scroll_drag_grab: Option<f32>,
     active_modules_scroll_offset: f32,
     active_modules_scroll_drag_grab: Option<f32>,
+    connection_log_scroll_offset: f32,
+    connection_log_scroll_drag_grab: Option<f32>,
     rename_dialog_profile: Option<String>,
     rename_dialog_draft: String,
     rename_dialog_anchor: Option<egui::Pos2>,
@@ -312,8 +316,8 @@ impl TelebotDashboard {
 
     fn render_control_page(&mut self, ui: &mut egui::Ui) {
         ui.columns(2, |columns| {
-            render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 168.0, |ui, this| this.render_connection(ui), self);
-            render_panel_card(&mut columns[1], "BASE SETTINGS", "Global sensitivity values for the active PMFW profile.", 168.0, |ui, this| this.render_macro_settings(ui), self);
+            render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 178.0, |ui, this| this.render_connection(ui), self);
+            render_panel_card(&mut columns[1], "BASE SETTINGS", "Global sensitivity values for the active PMFW profile.", 178.0, |ui, this| this.render_macro_settings(ui), self);
         });
         ui.add_space(8.0);
         render_panel_card(ui, "PROFILE LIBRARY", "Choose the active controller profile.", 156.0, |ui, this| this.render_profiles(ui), self);
@@ -527,14 +531,25 @@ impl TelebotDashboard {
         ui.separator();
         ui.add_space(7.0);
         ui.label(RichText::new("CONNECTION STATUS").size(10.0).strong().color(MUTED));
-        egui::ScrollArea::vertical()
+        let scroll_output = egui::ScrollArea::vertical()
             .id_source("connection_status_log")
             .max_height(42.0)
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .enable_scrolling(false)
+            .vertical_scroll_offset(self.connection_log_scroll_offset)
             .show(ui, |log_ui| {
                 log_ui.label(RichText::new(&self.log_status).size(11.5).color(if self.connected { ACCENT_BRIGHT } else { MUTED }));
                 log_ui.label(RichText::new(self.device_sync.status()).size(9.5).color(MUTED));
             });
+        render_external_scrollbar(
+            ui,
+            scroll_output.inner_rect,
+            scroll_output.content_size.y,
+            &mut self.connection_log_scroll_offset,
+            &mut self.connection_log_scroll_drag_grab,
+            egui::Id::new("connection_log_external_scrollbar"),
+        );
     }
 
     fn render_device_sync_modal(&mut self, ctx: &egui::Context) {

@@ -93,11 +93,10 @@ pub fn choose_connection_action(capabilities: DeviceCapabilities) -> ConnectionA
 fn synchronize_controller_profile_firmware(interface: &mut crate::port_bus::BusInterface) -> Result<Vec<u8>, String> {
     let bundled = controller_profile_firmware(None)?;
     match interface.load_profile_firmware()? {
-        Some(bytes) if !profile_package_contains_legacy_t1_smg(&bytes) => Ok(bytes),
+        Some(bytes) if profile_package_has_complete_profiles(&bytes) => Ok(bytes),
         Some(_) => {
-            // The old package shipped a phantom T1_SMG profile and universal
-            // attachment bits. Replace that known-bad package once so every
-            // client sees the same checked-in PMFW model owned by the ESP32.
+            // Replace legacy incomplete packages with the complete 17-profile
+            // checked-in PMFW package owned by the ESP32.
             interface.save_profile_firmware(&bundled)?;
             Ok(bundled)
         }
@@ -108,10 +107,10 @@ fn synchronize_controller_profile_firmware(interface: &mut crate::port_bus::BusI
     }
 }
 
-fn profile_package_contains_legacy_t1_smg(bytes: &[u8]) -> bool {
+fn profile_package_has_complete_profiles(bytes: &[u8]) -> bool {
     ProfileFirmware::parse(bytes)
-        .map(|firmware| firmware.profiles.iter().any(|profile| profile.id.replace('_', " ").eq_ignore_ascii_case("T1 SMG")))
-        .unwrap_or(true)
+        .map(|firmware| firmware.profiles.len() >= 17 && firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"))
+        .unwrap_or(false)
 }
 
 fn apply_hot_parameters(
@@ -633,7 +632,8 @@ mod tests {
         let bytes = controller_profile_firmware(None).expect("bundled PMFW");
         let firmware = crate::profile_firmware::ProfileFirmware::parse(&bytes).expect("valid PMFW");
         assert!(firmware.profiles.iter().any(|profile| profile.id == "AK47"));
-        assert!(!firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"));
+        assert!(firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"));
+        assert_eq!(firmware.profiles.len(), 17);
     }
 
 }

@@ -88,12 +88,12 @@ impl ProfileEngine {
     pub fn profile_ids(&self) -> Vec<String> {
         self.firmware
             .as_ref()
-            .map(|firmware| firmware.profiles.iter().filter(|profile| !is_t1_smg(&profile.id)).map(|profile| profile.id.clone()).collect())
+            .map(|firmware| firmware.profiles.iter().map(|profile| profile.id.clone()).collect())
             .unwrap_or_default()
     }
 
     pub fn profile(&self, id: &str) -> Option<&FirmwareProfile> {
-        self.firmware.as_ref()?.profile(id).filter(|profile| !is_t1_smg(&profile.id))
+        self.firmware.as_ref()?.profile(id)
     }
 
     pub fn module_availability(&self, profile_id: &str) -> Option<ModuleAvailability> {
@@ -184,9 +184,6 @@ impl ProfileEngine {
     }
 }
 
-fn is_t1_smg(id: &str) -> bool {
-    id.replace('_', " ").trim().eq_ignore_ascii_case("T1 SMG")
-}
 
 fn module_availability_from_capabilities(capabilities: u16) -> ModuleAvailability {
     const HOLO: u16 = 1 << 0;
@@ -283,9 +280,10 @@ mod tests {
     }
 
     #[test]
-    fn t1_smg_is_not_selectable_even_if_a_package_contains_it() {
+    fn t1_smg_is_included_in_the_checked_in_package() {
         let engine = engine();
-        assert!(engine.profile("T1_SMG").is_none());
-        assert!(!engine.profile_ids().iter().any(|id| id.eq_ignore_ascii_case("T1_SMG")));
+        assert!(engine.profile("T1_SMG").is_some());
+        assert!(engine.profile_ids().iter().any(|id| id.eq_ignore_ascii_case("T1_SMG")));
+        assert_eq!(engine.profile_ids().len(), 17);
     }
 }

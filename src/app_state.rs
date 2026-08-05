@@ -142,12 +142,6 @@ impl SavedControlState {
     }
 
     pub fn sanitize(&mut self) {
-        self.weapons.retain(|profile, _| !is_legacy_t1_smg(profile));
-        if self.selected_weapon.as_deref().is_some_and(is_legacy_t1_smg) {
-            self.selected_weapon = None;
-        }
-        self.profile_order.retain(|profile| !is_legacy_t1_smg(profile));
-        self.profile_names.retain(|profile, _| !is_legacy_t1_smg(profile));
         self.control.fov = self.control.fov.clamp(1.0, 90.0);
         self.control.sensitivity = self.control.sensitivity.clamp(0.01, 10.0);
         self.control.ads_sensitivity = self.control.ads_sensitivity.clamp(0.01, 10.0);
@@ -173,9 +167,6 @@ impl SavedControlState {
 
 }
 
-fn is_legacy_t1_smg(profile: &str) -> bool {
-    profile.replace('_', " ").trim().eq_ignore_ascii_case("T1 SMG")
-}
 
 pub fn normalize_bind(bind: &str) -> String {
     let value = bind.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -264,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_removes_the_legacy_t1_smg_profile_from_saved_state() {
+    fn sanitize_preserves_t1_smg_profile_in_saved_state() {
         let mut state = SavedControlState::default();
         state.selected_weapon = Some("T1_SMG".to_string());
         state.profile_order = vec!["AK47".to_string(), "T1_SMG".to_string()];
@@ -273,9 +264,9 @@ mod tests {
 
         state.sanitize();
 
-        assert_eq!(state.selected_weapon, None);
-        assert_eq!(state.profile_order, vec!["AK47".to_string()]);
-        assert!(!state.weapons.contains_key("T1_SMG"));
-        assert!(!state.profile_names.contains_key("T1_SMG"));
+        assert_eq!(state.selected_weapon, Some("T1_SMG".to_string()));
+        assert_eq!(state.profile_order, vec!["AK47".to_string(), "T1_SMG".to_string()]);
+        assert!(state.weapons.contains_key("T1_SMG"));
+        assert!(state.profile_names.contains_key("T1_SMG"));
     }
 }

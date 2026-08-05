@@ -406,10 +406,9 @@ class DashboardView(context: Context) : View(context) {
                 key.takeIf { it.startsWith("w_") }?.removePrefix("w_")?.substringBeforeLast('_')
             }.forEach { if (it !in this) add(it) }
         }
-        // Once PMFW is present the controller package is authoritative.  Do
+        // Once PMFW is present the controller package is authoritative. Do
         // not merge stale profile_order/profile_names entries from an older
-        // session into the live picker (this was the source of the phantom
-        // `T1_SMG - T1_SMG` tile).
+        // session into the live picker.
         val fallbackProfiles = if (snapshot.firmware == null) {
             fallbackIds.filter(::isSelectableProfile).map { id ->
                 FirmwareProfile(id, profileNames[id] ?: id.replace('_', ' '), false, 0, 1, 1, 100f, 1f)
@@ -424,7 +423,7 @@ class DashboardView(context: Context) : View(context) {
         ?: snapshot.params["active_weapon"]?.takeIf { it.isNotBlank() && isSelectableProfile(it) }
         ?: profiles().firstOrNull()?.id.orEmpty()
 
-    private fun isSelectableProfile(id: String): Boolean = id.replace('_', ' ').trim().equals("T1 SMG", ignoreCase = true).not()
+    private fun isSelectableProfile(id: String): Boolean = id.isNotBlank()
 
     private fun profileOptions(profileId: String, field: String): List<String> = when (field) {
         "sight" -> moduleAvailability(profileId).sights
