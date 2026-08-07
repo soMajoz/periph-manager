@@ -826,26 +826,38 @@ static void rp_uart_rx_task(void *)
 {
     uint8_t packet[LINK_MAX_PACKET] = {};
     size_t packet_length = 0;
+    size_t bytes_since_yield = 0;
     while (true) {
         uint8_t value = 0;
         if (uart_read_bytes(RP2040_UART, &value, 1, pdMS_TO_TICKS(10)) != 1) {
             packet_length = 0;
+            bytes_since_yield = 0;
             continue;
         }
+        ++bytes_since_yield;
         if (packet_length == 0) {
             if (value == LINK_PACKET_START) {
                 packet[packet_length++] = value;
             }
-            continue;
+        } else {
+            packet[packet_length++] = value;
+            if (packet_length == 2 && (packet[1] == 0 || packet[1] > LINK_MAX_PAYLOAD)) {
+                packet_length = 0;
+            } else if (packet_length >= 2 && packet_length == 5 + packet[1]) {
+                handle_control_packet(packet, packet_length);
+                packet_length = 0;
+            } else if (packet_length >= sizeof(packet)) {
+                packet_length = 0;
+            }
         }
-        packet[packet_length++] = value;
-        if (packet_length == 2 && (packet[1] == 0 || packet[1] > LINK_MAX_PAYLOAD)) {
-            packet_length = 0;
-        } else if (packet_length >= 2 && packet_length == 5 + packet[1]) {
-            handle_control_packet(packet, packet_length);
-            packet_length = 0;
-        } else if (packet_length >= sizeof(packet)) {
-            packet_length = 0;
+        // A malformed or continuously active UART stream can otherwise take
+        // every scheduling slice because uart_read_bytes() returns at once.
+        // Yield periodically even when the parser is between packet frames;
+        // this keeps the USB-host and idle tasks runnable without adding a
+        // delay to every byte of a valid frame.
+        if (bytes_since_yield >= 32) {
+            bytes_since_yield = 0;
+            vTaskDelay(1);
         }
     }
 }
@@ -878,17 +890,22 @@ static void mouse_uart_task(void *)
 {
     uint32_t last_heartbeat = esp_log_timestamp();
     while (true) {
+        // Keep one scheduler tick between report batches so the USB host and
+        // idle task remain runnable even when reports are already queued.
+        vTaskDelay(pdMS_TO_TICKS(1));
         // Persist only the latest runtime state outside the HID callback.  A
         // flash commit here no longer delays mouse reports or profile binds.
         state_protocol_flush_runtime_persistence();
         state_protocol_flush_events();
         MouseEvent event = {};
         // Prepared profiles use the source macro's 1 ms smoothing cadence.
-        // While firing, do not sleep through ten table steps: wake each tick;
-        // while idle retain the lower-power 10 ms wait for incoming HID data.
-        const TickType_t receive_timeout = profile_runtime_is_streaming()
-            ? pdMS_TO_TICKS(1)
-            : pdMS_TO_TICKS(10);
+        // The explicit scheduler tick above keeps that cadence while the
+        // queue read remains non-blocking for low-latency physical reports.
+        // The task already yields at the top of every iteration.  A blocking
+        // queue receive would add this task to the queue's waiting-list while
+        // the USB host is still bringing up its callbacks; use a non-blocking
+        // read so the report path cannot touch that list during startup.
+        const TickType_t receive_timeout = 0;
         const bool has_physical_event = xQueueReceive(mouse_events, &event, receive_timeout) == pdPASS;
         const int64_t now_us = esp_timer_get_time();
         const bool apex_active = state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A';
@@ -1159,7 +1176,6 @@ extern "C" void app_main(void)
     // Base64/formatting buffers and therefore need more stack than the old
     // motion-only loop; 3 KiB caused an immediate watchdog reboot after the
     // event-channel firmware was flashed, leaving the USB host unpowered.
-    xTaskCreatePinnedToCore(mouse_uart_task, "mouse_uart", 8192, nullptr, 2, nullptr, 0);
     xTaskCreatePinnedToCore(rp_uart_rx_task, "rp_uart_rx", 4096, nullptr, 4, nullptr, 0);
     // Archive/profile responses format base64 buffers on the command task
     // stack.  4 KiB was enough for short status lines but overflowed during
@@ -1189,6 +1205,11 @@ extern "C" void app_main(void)
     };
     ESP_ERROR_CHECK(hid_host_install(&hid_config));
     ESP_LOGI(TAG, "Peripheral Manager Host bridge ready");
+    // Start report processing only after the USB host and its queues are
+    // fully initialized.  This avoids entering the queue spinlock while the
+    // host driver is still completing its startup critical sections.
+    configASSERT(xTaskCreatePinnedToCore(mouse_uart_task, "mouse_uart", 16384,
+                                         nullptr, 2, nullptr, 0) == pdPASS);
 
     while (true) {
         HidEvent event = {};

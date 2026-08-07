@@ -1472,7 +1472,12 @@ void schedule_hot_parameter_commit(const char *key, const char *value)
 void flush_pending_hot_parameter_commits()
 {
     if (!storage_ready || preferences == 0) return;
-    PendingHotCommit pending[PENDING_HOT_COMMIT_DEPTH] = {};
+    // This table contains up to 32 values of 512 bytes each.  Keeping the
+    // snapshot on the worker stack caused the mouse task to overflow as soon
+    // as the event channel started flushing runtime state.  The function is
+    // called by one worker, so a static scratch buffer is sufficient; the
+    // source table is still copied under runtime_persist_mux below.
+    static PendingHotCommit pending[PENDING_HOT_COMMIT_DEPTH] = {};
     portENTER_CRITICAL(&runtime_persist_mux);
     memcpy(pending, pending_hot_commits, sizeof(pending));
     memset(pending_hot_commits, 0, sizeof(pending_hot_commits));
