@@ -638,6 +638,7 @@ impl BusInterface {
                     game.map_or(true, |expected| runtime.game == Some(expected)) &&
                         mode.map_or(true, |expected| runtime.input_mode == Some(expected))
                 }
+                ControllerEvent::ApexRuntime(_) => game.is_none() && mode.is_none(),
                 ControllerEvent::Metadata { game: event_game, input_mode, .. } => {
                     game.map_or(true, |expected| *event_game == Some(expected)) &&
                         mode.map_or(true, |expected| *input_mode == Some(expected))
@@ -930,6 +931,9 @@ impl BusInterface {
                         if runtime.input_mode.is_some() {
                             self.authoritative_input_mode = runtime.input_mode;
                         }
+                    }
+                    ControllerEvent::ApexRuntime(_) => {
+                        self.authoritative_game = Some(GameId::Apex);
                     }
                     ControllerEvent::Metadata { game, input_mode, .. } => {
                         if game.is_some() {

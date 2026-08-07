@@ -2,6 +2,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
 
 use crate::app_state::SavedControlState;
 use crate::controller_events::ControllerEvent;
@@ -185,6 +186,21 @@ pub struct HotParameterChange {
     pub value: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EdgeState {
+    states: BTreeMap<u16, bool>,
+}
+
+impl EdgeState {
+    pub fn transition(&mut self, bind_id: u16, pressed: bool) -> Option<bool> {
+        if self.states.get(&bind_id).copied() == Some(pressed) {
+            return None;
+        }
+        self.states.insert(bind_id, pressed);
+        Some(pressed)
+    }
+}
+
 pub trait ArchiveChangeTarget {
     fn target(self) -> (ProtocolContext, bool);
 }
@@ -230,6 +246,8 @@ pub struct DeviceSyncController {
     revisions: RevisionState,
     pending_export_at: Option<Instant>,
     pending_archive_context: Option<ProtocolContext>,
+    key_edges: EdgeState,
+    pending_key_edges: Vec<(u16, bool)>,
     pending_hot: Vec<HotParameterChange>,
     hot_receiver: Option<Receiver<Result<HotFlushResult, String>>>,
     hot_shadow: std::collections::BTreeMap<String, String>,
@@ -259,6 +277,8 @@ impl DeviceSyncController {
             revisions: RevisionState::new(),
             pending_export_at: None,
             pending_archive_context: None,
+            key_edges: EdgeState::default(),
+            pending_key_edges: Vec::new(),
             pending_hot: Vec::new(),
             hot_receiver: None,
             hot_shadow: std::collections::BTreeMap::new(),
@@ -401,6 +421,21 @@ impl DeviceSyncController {
         self.pending_archive_context
     }
 
+    pub fn send_key_edge(&mut self, bind_id: u16, pressed: bool) {
+        if self.key_edges.transition(bind_id, pressed).is_none() {
+            return;
+        }
+        if let Some(edge) = self.pending_key_edges.iter_mut().find(|edge| edge.0 == bind_id) {
+            edge.1 = pressed;
+        } else {
+            self.pending_key_edges.push((bind_id, pressed));
+        }
+    }
+
+    pub fn pending_key_edge_count(&self) -> usize {
+        self.pending_key_edges.len()
+    }
+
     pub fn archive_needs_upload(&self) -> bool {
         self.revisions.needs_upload()
     }
@@ -488,6 +523,7 @@ impl DeviceSyncController {
         self.cancel_transport();
         self.pending_export_at = None;
         self.pending_archive_context = None;
+        self.pending_key_edges.clear();
         self.pending_hot.clear();
         self.hot_receiver = None;
         self.hot_shadow.clear();

@@ -33,6 +33,22 @@ pub struct ParameterEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApexRuntimeEvent {
+    pub cursor: EventCursor,
+    pub context: ProtocolContext,
+    pub phase: u8,
+    pub jitter: bool,
+    pub armor_armed: bool,
+    pub lmb: bool,
+    pub rmb: bool,
+    pub shift: bool,
+    pub e: bool,
+    pub space: bool,
+    pub w: bool,
+    pub keys_released: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostEvent {
     pub cursor: EventCursor,
     pub ready: bool,
@@ -46,6 +62,7 @@ pub struct HostEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControllerEvent {
     Runtime(RuntimeEvent),
+    ApexRuntime(ApexRuntimeEvent),
     Parameter(ParameterEvent),
     Host(HostEvent),
     Metadata {
@@ -62,6 +79,7 @@ impl ControllerEvent {
     pub fn cursor(&self) -> EventCursor {
         match self {
             Self::Runtime(event) => event.cursor,
+            Self::ApexRuntime(event) => event.cursor,
             Self::Parameter(event) => event.cursor,
             Self::Host(event) => event.cursor,
             Self::Metadata { cursor, .. } | Self::Raw { cursor, .. } => *cursor,
@@ -71,6 +89,7 @@ impl ControllerEvent {
     pub fn context(&self) -> Option<ProtocolContext> {
         match self {
             Self::Runtime(event) => event.context.or_else(|| event.game.map(game_to_context)),
+            Self::ApexRuntime(event) => Some(event.context),
             Self::Parameter(event) => event.context,
             Self::Metadata { context, game, .. } => context.or_else(|| game.map(game_to_context)),
             Self::Host(_) | Self::Raw { .. } => None,
@@ -103,6 +122,23 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
     match kind {
         "runtime" => {
             let active_profile = decode_b64(values.get("active_b64").copied().unwrap_or_default())?;
+            let context = parse_optional_context(values.get("ctx"))?;
+            if context == Some(ProtocolContext::Secondary) && values.contains_key("phase") {
+                return Ok(ControllerEvent::ApexRuntime(ApexRuntimeEvent {
+                    cursor,
+                    context: ProtocolContext::Secondary,
+                    phase: parse_u8_value(values.get("phase"), "phase")?,
+                    jitter: parse_bool(values.get("jitter"), "jitter")?,
+                    armor_armed: parse_bool(values.get("armor_armed"), "armor_armed")?,
+                    lmb: parse_bool(values.get("lmb"), "lmb")?,
+                    rmb: parse_bool(values.get("rmb"), "rmb")?,
+                    shift: parse_bool(values.get("shift"), "shift")?,
+                    e: parse_bool(values.get("e"), "e")?,
+                    space: parse_bool(values.get("space"), "space")?,
+                    w: parse_bool(values.get("w"), "w")?,
+                    keys_released: parse_bool(values.get("keys_released"), "keys_released")?,
+                }));
+            }
             Ok(ControllerEvent::Runtime(RuntimeEvent {
                 cursor,
                 snapshot: values.get("mode").copied() == Some("snapshot"),
@@ -114,7 +150,7 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
                 keyboard_ads: parse_bool(values.get("k_ads"), "k_ads")?,
                 game: parse_optional_game(values.get("game"))?,
                 input_mode: parse_optional_input_mode(values.get("input"))?,
-                context: parse_optional_context(values.get("ctx"))?,
+                context,
             }))
         }
         "param" => {

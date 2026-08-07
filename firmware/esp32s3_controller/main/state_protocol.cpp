@@ -140,6 +140,8 @@ char active_game[8] = "RUST";
 bool input_mode_joystick = false;
 char last_runtime_game[8] = {};
 bool last_runtime_input_mode_joystick = false;
+ApexRuntimeSnapshot last_apex_snapshot = {};
+bool last_apex_snapshot_valid = false;
 
 // These values are deliberately coalesced.  A profile bind can generate a
 // burst of HID reports while the user is testing it; committing each report
@@ -316,6 +318,27 @@ void append_event_line(const char *line, size_t length)
 
 void emit_runtime_event(bool snapshot)
 {
+    if (active_game[0] == 'A') {
+        ApexRuntimeSnapshot apex = last_apex_snapshot;
+        const bool changed = apex_runtime_take_runtime_change(&apex);
+        if (changed) {
+            last_apex_snapshot = apex;
+            last_apex_snapshot_valid = true;
+        }
+        if (!snapshot && !changed) return;
+        if (!last_apex_snapshot_valid) return;
+        const ApexRuntimeSnapshot &current = last_apex_snapshot;
+        char line[EVENT_LINE_MAX] = {};
+        const int written = snprintf(line, sizeof(line),
+            "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s ctx=1 enabled=1 streaming=0 active_b64= crouch=0 k_crouch=0 k_ads=0 phase=%u jitter=%u armor_armed=%u lmb=%u rmb=%u shift=%u e=%u space=%u w=%u keys_released=%u\n",
+            event_boot_id, event_sequence + 1, snapshot ? "snapshot" : "change",
+            current.phase, current.jitter_active ? 1u : 0u, current.armor_armed ? 1u : 0u,
+            current.lmb ? 1u : 0u, current.rmb ? 1u : 0u, current.shift ? 1u : 0u,
+            current.e ? 1u : 0u, current.space ? 1u : 0u, current.w ? 1u : 0u,
+            current.keys_released ? 1u : 0u);
+        if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
+        return;
+    }
     const bool enabled = profile_runtime_macro_enabled();
     const bool streaming = profile_runtime_is_streaming();
     const bool crouching = profile_runtime_is_crouching();

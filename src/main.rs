@@ -2308,6 +2308,15 @@ impl TelebotDashboard {
                     kinematic_total_ticks: None,
                 }, true);
             }
+            ControllerEvent::ApexRuntime(runtime) => {
+                self.active_game = GameId::Apex;
+                self.profile_status = format!(
+                    "Apex controller phase {} · jitter {} · armor {}",
+                    runtime.phase,
+                    if runtime.jitter { "ON" } else { "OFF" },
+                    if runtime.armor_armed { "ARMED" } else { "READY" },
+                );
+            }
             ControllerEvent::Parameter(parameter) => {
                 self.apply_controller_parameter(&parameter.key, &parameter.value);
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
