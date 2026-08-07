@@ -449,25 +449,22 @@ impl TelebotDashboard {
                 (DashboardPage::Firmware, "PROFILE FIRMWARE"),
                 (DashboardPage::Console, "CONSOLE"),
                 (DashboardPage::Settings, "SETTINGS"),
-            ].into_iter().enumerate() {
+                ].into_iter().enumerate() {
                 if index == 0 {
-                    let selected = self.page == DashboardPage::Control;
                     row.allocate_ui_with_layout(
                         Vec2::new(slot_width, 28.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            let arrow_width = 28.0;
+                            let arrow_width = 22.0;
                             let body_width = (slot_width - arrow_width).max(44.0);
-                            let fill = if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE };
+                            // The selector represents the active game even
+                            // while another page is open, so both segments
+                            // use the same active-tab fill.
+                            let fill = Color32::from_rgb(25, 57, 104);
                             let body = ui.add_sized(
                                 [body_width, 28.0],
-                                egui::Button::new(
-                                    RichText::new(self.active_game.as_wire())
-                                        .size(10.0)
-                                        .strong()
-                                        .color(if selected { TEXT } else { MUTED }),
-                                )
+                                egui::Button::new("")
                                 .fill(fill)
                                 .stroke(Stroke::new(1.0, BORDER))
                                 .rounding(Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 }),
@@ -475,7 +472,7 @@ impl TelebotDashboard {
                             if body.clicked() {
                                 self.page = DashboardPage::Control;
                             }
-                            ui.push_id("game_navigation_arrow", |ui| {
+                            let arrow_rect = ui.push_id("game_navigation_arrow", |ui| {
                                 let arrow_response = ui.allocate_ui_with_layout(
                                     Vec2::new(arrow_width, 28.0),
                                     egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
@@ -487,11 +484,17 @@ impl TelebotDashboard {
                                             style.visuals.widgets.inactive.bg_fill = fill;
                                             style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
                                             style.visuals.widgets.inactive.rounding = rounding;
-                                            style.visuals.widgets.hovered.bg_fill = if selected { Color32::from_rgb(32, 74, 133) } else { SURFACE_RAISED };
+                                            style.visuals.widgets.active.bg_fill = fill;
+                                            style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+                                            style.visuals.widgets.active.rounding = rounding;
+                                            style.visuals.widgets.open.bg_fill = fill;
+                                            style.visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+                                            style.visuals.widgets.open.rounding = rounding;
+                                            style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 74, 133);
                                             style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
                                             style.visuals.widgets.hovered.rounding = rounding;
                                             ui.menu_button(
-                                                RichText::new("\u{25BE}").size(11.0).strong().color(if selected { TEXT } else { MUTED }),
+                                                RichText::new("").size(11.0).strong().color(TEXT),
                                                 |ui| {
                                                     ui.set_min_width(92.0);
                                                     for game in supported_games() {
@@ -510,9 +513,34 @@ impl TelebotDashboard {
                                             ).response
                                         })
                                     },
-                                ).inner;
-                                arrow_response.inner.on_hover_text("Choose the active controller context");
-                            });
+                                );
+                                let rect = arrow_response.response.rect;
+                                arrow_response.inner.inner.on_hover_text("Choose the active controller context");
+                                rect
+                            }).inner;
+                            // menu_button paints its own compact widget even
+                            // when the label is empty. Paint the complete
+                            // outer segment afterwards so there is no dark
+                            // inset square and its color exactly matches the
+                            // selected game tab.
+                            let arrow_rounding = Rounding { nw: 0.0, sw: 0.0, ne: 5.0, se: 5.0 };
+                            ui.painter().rect_filled(arrow_rect, arrow_rounding, fill);
+                            ui.painter().rect_stroke(arrow_rect, arrow_rounding, Stroke::new(1.0, BORDER));
+                            ui.painter().text(
+                                arrow_rect.center() + Vec2::new(0.0, 1.0),
+                                egui::Align2::CENTER_CENTER,
+                                "\u{25BE}",
+                                FontId::proportional(11.0),
+                                TEXT,
+                            );
+                            let selector_rect = body.rect.union(arrow_rect);
+                            ui.painter().text(
+                                selector_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                self.active_game.as_wire(),
+                                FontId::proportional(10.0),
+                                TEXT,
+                            );
                         },
                     );
                     continue;
@@ -3298,7 +3326,7 @@ where
     let gap = ui.spacing().item_spacing.x;
     let column_width = ((ui.available_width() - gap).max(0.0)) / 2.0;
     let row_height = if fill_height { ui.available_height().max(0.0) } else { 0.0 };
-    ui.horizontal(|row| {
+    ui.horizontal_top(|row| {
         row.allocate_ui_with_layout(
             Vec2::new(column_width, row_height),
             egui::Layout::top_down(egui::Align::Min),
