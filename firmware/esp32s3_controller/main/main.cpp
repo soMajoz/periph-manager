@@ -5,6 +5,7 @@
 
 #include "state_protocol.hpp"
 #include "profile_runtime.hpp"
+#include "apex_runtime.hpp"
 
 #include <limits.h>
 #include <inttypes.h>
@@ -43,6 +44,8 @@ static constexpr uint8_t MOUSE_EVENT_CONNECTED = 0x02;
 static constexpr uint8_t MOUSE_EVENT_DISCONNECTED = 0x03;
 static constexpr uint8_t MOUSE_EVENT_ERROR = 0x04;
 static constexpr uint8_t MOUSE_EVENT_HEARTBEAT = 0x05;
+static constexpr uint8_t KEYBOARD_PACKET_START = 0xB5;
+static constexpr uint8_t KEYBOARD_PACKET_PAYLOAD_LENGTH = 8;
 static constexpr uint8_t MOUSE_FLAG_REPORT_PROTOCOL = 1u << 1;
 static constexpr uint8_t MOUSE_FLAG_JOYSTICK = 1u << 3;
 static constexpr size_t MOUSE_EVENT_QUEUE_LENGTH = 64;
@@ -163,6 +166,8 @@ static uint8_t active_mouse_addr = 0;
 static uint8_t active_mouse_iface = 0;
 static uint8_t mouse_packet_sequence = 0;
 static uint32_t mouse_events_dropped = 0;
+static uint32_t keyboard_reports = 0;
+static uint8_t keyboard_packet_sequence = 0;
 static uint8_t control_packet_sequence = 0;
 static volatile bool usb_host_ready = false;
 static uint32_t usb_host_event_count = 0;
@@ -466,6 +471,28 @@ static void send_control_frame_with_sequence(uint8_t type, const uint8_t *payloa
     memcpy(&packet[4], payload, payload_length);
     packet[4 + payload_length] = crc8(&packet[1], 3 + payload_length);
     write_rp_uart(packet, 5 + payload_length);
+}
+
+static uint8_t crc8(const uint8_t *data, size_t length);
+
+static void send_keyboard_packet(const uint8_t report[8])
+{
+    if (report == nullptr) return;
+    // Optional output never waits behind a full PM1 response queue. The
+    // response/event workers retain priority and the next report is generated
+    // from the controller-owned state if this packet is dropped.
+    if (rp_responses != nullptr && uxQueueSpacesAvailable(rp_responses) == 0) {
+        ++keyboard_reports;
+        return;
+    }
+    uint8_t packet[12] = {};
+    packet[0] = KEYBOARD_PACKET_START;
+    packet[1] = KEYBOARD_PACKET_PAYLOAD_LENGTH;
+    packet[2] = keyboard_packet_sequence++;
+    memcpy(&packet[3], report, 8);
+    packet[11] = crc8(&packet[1], 10);
+    write_rp_uart(packet, sizeof(packet));
+    ++keyboard_reports;
 }
 
 static bool enqueue_mouse_event(const MouseEvent &event)
@@ -864,14 +891,17 @@ static void mouse_uart_task(void *)
             : pdMS_TO_TICKS(10);
         const bool has_physical_event = xQueueReceive(mouse_events, &event, receive_timeout) == pdPASS;
         const int64_t now_us = esp_timer_get_time();
+        const bool apex_active = state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A';
         uint8_t output_buttons = current_physical_buttons;
-        const bool output_buttons_changed = profile_runtime_take_output_buttons(now_us, &output_buttons);
+        const bool output_buttons_changed = apex_active ? false : profile_runtime_take_output_buttons(now_us, &output_buttons);
         if (has_physical_event && event.type == MOUSE_EVENT_REPORT) {
             event.buttons = output_buttons;
         }
         int16_t macro_x = 0;
         int16_t macro_y = 0;
-        const bool has_macro_event = profile_runtime_take_due(now_us, &macro_x, &macro_y);
+        const bool has_macro_event = apex_active
+            ? apex_runtime_take_mouse_delta(&macro_x, &macro_y)
+            : profile_runtime_take_due(now_us, &macro_x, &macro_y);
         if (has_macro_event && has_physical_event && event.type == MOUSE_EVENT_REPORT) {
             event.x += macro_x;
             event.y += macro_y;
@@ -882,6 +912,12 @@ static void mouse_uart_task(void *)
             send_mouse_packet(event);
         } else if (output_buttons_changed) {
             send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, 0, 0, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL});
+        }
+        if (apex_active) {
+            uint8_t keyboard_report[8] = {};
+            if (apex_runtime_take_keyboard_report(keyboard_report)) {
+                send_keyboard_packet(keyboard_report);
+            }
         }
         const uint32_t now = esp_log_timestamp();
         if (now - last_heartbeat >= MOUSE_HEARTBEAT_MS) {
@@ -946,8 +982,19 @@ static void hid_interface_callback(hid_host_device_handle_t handle,
         return; // Ignore keyboard/vendor reports on a composite HID device.
     }
     current_physical_buttons = mouse_event.buttons;
-    profile_runtime_on_mouse_report(mouse_event.buttons, static_cast<int8_t>(mouse_event.wheel));
+    if (state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A') {
+        apex_runtime_on_mouse_report(mouse_event.buttons, mouse_event.x, mouse_event.y,
+                                     static_cast<int8_t>(mouse_event.wheel));
+    } else {
+        profile_runtime_on_mouse_report(mouse_event.buttons, static_cast<int8_t>(mouse_event.wheel));
+    }
     state_protocol_mark_runtime_changed();
+    if (state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A') {
+        enqueue_mouse_event(mouse_event);
+        ++usb_host_event_count;
+        usb_host_last_event = MOUSE_EVENT_REPORT;
+        return;
+    }
     bool macro_enabled = true;
     if (profile_runtime_take_macro_enabled_change(&macro_enabled)) {
         state_protocol_store_macro_enabled(macro_enabled);
@@ -1104,6 +1151,7 @@ extern "C" void app_main(void)
                  rp_responses != nullptr && rp_event_responses != nullptr && rp_response_acks != nullptr && rp_uart_mutex != nullptr &&
                  desktop_uart_mutex != nullptr);
     state_protocol_start(enqueue_legacy_motion);
+    apex_runtime_reset();
     state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
     state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
     // The mouse task also drains the event journal.  Event frames use bounded

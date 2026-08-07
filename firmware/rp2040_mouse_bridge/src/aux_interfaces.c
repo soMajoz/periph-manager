@@ -50,6 +50,12 @@ bool bridge_take_keyboard_report(uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD]
                        report, CFG_TUD_HID_EP_BUFSIZE_KEYBOARD);
 }
 
+void bridge_flush_keyboard_reports(void)
+{
+    keyboard_read = 0;
+    keyboard_write = 0;
+}
+
 bool bridge_queue_gamepad_report(const uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])
 {
     return queue_report(gamepad_reports, &gamepad_read, &gamepad_write,

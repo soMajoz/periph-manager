@@ -9,6 +9,7 @@ use crate::console_log::{ConsoleKind, ConsoleLog, ConsoleSource};
 use crate::device_state::{archive_identity, DeviceArchive, RestoredState};
 use crate::port_bus::{BusAbortHandle, BusInterface, DeviceCapabilities, SharedBus};
 use crate::profile_firmware::ProfileFirmware;
+use crate::game_context::ProtocolContext;
 
 const DEFAULT_PROFILE_FIRMWARE: &[u8] = include_bytes!("../firmware/profile_packages/rust_universal_modules.pmfw");
 
@@ -184,6 +185,22 @@ pub struct HotParameterChange {
     pub value: String,
 }
 
+pub trait ArchiveChangeTarget {
+    fn target(self) -> (ProtocolContext, bool);
+}
+
+impl ArchiveChangeTarget for bool {
+    fn target(self) -> (ProtocolContext, bool) {
+        (ProtocolContext::Primary, self)
+    }
+}
+
+impl ArchiveChangeTarget for ProtocolContext {
+    fn target(self) -> (ProtocolContext, bool) {
+        (self, true)
+    }
+}
+
 #[derive(Debug)]
 struct HotFlushResult {
     unsent: Vec<HotParameterChange>,
@@ -212,6 +229,7 @@ pub enum DeviceSyncResult {
 pub struct DeviceSyncController {
     revisions: RevisionState,
     pending_export_at: Option<Instant>,
+    pending_archive_context: Option<ProtocolContext>,
     pending_hot: Vec<HotParameterChange>,
     hot_receiver: Option<Receiver<Result<HotFlushResult, String>>>,
     hot_shadow: std::collections::BTreeMap<String, String>,
@@ -240,6 +258,7 @@ impl DeviceSyncController {
         Self {
             revisions: RevisionState::new(),
             pending_export_at: None,
+            pending_archive_context: None,
             pending_hot: Vec::new(),
             hot_receiver: None,
             hot_shadow: std::collections::BTreeMap::new(),
@@ -310,8 +329,10 @@ impl DeviceSyncController {
         }
     }
 
-    pub fn mark_archive_changed(&mut self, connected: bool) {
+    pub fn mark_archive_changed<T: ArchiveChangeTarget>(&mut self, target: T) {
+        let (context, connected) = target.target();
         self.revisions.mark_changed();
+        self.pending_archive_context = Some(context);
         if connected {
             self.pending_export_at = Some(Instant::now() + EXPORT_DEBOUNCE);
             if !self.running {
@@ -329,7 +350,17 @@ impl DeviceSyncController {
         self.mark_archive_changed(connected);
     }
 
-    pub fn queue_hot_parameter(&mut self, key: impl Into<String>, value: impl Into<String>, connected: bool) {
+    pub fn queue_hot_parameter(&mut self, context: ProtocolContext, field_id: u16, value: impl Into<String>) {
+        self.queue_hot_parameter_for_key(context, format!("c{}.f{:02}", context.wire_id(), field_id), value, true);
+    }
+
+    pub fn queue_hot_parameter_for_key(
+        &mut self,
+        _context: ProtocolContext,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        connected: bool,
+    ) {
         let change = HotParameterChange { key: key.into(), value: value.into() };
         if change.key.is_empty() {
             return;
@@ -360,6 +391,14 @@ impl DeviceSyncController {
 
     pub fn pending_hot_parameters(&self) -> &[HotParameterChange] {
         &self.pending_hot
+    }
+
+    pub fn pending_hot_parameter_count(&self) -> usize {
+        self.pending_hot.len()
+    }
+
+    pub fn pending_archive_context(&self) -> Option<ProtocolContext> {
+        self.pending_archive_context
     }
 
     pub fn archive_needs_upload(&self) -> bool {
@@ -448,6 +487,7 @@ impl DeviceSyncController {
         self.operation_cancel.store(true, Ordering::Release);
         self.cancel_transport();
         self.pending_export_at = None;
+        self.pending_archive_context = None;
         self.pending_hot.clear();
         self.hot_receiver = None;
         self.hot_shadow.clear();
@@ -724,6 +764,7 @@ impl DeviceSyncController {
                         .collect(),
                 );
                 self.revisions.reset_to_device();
+                self.pending_archive_context = None;
                 self.status = "DEVICE STATE · RESTORED FROM CONTROLLER".to_string();
                 *self.progress.lock() = SyncProgress::phase(SyncStage::Restored, "Controller state restored");
                 self.success_visible_until = Some(Instant::now() + SUCCESS_DISPLAY_DURATION);
@@ -736,6 +777,9 @@ impl DeviceSyncController {
                 firmware: _,
             } => {
                 self.revisions.complete_upload(*revision);
+                if !self.revisions.needs_upload() {
+                    self.pending_archive_context = None;
+                }
                 self.status = format!(
                     "DEVICE STATE · {} {} B / {} B FREE",
                     if *initial { "INITIALIZED" } else { "SAVED" },
@@ -884,6 +928,7 @@ impl DeviceSyncController {
 #[cfg(test)]
 mod tests {
     use crate::app_state::{ControlSettings, SavedControlState, WeaponSettings};
+    use crate::game_context::ProtocolContext;
     use crate::device_sync::{choose_connection_action, controller_profile_firmware, hot_parameters_for_control_state, ConnectionAction, RevisionState, SyncProgress, SyncStage};
     use crate::port_bus::DeviceCapabilities;
     use std::collections::BTreeMap;
@@ -915,10 +960,10 @@ mod tests {
     #[test]
     fn hot_parameter_queue_coalesces_by_key_without_marking_archive_dirty() {
         let mut controller = super::DeviceSyncController::new();
-        controller.queue_hot_parameter("crouch_enabled", "1", true);
-        controller.queue_hot_parameter("sensitivity", "1.0", true);
-        controller.queue_hot_parameter("crouch_enabled", "0", true);
-        controller.queue_hot_parameter("crouch_enabled", "0", true);
+        controller.queue_hot_parameter_for_key(ProtocolContext::Primary, "crouch_enabled", "1", true);
+        controller.queue_hot_parameter_for_key(ProtocolContext::Primary, "sensitivity", "1.0", true);
+        controller.queue_hot_parameter_for_key(ProtocolContext::Primary, "crouch_enabled", "0", true);
+        controller.queue_hot_parameter_for_key(ProtocolContext::Primary, "crouch_enabled", "0", true);
 
         assert_eq!(controller.pending_hot_parameters(), &[
             super::HotParameterChange { key: "crouch_enabled".to_string(), value: "0".to_string() },
@@ -933,7 +978,7 @@ mod tests {
         controller.seed_hot_parameters(&std::collections::BTreeMap::from([
             ("hipfire_en".to_string(), "0".to_string()),
         ]));
-        controller.queue_hot_parameter("hipfire_en", "0", true);
+        controller.queue_hot_parameter_for_key(ProtocolContext::Primary, "hipfire_en", "0", true);
         assert!(controller.pending_hot_parameters().is_empty());
     }
 
@@ -1070,7 +1115,7 @@ mod tests {
     fn pending_hot_parameter_prevents_a_full_archive_worker_from_starting() {
         let mut controller = super::DeviceSyncController::new();
         controller.mark_archive_changed(true);
-        controller.queue_hot_parameter("sensitivity", "1.25", true);
+        controller.queue_hot_parameter_for_key(ProtocolContext::Primary, "sensitivity", "1.25", true);
         controller.pending_export_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         let bus = Arc::new(parking_lot::Mutex::new(crate::port_bus::BusInterface::create_instance()));
 

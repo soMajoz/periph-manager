@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use event_dispatcher::EventDispatcher;
 use controller_events::ControllerEvent;
-use game_context::{supported_games, GameId, InputMode};
+use game_context::{supported_games, GameId, InputMode, ProtocolContext};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
 use device_state::RestoredState;
@@ -1392,7 +1392,12 @@ impl TelebotDashboard {
         self.saved_control.sanitize();
         self.synchronize_control_runtime();
         for (key, value) in hot_parameters_for_control_state(&self.saved_control) {
-            self.device_sync.queue_hot_parameter(key, value, self.connected);
+            self.device_sync.queue_hot_parameter_for_key(
+                if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
+                key,
+                value,
+                self.connected,
+            );
         }
     }
 

@@ -4,6 +4,7 @@ pub mod app_state;
 pub mod controller_events;
 pub mod console_log;
 pub mod device_state;
+pub mod device_sync;
 pub mod game_context;
 pub mod kinematic;
 pub mod macro_vault;

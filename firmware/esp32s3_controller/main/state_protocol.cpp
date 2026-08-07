@@ -4,6 +4,7 @@
 
 #include "state_protocol.hpp"
 #include "profile_runtime.hpp"
+#include "apex_runtime.hpp"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -56,6 +57,7 @@ constexpr size_t HOT_PARAMETER_CACHE_VALUE_MAX = 128;
 constexpr size_t EVENT_RING_DEPTH = 32;
 constexpr size_t EVENT_LINE_MAX = 1024;
 constexpr uint32_t EVENT_RETRY_MS = 200;
+constexpr size_t PENDING_HOT_COMMIT_DEPTH = 32;
 
 const char *const PARAM_KEYS[] = {
     "sensitivity", "ads_sensitivity", "fov", "crouch_enabled", "crouch_bind",
@@ -148,6 +150,14 @@ bool pending_macro_enabled_valid = false;
 bool pending_macro_enabled = true;
 bool pending_active_profile_valid = false;
 char pending_active_profile[64] = {};
+struct PendingHotCommit {
+    bool valid = false;
+    char key[PARAM_KEY_MAX_LEN + 1] = {};
+    char value[PARAM_VALUE_MAX_LEN + 1] = {};
+};
+PendingHotCommit pending_hot_commits[PENDING_HOT_COMMIT_DEPTH] = {};
+void schedule_hot_parameter_commit(const char *key, const char *value);
+void flush_pending_hot_parameter_commits();
 HotParameterCacheEntry hot_parameter_cache[HOT_PARAMETER_CACHE_CAPACITY] = {};
 char hot_parameter_cache_game[8] = {};
 portMUX_TYPE profile_reload_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -1386,6 +1396,47 @@ bool decode_neutral_parameter_key(const char *wire_key, uint8_t &context, uint16
     return true;
 }
 
+void schedule_hot_parameter_commit(const char *key, const char *value)
+{
+    // The deferred worker eventually performs hot_parameter_set_string(key, value)
+    // after the command and HID paths have returned to their normal cadence.
+    if (key == nullptr || value == nullptr) return;
+    portENTER_CRITICAL(&runtime_persist_mux);
+    PendingHotCommit *slot = nullptr;
+    for (auto &candidate : pending_hot_commits) {
+        if (candidate.valid && strcmp(candidate.key, key) == 0) {
+            slot = &candidate;
+            break;
+        }
+        if (slot == nullptr && !candidate.valid) slot = &candidate;
+    }
+    if (slot != nullptr) {
+        slot->valid = true;
+        strncpy(slot->key, key, sizeof(slot->key) - 1);
+        slot->key[sizeof(slot->key) - 1] = '\0';
+        strncpy(slot->value, value, sizeof(slot->value) - 1);
+        slot->value[sizeof(slot->value) - 1] = '\0';
+    }
+    portEXIT_CRITICAL(&runtime_persist_mux);
+}
+
+void flush_pending_hot_parameter_commits()
+{
+    if (!storage_ready || preferences == 0) return;
+    PendingHotCommit pending[PENDING_HOT_COMMIT_DEPTH] = {};
+    portENTER_CRITICAL(&runtime_persist_mux);
+    memcpy(pending, pending_hot_commits, sizeof(pending));
+    memset(pending_hot_commits, 0, sizeof(pending_hot_commits));
+    portEXIT_CRITICAL(&runtime_persist_mux);
+    for (const auto &entry : pending) {
+        if (entry.valid) {
+            if (hot_parameter_set_string(entry.key, entry.value) != ESP_OK) {
+                schedule_hot_parameter_commit(entry.key, entry.value);
+            }
+        }
+    }
+}
+
 void set_hot_param(char *payload)
 {
     skip_spaces(payload);
@@ -1432,10 +1483,8 @@ void set_hot_param(char *payload)
         protocol_print("PM1 PARAM_OK %s\n", wire_key);
         return;
     }
-    if (hot_parameter_set_string(key, value) != ESP_OK) {
-        send_error("WRITE", "cannot store parameter");
-        return;
-    }
+    hot_parameter_cache_store(active_hot_parameter_game(), key, value);
+    schedule_hot_parameter_commit(key, value);
     profile_runtime_apply_parameter(key, value);
     state_protocol_mark_parameter_changed(wire_key, value);
     state_protocol_mark_runtime_changed();
@@ -1533,6 +1582,7 @@ bool apply_context_value(const char *key, char *value)
         }
         strncpy(active_game, selected_game, sizeof(active_game) - 1);
         active_game[sizeof(active_game) - 1] = '\0';
+        apex_runtime_reset();
         schedule_profile_reload();
         state_protocol_mark_metadata_changed("context");
         protocol_print("PM1 PARAM_OK ctx %s\n", value);
@@ -1558,6 +1608,7 @@ bool apply_context_value(const char *key, char *value)
         }
         strncpy(active_game, value, sizeof(active_game) - 1);
         active_game[sizeof(active_game) - 1] = '\0';
+        apex_runtime_reset();
         schedule_profile_reload();
         state_protocol_mark_metadata_changed("game");
         protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
@@ -1611,7 +1662,14 @@ void apply_keyboard_event(char *payload)
     skip_spaces(state);
     skip_spaces(payload);
     if (*payload == '\0' || (*state != '0' && *state != '1')) return;
-    profile_runtime_on_keyboard_binding(payload, *state == '1');
+    if (active_game_is_apex()) {
+        char *end = nullptr;
+        const unsigned long bind_id = strtoul(payload, &end, 10);
+        if (end == payload || *end != '\0' || bind_id > UINT16_MAX) return;
+        apex_runtime_on_keyboard_binding(static_cast<uint16_t>(bind_id), *state == '1');
+    } else {
+        profile_runtime_on_keyboard_binding(payload, *state == '1');
+    }
     state_protocol_mark_runtime_changed();
 }
 
@@ -1807,6 +1865,9 @@ void state_protocol_store_active_profile(const char *profile)
 
 void state_protocol_flush_runtime_persistence()
 {
+    // Hot field writes are coalesced by key and committed from the low-priority
+    // mouse task.  PM1 command handling only updates the RAM cache.
+    flush_pending_hot_parameter_commits();
     bool macro_valid = false;
     bool macro_value = true;
     bool profile_valid = false;

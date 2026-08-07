@@ -33,6 +33,9 @@ enum {
     MOUSE_PACKET_START = 0xA5,
     MOUSE_PACKET_PAYLOAD_LENGTH = 10,
     MOUSE_PACKET_SIZE = 13,
+    KEYBOARD_PACKET_START = 0xB5,
+    KEYBOARD_PACKET_PAYLOAD_LENGTH = 8,
+    KEYBOARD_PACKET_SIZE = 12,
     LINK_PACKET_START = 0x5A,
     LINK_MAX_PAYLOAD = 63,
     LINK_MAX_PACKET = 5 + LINK_MAX_PAYLOAD,
@@ -109,6 +112,7 @@ static bool reset_ack_pending;
 static bool mi01_resync_required;
 static bool mi01_resync_marker_queued;
 static bool keyboard_idle_sent;
+static uint8_t keyboard_packet_sequence;
 
 static pm1_ring_buffer_t mi01_rx_ring;
 static pm1_ring_buffer_t mi01_tx_ring;
@@ -284,6 +288,8 @@ static void reset_feature_state(void)
     mi01_resync_required = false;
     mi01_resync_marker_queued = false;
     clear_mouse_output_state();
+    bridge_flush_keyboard_reports();
+    keyboard_idle_sent = false;
 }
 
 static void send_control_frame(uint8_t type, const uint8_t *payload, size_t payload_length)
@@ -390,6 +396,15 @@ static void process_mouse_packet(const uint8_t *packet)
     }
 }
 
+static void process_keyboard_packet(const uint8_t *packet)
+{
+    if (packet[1] != KEYBOARD_PACKET_PAYLOAD_LENGTH || crc8(&packet[1], 10) != packet[11]) {
+        ++malformed_packets;
+        return;
+    }
+    (void)bridge_queue_keyboard_report(&packet[3]);
+}
+
 static void process_control_packet(const uint8_t *packet, size_t length)
 {
     if (length < 6 || packet[1] == 0 || packet[1] > LINK_MAX_PAYLOAD ||
@@ -484,7 +499,7 @@ static void receive_uart(void)
         }
         last_rx_time_ms = now;
         if (input_length == 0) {
-            if (value == MOUSE_PACKET_START || value == LINK_PACKET_START) {
+            if (value == MOUSE_PACKET_START || value == KEYBOARD_PACKET_START || value == LINK_PACKET_START) {
                 input_packet[input_length++] = value;
                 input_expected_length = 0;
             }
@@ -498,6 +513,12 @@ static void receive_uart(void)
                     continue;
                 }
                 input_expected_length = MOUSE_PACKET_SIZE;
+            } else if (input_packet[0] == KEYBOARD_PACKET_START) {
+                if (input_packet[1] != KEYBOARD_PACKET_PAYLOAD_LENGTH) {
+                    input_length = 0;
+                    continue;
+                }
+                input_expected_length = KEYBOARD_PACKET_SIZE;
             } else if (input_packet[1] == 0 || input_packet[1] > LINK_MAX_PAYLOAD) {
                 input_length = 0;
                 continue;
@@ -508,6 +529,8 @@ static void receive_uart(void)
         if (input_expected_length != 0 && input_length == input_expected_length) {
             if (input_packet[0] == MOUSE_PACKET_START) {
                 process_mouse_packet(input_packet);
+            } else if (input_packet[0] == KEYBOARD_PACKET_START) {
+                process_keyboard_packet(input_packet);
             } else {
                 process_control_packet(input_packet, input_length);
             }
@@ -675,9 +698,15 @@ static void process_mi01_transport(void)
 static void flush_optional_hid_output(void)
 {
     uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD] = {0};
-    if (!keyboard_idle_sent && tud_hid_n_ready(ITF_NUM_KEYBOARD) &&
-        tud_hid_n_report(ITF_NUM_KEYBOARD, 0, report, sizeof(report))) {
-        keyboard_idle_sent = true;
+    if (tud_hid_n_ready(ITF_NUM_KEYBOARD)) {
+        if (bridge_take_keyboard_report(report)) {
+            if (tud_hid_n_report(ITF_NUM_KEYBOARD, 0, report, sizeof(report))) {
+                keyboard_idle_sent = false;
+            }
+        } else if (!keyboard_idle_sent &&
+                   tud_hid_n_report(ITF_NUM_KEYBOARD, 0, report, sizeof(report))) {
+            keyboard_idle_sent = true;
+        }
     }
 
     if (tud_hid_n_ready(ITF_NUM_GAMEPAD)) {
