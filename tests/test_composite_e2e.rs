@@ -1,0 +1,28 @@
+#[test]
+fn composite_artifacts_keep_pm1_and_add_optional_input_interfaces() {
+    let descriptor = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/usb_descriptors.c")
+        .expect("descriptor source");
+    assert!(descriptor.contains("TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_VENDOR"));
+    assert!(descriptor.contains("TUD_HID_DESCRIPTOR(ITF_NUM_KEYBOARD"));
+    assert!(descriptor.contains("TUD_HID_DESCRIPTOR(ITF_NUM_GAMEPAD"));
+
+    let bridge = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c")
+        .expect("bridge source");
+    assert!(bridge.contains("MOUSE_FLAG_JOYSTICK"));
+    assert!(bridge.contains("ITF_NUM_GAMEPAD"));
+
+    let controller = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
+        .expect("controller source");
+    assert!(controller.contains("strcmp(key, \"ACTIVE_GAME\")"));
+    assert!(controller.contains("strcmp(key, \"INPUT_MODE\")"));
+    assert!(controller.contains("active_apex"));
+    assert!(controller.contains("active_rust"));
+}
+
+#[test]
+fn hidden_channel_selector_still_targets_only_pm1_vendor_usage() {
+    let source = std::fs::read_to_string("src/port_bus.rs").expect("desktop transport source");
+    assert!(source.contains("device.usage_page() == 0xFF00"));
+    assert!(source.contains("device.usage() == 0x0002"));
+    assert!(source.contains("is_target_rp2040_bridge"));
+}
