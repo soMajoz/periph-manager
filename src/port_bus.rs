@@ -551,6 +551,9 @@ impl BusInterface {
     }
 
     pub fn set_active_game(&mut self, game: GameId) -> Result<(), String> {
+        if self.authoritative_game == Some(game) {
+            return Ok(());
+        }
         let expected = format!("PM1 PARAM_OK active_game {}", game.as_wire());
         let response = self.request_line_matching(&format!("SET ACTIVE_GAME {}", game.as_wire()), |line| {
             line == expected || line.starts_with("PM1 ERROR")
@@ -562,6 +565,9 @@ impl BusInterface {
     }
 
     pub fn set_input_mode(&mut self, mode: InputMode) -> Result<(), String> {
+        if self.authoritative_input_mode == Some(mode) {
+            return Ok(());
+        }
         let expected = format!("PM1 PARAM_OK input_mode {}", mode.as_wire());
         let response = self.request_line_matching(&format!("SET INPUT_MODE {}", mode.as_wire()), |line| {
             line == expected || line.starts_with("PM1 ERROR")

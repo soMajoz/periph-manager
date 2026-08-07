@@ -558,10 +558,11 @@ void migrate_legacy_rust_storage()
     const char **rust_sets[4] = {rust_archive_keys, rust_archive_b_keys, rust_firmware_keys, rust_firmware_b_keys};
     for (size_t set = 0; set < 4; ++set) {
         for (size_t index = 0; index < 3; ++index) {
-            uint32_t number = 0;
-            if (nvs_get_u32(preferences, legacy_sets[set][index], &number) == ESP_OK &&
-                nvs_get_u32(preferences, rust_sets[set][index], &number) != ESP_OK) {
-                if (nvs_set_u32(preferences, rust_sets[set][index], number) == ESP_OK) changed = true;
+            uint32_t legacy_value = 0;
+            uint32_t rust_value = 0;
+            if (nvs_get_u32(preferences, legacy_sets[set][index], &legacy_value) == ESP_OK &&
+                nvs_get_u32(preferences, rust_sets[set][index], &rust_value) != ESP_OK) {
+                if (nvs_set_u32(preferences, rust_sets[set][index], legacy_value) == ESP_OK) changed = true;
             }
         }
     }
