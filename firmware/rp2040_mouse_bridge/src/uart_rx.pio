@@ -1,0 +1,11 @@
+.program uart_rx
+
+; 8-N-1 asynchronous receiver. The state machine runs at 8 clocks/bit.
+; GP0 is the RX pin for the user's fixed wiring.
+.wrap_target
+    wait 0 pin 0
+    set x, 7 [10]
+bitloop:
+    in pins, 1
+    jmp x-- bitloop [6]
+.wrap

@@ -1,5 +1,5 @@
 // tests/test_buffer_normalization.rs
-use periph_manager::buffer_norm::{normalize_hid_read, is_target_rp2040_bridge};
+use periph_manager::buffer_norm::{is_target_rp2040_bridge, normalize_hid_read};
 
 #[test]
 fn test_normalize_hid_read_8_bytes_mouse() {
@@ -86,11 +86,12 @@ fn test_no_touch_serial_selector() {
     assert_eq!(is_target_rp2040_bridge(Some("157832713332")), false);
     assert_eq!(is_target_rp2040_bridge(Some("157832000000")), false);
     assert_eq!(is_target_rp2040_bridge(Some("157832999932")), false);
-    // Valid 12-char RP2040 bridge serial number ending in 4B
+    // The generated serial is normally 12 characters, but the host must not
+    // whitelist its prefix or the board-specific middle digits.
     assert_eq!(is_target_rp2040_bridge(Some("157832AA4E4B")), true);
     assert_eq!(is_target_rp2040_bridge(Some("15783200004B")), true);
-    // Short / malformed string or legacy Corsair pattern
-    assert_eq!(is_target_rp2040_bridge(Some("1578324B")), false);
-    assert_eq!(is_target_rp2040_bridge(Some("1302200CAA3E5303284728A6AA9C1A4B")), false);
+    // No marker, wrong length, or legacy serial remains rejected.
+    assert_eq!(is_target_rp2040_bridge(Some("4B")), false);
+    assert_eq!(is_target_rp2040_bridge(Some("1302200CAA9C1A4B")), false);
     assert_eq!(is_target_rp2040_bridge(None), false);
 }

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
+use crate::kinematic::kinematic_position;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HumanizeMode {
@@ -131,9 +132,11 @@ impl ProfileEngine {
         let fire_rate_multiplier = (if options.muzzle_boost && availability.muzzle_boost { 0.9 } else { 1.0 })
             * (if options.burst { 0.70 } else { 1.0 })
             * (if options.gas { 1.20 } else { 1.0 });
-        let action_ms = (profile.attack_ms * fire_rate_multiplier).round().max(1.0) as u64;
-        let pause_ms = ((profile.shot_period_ms * fire_rate_multiplier).round().max(1.0) as u64)
-            .saturating_sub(action_ms);
+        // Interpolate the displacement to the next shot over the complete
+        // fire period. Keeping the path active during the former pause makes
+        // the table a continuous trajectory while preserving the exact
+        // endpoint at every shot boundary.
+        let segment_ms = (profile.shot_period_ms * fire_rate_multiplier).round().max(1.0) as u64;
         let standing_multiplier = if options.crouch { 1.0 } else { 1.98 };
         let mut residual_x = 0.0;
         let mut residual_y = 0.0;
@@ -146,23 +149,31 @@ impl ProfileEngine {
             let total_y = target_y.round() as i32;
             residual_x = target_x - total_x as f32;
             residual_y = target_y - total_y as f32;
-            let parts = (action_ms / options.smooth_step_ms.max(1)).max(1);
-            let base_delay = action_ms / parts;
+            let step_ms = options.smooth_step_ms.max(1);
+            let parts = ((segment_ms + step_ms - 1) / step_ms).max(1);
+            let base_delay = segment_ms / parts;
             let mut sent_x = 0;
             let mut sent_y = 0;
             for part in 1..=parts {
-                let damping = 1.0 - (part as f32 / parts as f32);
-                let mut intended_x = ((total_x as f32) * part as f32 / parts as f32).round() as i32;
-                let mut intended_y = ((total_y as f32) * part as f32 / parts as f32).round() as i32;
-                if options.humanize != HumanizeMode::Off && part < parts {
-                    let amp_scale = if options.humanize == HumanizeMode::Basic { 0.35 } else { 0.75 } * options.humanize_strength;
-                    let elapsed_ms = bullet as f32 * action_ms as f32 + part as f32 * options.smooth_step_ms as f32;
-                    let tremor_x = (elapsed_ms * 0.06283).sin() * amp_scale * damping;
-                    let tremor_y = (elapsed_ms * 0.06283 + 1.5708).cos() * amp_scale * damping;
-                    intended_x = (intended_x as f32 + tremor_x).round() as i32;
-                    intended_y = (intended_y as f32 + tremor_y).round() as i32;
-                }
-                let delay_ms = base_delay + if part == parts { action_ms % parts + pause_ms } else { 0 };
+                let progress = part as f32 / parts as f32;
+                // Keep the phase tied to the generated step timing. The
+                // controller runs the same curve at a 1 ms cadence; the
+                // desktop preview may group those ticks into larger steps.
+                let elapsed_ms = bullet as f32 * segment_ms as f32
+                    + part as f32 * segment_ms as f32 / parts as f32;
+                let (intended_x, intended_y) = kinematic_position(
+                    total_x as f32,
+                    total_y as f32,
+                    progress,
+                    options.humanize_strength,
+                    options.humanize != HumanizeMode::Off,
+                    bullet as u32,
+                    elapsed_ms,
+                );
+                let intended_x = intended_x.round() as i32;
+                let intended_y = intended_y.round() as i32;
+                let remainder = segment_ms % parts;
+                let delay_ms = base_delay + u64::from(part <= remainder);
                 output.push(MacroStep { dx: intended_x - sent_x, dy: intended_y - sent_y, delay_ms });
                 sent_x = intended_x;
                 sent_y = intended_y;
@@ -277,6 +288,85 @@ mod tests {
         let first = engine.calculate_pattern("AK47", &options).expect("AK47 pattern");
         let second = engine.calculate_pattern("AK47", &options).expect("AK47 pattern");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn extended_kinematics_preserves_shot_endpoints() {
+        let engine = engine();
+        let baseline = engine
+            .calculate_pattern("AK47", &ProfileOptions::default())
+            .expect("linear AK47 pattern");
+        let extended = engine
+            .calculate_pattern(
+                "AK47",
+                &ProfileOptions {
+                    humanize: HumanizeMode::Advanced,
+                    humanize_strength: 2.0,
+                    ..ProfileOptions::default()
+                },
+            )
+            .expect("kinematic AK47 pattern");
+
+        assert_eq!(extended.len(), baseline.len());
+        for (kinematic, linear) in extended.iter().zip(&baseline) {
+            assert_eq!(kinematic.delay_ms, linear.delay_ms);
+        }
+        assert_eq!(
+            extended.iter().map(|step| step.dx).sum::<i32>(),
+            baseline.iter().map(|step| step.dx).sum::<i32>()
+        );
+        assert_eq!(
+            extended.iter().map(|step| step.dy).sum::<i32>(),
+            baseline.iter().map(|step| step.dy).sum::<i32>()
+        );
+        let segment_ms = engine
+            .profile("AK47")
+            .expect("AK47 profile")
+            .shot_period_ms
+            .round()
+            .max(1.0) as usize;
+        let step_ms = ProfileOptions::default().smooth_step_ms.max(1) as usize;
+        let parts = ((segment_ms + step_ms - 1) / step_ms).max(1);
+        for (kinematic_shot, linear_shot) in extended.chunks(parts).zip(baseline.chunks(parts)) {
+            assert_eq!(
+                kinematic_shot.iter().map(|step| step.dx).sum::<i32>(),
+                linear_shot.iter().map(|step| step.dx).sum::<i32>()
+            );
+            assert_eq!(
+                kinematic_shot.iter().map(|step| step.dy).sum::<i32>(),
+                linear_shot.iter().map(|step| step.dy).sum::<i32>()
+            );
+        }
+        assert!(extended
+            .iter()
+            .zip(&baseline)
+            .any(|(kinematic, linear)| kinematic.dx != linear.dx || kinematic.dy != linear.dy));
+    }
+
+    #[test]
+    fn trajectory_has_no_inter_segment_pause() {
+        let engine = engine();
+        let options = ProfileOptions::default();
+        let pattern = engine
+            .calculate_pattern("AK47", &options)
+            .expect("AK47 pattern");
+
+        let largest_delay = pattern.iter().map(|step| step.delay_ms).max().unwrap_or(0);
+        assert!(
+            largest_delay <= options.smooth_step_ms + 1,
+            "trajectory contains a pause of {largest_delay} ms between movement segments"
+        );
+        let segment_ms = engine
+            .profile("AK47")
+            .expect("AK47 profile")
+            .shot_period_ms
+            .round()
+            .max(1.0) as u64;
+        let step_ms = options.smooth_step_ms.max(1);
+        let parts = ((segment_ms + step_ms - 1) / step_ms).max(1) as usize;
+        for segment in pattern.chunks(parts) {
+            assert_eq!(segment.iter().map(|step| step.delay_ms).sum::<u64>(), segment_ms);
+        }
     }
 
     #[test]

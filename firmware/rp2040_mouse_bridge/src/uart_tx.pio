@@ -1,0 +1,13 @@
+.program uart_tx
+
+; 8-N-1 asynchronous transmitter. Each FIFO word is encoded as:
+; bit 0 = start, bits 1..8 = data LSB first, bit 9 = stop.
+; GP1 is the TX pin for the user's fixed wiring.
+.wrap_target
+    set pins, 1
+    pull block
+    set x, 9
+bitloop:
+    out pins, 1
+    jmp x-- bitloop [6]
+.wrap

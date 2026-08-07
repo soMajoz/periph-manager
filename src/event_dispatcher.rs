@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use windows::core::w;
@@ -25,20 +25,20 @@ use crate::port_bus::SharedBus;
 static CYCLE_HELD: AtomicBool = AtomicBool::new(false);
 static MACRO_EXECUTION_ENABLED: AtomicBool = AtomicBool::new(true);
 static PROFILE_BINDINGS: Lazy<Mutex<BTreeMap<String, String>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
-static ACTIVATED_PROFILE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
-static PROFILE_CATALOG: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
-static CURRENT_PROFILE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 static CAPTURED_BIND: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 static CAPTURING_BIND: AtomicBool = AtomicBool::new(false);
 static RUNTIME_CONTROLS: Lazy<Mutex<RuntimeControls>> = Lazy::new(|| Mutex::new(RuntimeControls::default()));
+static KEYBOARD_BIND_STATES: Lazy<Mutex<BTreeMap<String, bool>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 static RAW_MOUSE_BUTTON_STATES: Lazy<Mutex<BTreeMap<usize, u32>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 static HID_BUTTON_STATES: Lazy<Mutex<BTreeMap<usize, BTreeSet<String>>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 static HID_PREPARSED_DATA: Lazy<Mutex<BTreeMap<usize, Vec<u8>>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 
-static GLOBAL_BUS: OnceLock<SharedBus> = OnceLock::new();
+static KEYBOARD_FORWARDER: OnceLock<Arc<KeyboardForwarder>> = OnceLock::new();
 
 #[derive(Clone)]
 struct RuntimeControls {
+    crouch_bind: String,
+    ads_bind: String,
     cycle_bind: String,
     macro_toggle_bind: String,
 }
@@ -46,8 +46,48 @@ struct RuntimeControls {
 impl Default for RuntimeControls {
     fn default() -> Self {
         Self {
+            crouch_bind: "Left Ctrl".to_string(),
+            ads_bind: "Mouse Right".to_string(),
             cycle_bind: "Left Alt".to_string(),
             macro_toggle_bind: "Unbound".to_string(),
+        }
+    }
+}
+
+struct KeyboardForwarder {
+    pending: Mutex<VecDeque<(String, bool)>>,
+    wake: parking_lot::Condvar,
+    bus: SharedBus,
+}
+
+impl KeyboardForwarder {
+    fn new(bus: SharedBus) -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            wake: parking_lot::Condvar::new(),
+            bus,
+        }
+    }
+
+    fn enqueue(&self, bind: &str, pressed: bool) {
+        self.pending.lock().push_back((bind.to_string(), pressed));
+        self.wake.notify_one();
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let pending = {
+                let mut pending = self.pending.lock();
+                while pending.is_empty() {
+                    self.wake.wait(&mut pending);
+                }
+                std::mem::take(&mut *pending)
+            };
+
+            for (bind, pressed) in pending {
+                let payload = format!("K {bind} {}", if pressed { 1 } else { 0 });
+                let _ = self.bus.lock().transmit_packet(&payload);
+            }
         }
     }
 }
@@ -56,7 +96,9 @@ pub struct EventDispatcher;
 
 impl EventDispatcher {
     pub fn launch_engine(_state: crate::vector_profiles::SharedState, bus: SharedBus) {
-        let _ = GLOBAL_BUS.set(bus);
+        let forwarder = Arc::new(KeyboardForwarder::new(bus));
+        let _ = KEYBOARD_FORWARDER.set(forwarder.clone());
+        thread::spawn(move || forwarder.run());
 
         thread::spawn(|| {
             unsafe {
@@ -74,14 +116,11 @@ impl EventDispatcher {
 
     pub fn synchronize_runtime_controls(control: &ControlSettings) {
         *RUNTIME_CONTROLS.lock() = RuntimeControls {
+            crouch_bind: control.crouch_bind.clone(),
+            ads_bind: control.ads_bind.clone(),
             cycle_bind: control.profile_cycle_bind.clone(),
             macro_toggle_bind: control.macro_toggle_bind.clone(),
         };
-    }
-
-    pub fn synchronize_profile_catalog(profiles: Vec<String>, active_profile: Option<String>) {
-        *PROFILE_CATALOG.lock() = profiles;
-        *CURRENT_PROFILE.lock() = active_profile;
     }
 
     pub fn begin_bind_capture() {
@@ -102,10 +141,6 @@ impl EventDispatcher {
 
     pub fn take_captured_bind() -> Option<String> {
         CAPTURED_BIND.lock().take()
-    }
-
-    pub fn take_activated_profile() -> Option<String> {
-        ACTIVATED_PROFILE.lock().take()
     }
 
     unsafe fn message_monitor() {
@@ -378,10 +413,10 @@ unsafe extern "system" fn pointer_callback(n_code: i32, w_param: WPARAM, l_param
         match event_type {
             WM_MOUSEWHEEL => {
                 if MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) && CYCLE_HELD.load(Ordering::Relaxed) {
-                    let delta = (p_struct.mouseData >> 16) as i16;
-                    if cycle_active_profile(if delta > 0 { 1 } else { -1 }).is_some() {
-                        return LRESULT(1); // Suppress wheel input during profile rotation
-                    }
+                    // The ESP32 owns profile rotation.  The desktop only
+                    // suppresses the wheel while the cycle bind is held; the
+                    // physical wheel report is already visible to the chip.
+                    return LRESULT(1);
                 }
             }
             _ => {}
@@ -404,21 +439,52 @@ fn dispatch_pointer_binding(bind: &str, pressed: bool) -> bool {
         return false;
     }
     update_runtime_hold(bind, pressed);
-    if pressed {
-        activate_bound_profile(bind);
-    }
     false
 }
 
+fn is_controller_keyboard_bind(bind: &str) -> bool {
+    let controls = RUNTIME_CONTROLS.lock().clone();
+    if [
+        controls.crouch_bind.as_str(),
+        controls.ads_bind.as_str(),
+        controls.cycle_bind.as_str(),
+        controls.macro_toggle_bind.as_str(),
+    ]
+    .contains(&bind)
+    {
+        return true;
+    }
+    PROFILE_BINDINGS.lock().values().any(|candidate| candidate == bind)
+}
+
 /// Keyboard state is not visible to the ESP32 through the mouse HID report.
-/// Forward every captured keyboard transition to the controller so crouch,
-/// ADS, profile-cycle and pause state are evaluated by the same runtime that
-/// emits the recoil pattern.  The desktop keeps only a short-lived optimistic
-/// mirror until the next `T` snapshot arrives.
+/// Only forward keys that are actually assigned to controller actions. The
+/// low-level hook must never perform HID I/O: it appends transitions to a
+/// FIFO queue while the worker owns the bus mutex. Press and release must not
+/// be coalesced because the controller treats some bindings as edge-triggered.
 fn forward_keyboard_binding(bind: &str, pressed: bool) {
-    let payload = format!("K {bind} {}", if pressed { 1 } else { 0 });
-    if let Some(bus) = GLOBAL_BUS.get() {
-        let _ = bus.lock().transmit_packet(&payload);
+    if !is_controller_keyboard_bind(bind) {
+        return;
+    }
+    if !keyboard_binding_transition(bind, pressed) {
+        return;
+    }
+    if let Some(forwarder) = KEYBOARD_FORWARDER.get() {
+        forwarder.enqueue(bind, pressed);
+    }
+}
+
+/// Low-level keyboard hooks repeat `WM_KEYDOWN` while a key is held.  The
+/// controller consumes transitions, not repeats, so only forward an actual
+/// edge and always allow the matching release edge through.
+fn keyboard_binding_transition(bind: &str, pressed: bool) -> bool {
+    let mut states = KEYBOARD_BIND_STATES.lock();
+    match states.get(bind).copied() {
+        Some(previous) if previous == pressed => false,
+        _ => {
+            states.insert(bind.to_string(), pressed);
+            true
+        }
     }
 }
 
@@ -448,9 +514,6 @@ unsafe extern "system" fn keystroke_callback(n_code: i32, w_param: WPARAM, l_par
             }
             if pressed || released {
                 update_runtime_hold(&bind, pressed);
-            }
-            if pressed {
-                activate_bound_profile(&bind);
             }
         }
     }
@@ -533,58 +596,13 @@ fn toggle_macro_execution(bind: &str, pressed: bool) -> bool {
         return false;
     }
     // The ESP32 applies the toggle and reports the resulting state through
-    // `T`; the desktop must not invent a second pause authority.
+    // the subscribed runtime event; the desktop must not invent a second
+    // pause authority.
     true
 }
 
 fn clear_runtime_holds() {
     CYCLE_HELD.store(false, Ordering::Relaxed);
-}
-
-fn cycle_active_profile(direction: i32) -> Option<String> {
-    if !MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) {
-        return None;
-    }
-    let profile = advance_active_profile(direction)?;
-    Some(profile)
-}
-
-fn advance_active_profile(direction: i32) -> Option<String> {
-    let profiles = PROFILE_CATALOG.lock().clone();
-    let current = CURRENT_PROFILE.lock().clone().unwrap_or_default();
-    let profile = cycle_profile(&profiles, &current, direction)?;
-    *CURRENT_PROFILE.lock() = Some(profile.clone());
-    *ACTIVATED_PROFILE.lock() = Some(profile.clone());
-    Some(profile)
-}
-
-fn cycle_profile(profiles: &[String], current: &str, direction: i32) -> Option<String> {
-    if profiles.is_empty() {
-        return None;
-    }
-    let index = profiles.iter().position(|profile| profile == current).unwrap_or(0);
-    let next = if direction >= 0 {
-        (index + 1) % profiles.len()
-    } else if index == 0 {
-        profiles.len() - 1
-    } else {
-        index - 1
-    };
-    Some(profiles[next].clone())
-}
-
-fn activate_bound_profile(bind: &str) {
-    if !MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    let profile = PROFILE_BINDINGS
-        .lock()
-        .iter()
-        .find_map(|(profile, candidate)| (candidate == bind).then(|| profile.clone()));
-    if let Some(profile) = profile {
-        *CURRENT_PROFILE.lock() = Some(profile.clone());
-        *ACTIVATED_PROFILE.lock() = Some(profile);
-    }
 }
 
 fn bind_from_virtual_key(vk: u32) -> Option<String> {
@@ -639,17 +657,16 @@ fn bind_from_virtual_key(vk: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use crate::app_state::ControlSettings;
+    use crate::port_bus::BusInterface;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{KBDLLHOOKSTRUCT, WM_KEYDOWN};
 
     use super::{
-        activate_bound_profile, advance_active_profile, bind_from_virtual_key, cycle_profile,
-        hid_button_label, hid_button_transitions, keystroke_callback, raw_mouse_button_transitions,
-        EventDispatcher,
+        bind_from_virtual_key, hid_button_label, hid_button_transitions, keystroke_callback,
+        keyboard_binding_transition, raw_mouse_button_transitions, EventDispatcher, KeyboardForwarder,
     };
 
     static GLOBAL_INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -739,6 +756,37 @@ mod tests {
     }
 
     #[test]
+    fn queued_macro_toggle_preserves_press_and_release_while_worker_is_busy() {
+        let bus = Arc::new(parking_lot::Mutex::new(BusInterface::create_instance()));
+        let forwarder = KeyboardForwarder::new(bus);
+
+        forwarder.enqueue("F6", true);
+        forwarder.enqueue("F6", false);
+
+        let queued = forwarder
+            .pending
+            .lock()
+            .iter()
+            .map(|(bind, pressed)| (bind.clone(), *pressed))
+            .collect::<Vec<_>>();
+        assert_eq!(queued, vec![("F6".to_string(), true), ("F6".to_string(), false)]);
+    }
+
+    #[test]
+    fn repeated_keyboard_down_is_filtered_to_one_press_and_one_release() {
+        let _guard = GLOBAL_INPUT_TEST_LOCK.lock().expect("test lock is available");
+        let bind = "Left Ctrl";
+        // Start from the released edge in case another input test used this
+        // process-global binding before this test.
+        let _ = keyboard_binding_transition(bind, false);
+        assert!(keyboard_binding_transition(bind, true));
+        assert!(!keyboard_binding_transition(bind, true));
+        assert!(!keyboard_binding_transition(bind, true));
+        assert!(keyboard_binding_transition(bind, false));
+        assert!(!keyboard_binding_transition(bind, false));
+    }
+
+    #[test]
     fn raw_mouse_state_exposes_buttons_six_and_higher() {
         assert_eq!(
             raw_mouse_button_transitions(0, 1 << 5),
@@ -764,44 +812,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bound_profile_is_queued_for_the_dashboard() {
-        let _guard = GLOBAL_INPUT_TEST_LOCK.lock().expect("test lock is available");
-        EventDispatcher::synchronize_profile_bindings(BTreeMap::from([("AK47".to_string(), "F5".to_string())]));
-        activate_bound_profile("F5");
-        assert_eq!(EventDispatcher::take_activated_profile(), Some("AK47".to_string()));
-    }
-
-    #[test]
-    fn macro_pause_prevents_profile_activation_until_it_is_reenabled() {
-        let _guard = GLOBAL_INPUT_TEST_LOCK.lock().expect("test lock is available");
-        let _ = EventDispatcher::take_activated_profile();
-        EventDispatcher::synchronize_profile_bindings(BTreeMap::from([("AK47".to_string(), "F6".to_string())]));
-        EventDispatcher::set_macro_execution_enabled(false);
-
-        activate_bound_profile("F6");
-        assert_eq!(EventDispatcher::take_activated_profile(), None);
-
-        EventDispatcher::set_macro_execution_enabled(true);
-        activate_bound_profile("F6");
-        assert_eq!(EventDispatcher::take_activated_profile(), Some("AK47".to_string()));
-    }
-
-    #[test]
-    fn cycle_wraps_profiles_in_both_directions() {
-        let profiles = vec!["AK47".to_string(), "P250".to_string()];
-        assert_eq!(cycle_profile(&profiles, "AK47", -1), Some("P250".to_string()));
-        assert_eq!(cycle_profile(&profiles, "P250", 1), Some("AK47".to_string()));
-    }
-
-    #[test]
-    fn cycle_starts_from_the_last_manually_selected_profile() {
-        let _guard = GLOBAL_INPUT_TEST_LOCK.lock().expect("test lock is available");
-        EventDispatcher::synchronize_profile_catalog(
-            vec!["AK47".to_string(), "LR300".to_string(), "P250".to_string()],
-            Some("P250".to_string()),
-        );
-
-        assert_eq!(advance_active_profile(1), Some("AK47".to_string()));
-    }
 }

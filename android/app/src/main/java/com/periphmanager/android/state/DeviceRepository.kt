@@ -2,15 +2,21 @@ package com.periphmanager.android.state
 
 import android.util.Log
 import com.periphmanager.android.transport.Capabilities
+import com.periphmanager.android.transport.ControllerEvent
+import com.periphmanager.android.transport.EventSequenceTracker
+import com.periphmanager.android.transport.HostEvent
 import com.periphmanager.android.transport.HostStatus
+import com.periphmanager.android.transport.MetadataEvent
+import com.periphmanager.android.transport.ParameterEvent
 import com.periphmanager.android.transport.Pm1Client
 import com.periphmanager.android.transport.ProfileFirmware
+import com.periphmanager.android.transport.RawControllerEvent
+import com.periphmanager.android.transport.RuntimeEvent
 import com.periphmanager.android.transport.RuntimeState
+import com.periphmanager.android.transport.SequenceObservation
 import java.io.Closeable
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.TimeUnit
 
 data class DeviceSnapshot(
     val connected: Boolean = false,
@@ -24,11 +30,16 @@ data class DeviceSnapshot(
     val lastError: String? = null,
 )
 
-/** Owns background I/O and publishes only snapshots read from the ESP32. */
+/**
+ * Owns background I/O and publishes snapshots read from the ESP32.  Once a
+ * controller accepts SUBSCRIBE EVENTS, this repository has no periodic T
+ * refresh: runtime/host changes are applied only from ControllerEvent frames.
+ */
 class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closeable {
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private var client: Pm1Client? = null
-    private var poll: ScheduledFuture<*>? = null
+    private var eventMode = false
+    private var eventTracker = EventSequenceTracker()
     private var firmwareAttempted = false
     private var snapshot = DeviceSnapshot()
     private var pendingProfileId: String? = null
@@ -38,27 +49,42 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
         worker.execute {
             client?.close()
             client = newClient
-            poll?.cancel(false)
+            eventMode = false
+            eventTracker = EventSequenceTracker()
             firmwareAttempted = false
-            publish(snapshot.copy(connected = true, status = "Reading state from ESP32…", lastError = null))
-            refreshInternal()
-            // Keep the phone a view of the chip's live state.  A single
-            // scheduled worker prevents a refresh from racing a write.
-            schedulePoll()
+            pendingProfileId = null
+            profileWriteScheduled = false
+            publish(snapshot.copy(connected = true, status = "Reading state from ESP32...", lastError = null))
+            eventMode = runCatching {
+                newClient.startEventSession(
+                    listener = { event -> worker.execute { applyControllerEvent(event) } },
+                    onTransportError = { error -> worker.execute { handleTransportError(error) } },
+                )
+            }.onFailure { error ->
+                Log.i(TAG, "Event mode unavailable; using legacy commands", error)
+            }.getOrDefault(false)
+            // L/H/Q/F are loaded once at attach. Runtime is supplied by the
+            // initial event snapshot when event mode is available.
+            refreshInternal(includeRuntime = !eventMode)
         }
     }
 
     fun detach(message: String) {
         worker.execute {
-            poll?.cancel(false)
-            poll = null
             client?.close()
             client = null
+            eventMode = false
+            pendingProfileId = null
+            profileWriteScheduled = false
             publish(DeviceSnapshot(status = message))
         }
     }
 
-    fun refresh() = worker.execute { refreshInternal() }
+    /** Manual recovery only; normal live state arrives via PM1 events. */
+    fun refresh() = worker.execute {
+        if (eventMode) runCatching { client?.resubscribeEvents() }
+        refreshInternal(includeRuntime = !eventMode)
+    }
 
     fun toggleMacro() = enqueueWrite {
         val current = snapshot.params["macro_enabled"]?.let { it == "1" }
@@ -80,8 +106,6 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
 
     /** Coalesce rapid profile taps to the final choice while one serial write is in flight. */
     fun selectProfile(profileId: String) {
-        poll?.cancel(false)
-        poll = null
         synchronized(this) {
             pendingProfileId = profileId
             if (profileWriteScheduled) return
@@ -92,9 +116,7 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
 
     fun setProfileParameter(profileId: String, field: String, value: String) = enqueueWrite {
         // The ESP32 runtime stores the mutually-exclusive attachment choice
-        // in the legacy `muzzle` field. Keep the Android presentation aligned
-        // with desktop's separate Silencer / Muzzle boost controls while
-        // writing the format understood by both firmware generations.
+        // in the legacy `muzzle` field. Keep Android and desktop in sync.
         if (field == "silencer") {
             writeParameter(profileKey(profileId, "muzzle"), if (value == "1") "Silencer" else "None")
         } else if (field == "muzzle_boost") {
@@ -134,7 +156,7 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
             active.saveProfileFirmware(bytes)
             firmwareAttempted = false
             snapshot = snapshot.copy(firmware = null)
-            refreshInternal()
+            refreshInternal(includeRuntime = !eventMode)
             onDone("Profile firmware uploaded")
         } catch (error: Exception) {
             publish(snapshot.copy(status = "Profile firmware upload failed", lastError = error.message))
@@ -155,7 +177,7 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
         try {
             val active = client ?: throw IllegalStateException("Controller is not connected")
             active.saveDeviceArchive(bytes)
-            refreshInternal()
+            refreshInternal(includeRuntime = !eventMode)
             onDone("Device archive uploaded")
         } catch (error: Exception) {
             publish(snapshot.copy(status = "Device archive upload failed", lastError = error.message))
@@ -176,27 +198,14 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
         val active = client ?: return publish(snapshot.copy(status = "Controller is not connected"))
         try {
             active.setHotParam(key, value)
-            // PARAM_OK is an authoritative acknowledgement from the ESP32.
-            // Publish that confirmed field immediately instead of making the
-            // user wait for a complete L/T/H/Q round trip. A full refresh is
-            // queued shortly afterwards to pick up runtime/host changes.
-            val nextRuntime = when (key) {
-                "macro_enabled" -> snapshot.runtime?.copy(macroEnabled = value == "1")
-                "active_weapon" -> snapshot.runtime?.copy(activeProfile = value)
-                else -> snapshot.runtime
-            }
+            // PARAM_OK acknowledges the write, but the ESP32 event is the
+            // only authority allowed to change the live snapshot.
             publish(snapshot.copy(
                 connected = true,
-                status = "Synchronized with ESP32",
-                params = snapshot.params + (key to value),
-                runtime = nextRuntime,
+                status = "Waiting for ESP32 event",
                 lastError = null,
             ))
-            if (key != "active_weapon") {
-                worker.schedule({
-                    if (client === active) refreshInternal(readDeviceDetails = false)
-                }, FAST_REFRESH_DELAY_MS, TimeUnit.MILLISECONDS)
-            }
+            if (!eventMode && client === active) refreshInternal(includeRuntime = true, readDeviceDetails = false)
         } catch (error: Exception) {
             Log.e(TAG, "ESP32 rejected update key=$key value=$value", error)
             publish(snapshot.copy(status = "ESP32 rejected the update", lastError = error.message))
@@ -204,15 +213,7 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
     }
 
     private fun enqueueWrite(action: () -> Unit) {
-        // Do not leave a periodic poll ahead of a user command in the same
-        // serial queue. The short post-write refresh keeps the snapshot fresh,
-        // then polling is restarted for passive updates.
-        poll?.cancel(false)
-        poll = null
-        worker.execute {
-            action()
-            schedulePoll()
-        }
+        worker.execute { action() }
     }
 
     private fun drainProfileSelection() {
@@ -228,34 +229,20 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
                 false
             } else true
         }
-        if (continueDraining) {
-            worker.execute { drainProfileSelection() }
-        } else {
-            schedulePoll()
-            worker.schedule({ if (client != null) refreshInternal(readDeviceDetails = false) }, FAST_REFRESH_DELAY_MS, TimeUnit.MILLISECONDS)
-        }
-    }
-
-    private fun schedulePoll() {
-        if (client == null || poll?.isCancelled == false) return
-        poll = worker.scheduleWithFixedDelay(
-            { refreshInternal(readDeviceDetails = false) },
-            POLL_INTERVAL_MS,
-            POLL_INTERVAL_MS,
-            TimeUnit.MILLISECONDS,
-        )
+        if (continueDraining) worker.execute { drainProfileSelection() }
     }
 
     private fun profileKey(profileId: String, field: String): String =
         "w_${profileId.replace(' ', '_')}_$field"
 
-    private fun refreshInternal(readDeviceDetails: Boolean = true) {
+    private fun refreshInternal(
+        includeRuntime: Boolean = true,
+        readDeviceDetails: Boolean = true,
+    ) {
         val active = client ?: return
         try {
-            // Read all authoritative state after every attach/refresh. No local
-            // value is promoted until the chip confirms it.
             val params = active.hotParams()
-            val runtime = active.runtime()
+            val runtime = if (includeRuntime) active.runtime() else snapshot.runtime
             val host = if (readDeviceDetails) active.hostStatus() else snapshot.host
             val capabilities = if (readDeviceDetails) active.capabilities() else snapshot.capabilities
             val firmware = if (firmwareAttempted) {
@@ -280,6 +267,74 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
         }
     }
 
+    private fun applyControllerEvent(event: ControllerEvent) {
+        when (eventTracker.observe(event.bootId, event.sequence)) {
+            SequenceObservation.GAP, SequenceObservation.BOOT_CHANGED -> {
+                Log.w(TAG, "PM1 event gap detected; requesting a fresh snapshot")
+                if (eventMode && client != null) {
+                    runCatching { client?.resubscribeEvents() }.onFailure { handleTransportError(it) }
+                    refreshInternal(includeRuntime = false, readDeviceDetails = false)
+                }
+            }
+            else -> Unit
+        }
+        when (event) {
+            is RuntimeEvent -> publish(snapshot.copy(
+                connected = true,
+                status = "Synchronized with ESP32",
+                runtime = RuntimeState(
+                    macroEnabled = event.macroEnabled,
+                    streaming = event.streaming,
+                    activeProfile = event.activeProfile.ifEmpty { "—" },
+                    crouching = event.crouching,
+                    keyboardCrouch = event.keyboardCrouch,
+                    keyboardAds = event.keyboardAds,
+                ),
+                lastError = null,
+            ))
+            is ParameterEvent -> {
+                val nextRuntime = when (event.key) {
+                    "macro_enabled" -> snapshot.runtime?.copy(macroEnabled = event.value == "1")
+                    "active_weapon" -> snapshot.runtime?.copy(activeProfile = event.value)
+                    else -> snapshot.runtime
+                }
+                publish(snapshot.copy(
+                    connected = true,
+                    status = "Synchronized with ESP32",
+                    params = snapshot.params + (event.key to event.value),
+                    runtime = nextRuntime,
+                    lastError = null,
+                ))
+            }
+            is HostEvent -> publish(snapshot.copy(
+                connected = true,
+                host = HostStatus(
+                    ready = event.ready,
+                    mouseActive = event.mouseActive,
+                    address = event.address,
+                    interfaceNumber = event.interfaceNumber,
+                    buttonCount = event.buttonCount,
+                    eventCount = event.eventCount,
+                ),
+                status = "Synchronized with ESP32",
+                lastError = null,
+            ))
+            is MetadataEvent -> {
+                publish(snapshot.copy(connected = true, firmware = null, status = "Profile catalog changed"))
+                if (event.changed.contains("profiles", ignoreCase = true)) {
+                    refreshInternal(includeRuntime = false, readDeviceDetails = false)
+                }
+            }
+            is RawControllerEvent -> Log.d(TAG, "PM1 event ${event.type}: ${event.fields}")
+        }
+    }
+
+    private fun handleTransportError(error: Throwable) {
+        if (client != null) {
+            publish(snapshot.copy(connected = false, status = "Controller event channel failed", lastError = error.message))
+        }
+    }
+
     @Synchronized
     private fun publish(next: DeviceSnapshot) {
         snapshot = next
@@ -287,14 +342,11 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
     }
 
     override fun close() {
-        poll?.cancel(false)
         worker.execute { client?.close(); client = null }
         worker.shutdownNow()
     }
 
     private companion object {
         const val TAG = "Pm1DeviceRepository"
-        const val POLL_INTERVAL_MS = 1_500L
-        const val FAST_REFRESH_DELAY_MS = 120L
     }
 }

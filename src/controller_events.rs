@@ -1,0 +1,269 @@
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventCursor {
+    pub boot_id: u32,
+    pub sequence: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeEvent {
+    pub cursor: EventCursor,
+    pub snapshot: bool,
+    pub macro_enabled: bool,
+    pub streaming: bool,
+    pub active_profile: String,
+    pub crouching: bool,
+    pub keyboard_crouch: bool,
+    pub keyboard_ads: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterEvent {
+    pub cursor: EventCursor,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostEvent {
+    pub cursor: EventCursor,
+    pub ready: bool,
+    pub mouse_active: bool,
+    pub address: u8,
+    pub interface_number: u8,
+    pub button_count: u8,
+    pub event_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControllerEvent {
+    Runtime(RuntimeEvent),
+    Parameter(ParameterEvent),
+    Host(HostEvent),
+    Metadata { cursor: EventCursor, changed: String },
+    Raw { cursor: EventCursor, kind: String, fields: BTreeMap<String, String> },
+}
+
+impl ControllerEvent {
+    pub fn cursor(&self) -> EventCursor {
+        match self {
+            Self::Runtime(event) => event.cursor,
+            Self::Parameter(event) => event.cursor,
+            Self::Host(event) => event.cursor,
+            Self::Metadata { cursor, .. } | Self::Raw { cursor, .. } => *cursor,
+        }
+    }
+}
+
+pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    if fields.len() < 5 || fields[0] != "PM1" || fields[1] != "EVENT" {
+        return Err(format!("Unexpected controller event: {line}"));
+    }
+    let boot_id = parse_u32_field(fields[2], "boot")?;
+    let sequence = parse_u32_field(fields[3], "seq")?;
+    let kind = fields[4]
+        .strip_prefix("type=")
+        .ok_or_else(|| format!("Controller event has no type: {line}"))?;
+    let cursor = EventCursor { boot_id, sequence };
+    let values = fields[5..]
+        .iter()
+        .filter_map(|field| field.split_once('=').map(|(key, value)| (key, value)))
+        .collect::<BTreeMap<_, _>>();
+    match kind {
+        "runtime" => {
+            let active_profile = decode_b64(values.get("active_b64").copied().unwrap_or_default())?;
+            Ok(ControllerEvent::Runtime(RuntimeEvent {
+                cursor,
+                snapshot: values.get("mode").copied() == Some("snapshot"),
+                macro_enabled: parse_bool(values.get("enabled"), "enabled")?,
+                streaming: parse_bool(values.get("streaming"), "streaming")?,
+                active_profile,
+                crouching: parse_bool(values.get("crouch"), "crouch")?,
+                keyboard_crouch: parse_bool(values.get("k_crouch"), "k_crouch")?,
+                keyboard_ads: parse_bool(values.get("k_ads"), "k_ads")?,
+            }))
+        }
+        "param" => Ok(ControllerEvent::Parameter(ParameterEvent {
+            cursor,
+            key: decode_b64(values.get("key_b64").copied().unwrap_or_default())?,
+            value: decode_b64(values.get("value_b64").copied().unwrap_or_default())?,
+        })),
+        "host" => Ok(ControllerEvent::Host(HostEvent {
+            cursor,
+            ready: parse_bool(values.get("ready"), "ready")?,
+            mouse_active: parse_bool(values.get("active"), "active")?,
+            address: parse_u8_value(values.get("addr"), "addr")?,
+            interface_number: parse_u8_value(values.get("iface"), "iface")?,
+            button_count: parse_u8_value(values.get("buttons"), "buttons")?,
+            event_count: values.get("events").ok_or_else(|| "Missing events in controller event".to_string())?
+                .parse::<u32>().map_err(|_| "Invalid events in controller event".to_string())?,
+        })),
+        "metadata" => Ok(ControllerEvent::Metadata {
+            cursor,
+            changed: values.get("changed").copied().unwrap_or_default().to_string(),
+        }),
+        other => Ok(ControllerEvent::Raw {
+            cursor,
+            kind: other.to_string(),
+            fields: values.into_iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
+        }),
+    }
+}
+
+pub fn subscribe_command(cursor: Option<EventCursor>) -> String {
+    match cursor {
+        Some(cursor) => format!("SUBSCRIBE EVENTS boot={} seq={}", cursor.boot_id, cursor.sequence),
+        None => "SUBSCRIBE EVENTS".to_string(),
+    }
+}
+
+pub fn event_ack_command(cursor: EventCursor) -> String {
+    format!("EVENT ACK {} {}", cursor.boot_id, cursor.sequence)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventSequenceTracker {
+    last: Option<EventCursor>,
+}
+
+impl EventSequenceTracker {
+    pub fn seed(&mut self, cursor: EventCursor) {
+        // A READY response establishes a new synchronization boundary.  On
+        // resubscribe after a gap, retaining the old cursor would classify
+        // the next snapshot as another gap and immediately trigger a second
+        // subscribe loop.
+        self.last = Some(cursor);
+    }
+
+    pub fn observe(&mut self, cursor: EventCursor) -> SequenceObservation {
+        let observation = match self.last {
+            None => SequenceObservation::First,
+            Some(previous) if previous.boot_id != cursor.boot_id => SequenceObservation::BootChanged,
+            Some(previous) if cursor.sequence == previous.sequence => SequenceObservation::Duplicate,
+            Some(previous) if cursor.sequence == previous.sequence.wrapping_add(1) => SequenceObservation::Contiguous,
+            Some(_) => SequenceObservation::Gap,
+        };
+        if !matches!(observation, SequenceObservation::Duplicate) {
+            self.last = Some(cursor);
+        }
+        observation
+    }
+
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceObservation { First, Contiguous, Duplicate, BootChanged, Gap }
+
+fn parse_u32_field(field: &str, key: &str) -> Result<u32, String> {
+    field
+        .strip_prefix(&format!("{key}="))
+        .ok_or_else(|| format!("Missing {key} in controller event"))?
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid {key} in controller event"))
+}
+
+fn parse_bool(value: Option<&&str>, key: &str) -> Result<bool, String> {
+    match value.copied() {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(format!("Invalid {key} in controller event")),
+    }
+}
+
+fn parse_u8_value(value: Option<&&str>, key: &str) -> Result<u8, String> {
+    value.ok_or_else(|| format!("Missing {key} in controller event"))?
+        .parse::<u8>().map_err(|_| format!("Invalid {key} in controller event"))
+}
+
+fn decode_b64(value: &str) -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let bytes = STANDARD.decode(value).map_err(|_| "Invalid base64 controller event field".to_string())?;
+    String::from_utf8(bytes).map_err(|_| "Controller event field is not UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_runtime_event_with_profile_spaces_and_snapshot_mode() {
+        let event = parse_event_line("PM1 EVENT boot=12 seq=49 type=runtime mode=snapshot enabled=1 streaming=0 active_b64=Q3VzdG9tIFNNRw== crouch=0 k_crouch=1 k_ads=0").unwrap();
+        assert_eq!(event, ControllerEvent::Runtime(RuntimeEvent {
+            cursor: EventCursor { boot_id: 12, sequence: 49 },
+            snapshot: true,
+            macro_enabled: true,
+            streaming: false,
+            active_profile: "Custom SMG".to_string(),
+            crouching: false,
+            keyboard_crouch: true,
+            keyboard_ads: false,
+        }));
+    }
+
+    #[test]
+    fn parses_runtime_change_event_emitted_during_profile_transfer() {
+        let event = parse_event_line(
+            "PM1 EVENT boot=51596 seq=47 type=runtime mode=change enabled=1 streaming=0 active_b64=QUs0Nw== crouch=0 k_crouch=0 k_ads=0",
+        ).expect("runtime event must not be mistaken for PMFW data");
+        assert_eq!(event.cursor(), EventCursor { boot_id: 51596, sequence: 47 });
+        match event {
+            ControllerEvent::Runtime(runtime) => {
+                assert_eq!(runtime.active_profile, "AK47");
+                assert!(runtime.macro_enabled);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_parameter_event_without_trusting_local_values() {
+        let event = parse_event_line("PM1 EVENT boot=2 seq=7 type=param key_b64=Y3JvdWNoX2JpbmQ= value_b64=TGVmdCBDdHJs").unwrap();
+        assert_eq!(event, ControllerEvent::Parameter(ParameterEvent {
+            cursor: EventCursor { boot_id: 2, sequence: 7 },
+            key: "crouch_bind".to_string(),
+            value: "Left Ctrl".to_string(),
+        }));
+    }
+
+    #[test]
+    fn sequence_tracker_requests_resync_after_gap_or_boot_change() {
+        let mut tracker = EventSequenceTracker::default();
+        assert_eq!(tracker.observe(EventCursor { boot_id: 1, sequence: 1 }), SequenceObservation::First);
+        assert_eq!(tracker.observe(EventCursor { boot_id: 1, sequence: 2 }), SequenceObservation::Contiguous);
+        assert_eq!(tracker.observe(EventCursor { boot_id: 1, sequence: 4 }), SequenceObservation::Gap);
+        assert_eq!(tracker.observe(EventCursor { boot_id: 2, sequence: 1 }), SequenceObservation::BootChanged);
+    }
+
+    #[test]
+    fn resubscribe_seed_replaces_the_cursor_after_a_gap() {
+        let mut tracker = EventSequenceTracker::default();
+        assert_eq!(tracker.observe(EventCursor { boot_id: 7, sequence: 40 }), SequenceObservation::First);
+        tracker.seed(EventCursor { boot_id: 7, sequence: 90 });
+        assert_eq!(tracker.observe(EventCursor { boot_id: 7, sequence: 91 }), SequenceObservation::Contiguous);
+    }
+
+    #[test]
+    fn parses_host_event_without_polling() {
+        let event = parse_event_line("PM1 EVENT boot=3 seq=8 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=41").unwrap();
+        assert_eq!(event, ControllerEvent::Host(HostEvent {
+            cursor: EventCursor { boot_id: 3, sequence: 8 },
+            ready: true,
+            mouse_active: true,
+            address: 2,
+            interface_number: 1,
+            button_count: 8,
+            event_count: 41,
+        }));
+    }
+
+    #[test]
+    fn formats_subscription_and_ack_commands() {
+        let cursor = EventCursor { boot_id: 9, sequence: 22 };
+        assert_eq!(subscribe_command(None), "SUBSCRIBE EVENTS");
+        assert_eq!(subscribe_command(Some(cursor)), "SUBSCRIBE EVENTS boot=9 seq=22");
+        assert_eq!(event_ack_command(cursor), "EVENT ACK 9 22");
+    }
+}

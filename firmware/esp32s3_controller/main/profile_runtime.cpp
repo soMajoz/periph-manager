@@ -1,5 +1,6 @@
 #include "profile_runtime.hpp"
 
+#include <atomic>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 #include <strings.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 
 namespace {
 
@@ -26,6 +28,9 @@ constexpr size_t MAX_SHOTS = 512;
 // that shot's recoil table. Keep the same phase when clicks are generated as
 // HID reports by the controller.
 constexpr int64_t SEMI_AUTO_CLICK_TO_RECOIL_US = 20000;
+constexpr float TREMOR_FREQUENCY_HZ = 10.0f;
+constexpr float MAX_TREMOR_UNITS = 2.0f;
+constexpr float KINEMATIC_PI = 3.14159265358979323846f;
 
 constexpr uint16_t CAP_HOLOSIGHT = 1u << 0;
 constexpr uint16_t CAP_SIMPLE_SIGHT = 1u << 1;
@@ -70,6 +75,7 @@ struct ProfileDefinition {
     float shot_period_ms = 0;
     float attack_ms = 0;
     uint8_t activation_button = 0;
+    char activation_bind[MAX_BIND_BYTES + 1] = {};
     ProfileOptions options;
 };
 
@@ -79,7 +85,6 @@ struct RuntimeSettings {
     float fov = 90.0f;
     bool humanizer_enabled = false;
     float humanizer_strength = 1.0f;
-    float hipfire_multiplier = 1.0f;
     float stand_timing_percent = 100.0f;
     float crouch_timing_percent = 100.0f;
     bool ads_only = true;
@@ -104,7 +109,14 @@ ProfileDefinition profiles[MAX_PROFILES];
 RawPoint pattern_points[MAX_TOTAL_PATTERN_POINTS];
 size_t profile_count = 0;
 size_t point_count = 0;
-int active_profile = -1;
+// The PM1 command task can switch profiles while the mouse task is producing
+// movement.  A plain int here allowed the mouse task to keep observing the
+// old index even after `T` reported the new one.
+std::atomic<int> active_profile{-1};
+// Incremented on every profile selection.  The command task and the mouse
+// timing task run independently; a generation check prevents a shot that was
+// prepared for the previous profile from being emitted after a switch.
+std::atomic<uint32_t> profile_generation{0};
 RuntimeSettings settings;
 uint8_t current_buttons = 0;
 uint8_t previous_buttons = 0;
@@ -118,13 +130,16 @@ bool waiting_between_shots = false;
 uint16_t bullet_index = 0;
 uint16_t smoothing_tick = 0;
 uint16_t smoothing_ticks_total = 0;
+std::atomic<uint32_t> kinematic_last_us{0};
+std::atomic<uint32_t> kinematic_max_us{0};
+std::atomic<uint32_t> kinematic_late_ticks{0};
+std::atomic<uint32_t> kinematic_total_ticks{0};
 int32_t target_x = 0;
 int32_t target_y = 0;
 int32_t sent_x = 0;
 int32_t sent_y = 0;
 float residual_x = 0;
 float residual_y = 0;
-float fractional_period = 0;
 int64_t next_due_us = 0;
 bool synthetic_left_pressed = false;
 bool synthetic_clicker_active = false;
@@ -212,6 +227,42 @@ int32_t round_kinematic(float value) {
                          : static_cast<int32_t>(ceilf(value - 0.5f));
 }
 
+float smoothstep(float progress) {
+    const float u = fminf(1.0f, fmaxf(0.0f, progress));
+    return u * u * (3.0f - 2.0f * u);
+}
+
+float smoothstep_velocity(float progress) {
+    const float u = fminf(1.0f, fmaxf(0.0f, progress));
+    return 6.0f * u * (1.0f - u);
+}
+
+struct KinematicPosition {
+    float x;
+    float y;
+};
+
+KinematicPosition kinematic_position(float target_x, float target_y, float progress, float strength,
+                                     bool enabled, uint32_t phase_seed, float elapsed_ms) {
+    const float u = fminf(1.0f, fmaxf(0.0f, progress));
+    if (!enabled) return {target_x * u, target_y * u};
+    if (u <= 0.0f) return {0.0f, 0.0f};
+    if (u >= 1.0f) return {target_x, target_y};
+
+    const float envelope = smoothstep(u);
+    const float velocity = smoothstep_velocity(u);
+    const float tremor_sine = sinf(KINEMATIC_PI * u);
+    const float tremor_gate = tremor_sine * tremor_sine * (0.75f + 0.25f * (velocity / 1.5f));
+    const float bounded_strength = fminf(2.0f, fmaxf(0.1f, strength));
+    const float amplitude = fminf(MAX_TREMOR_UNITS, MAX_TREMOR_UNITS * bounded_strength / 2.0f);
+    const float phase = elapsed_ms * (2.0f * KINEMATIC_PI * TREMOR_FREQUENCY_HZ / 1000.0f)
+        + static_cast<float>(phase_seed) * 0.7548777f;
+    return {
+        target_x * envelope + sinf(phase) * amplitude * tremor_gate,
+        target_y * envelope + sinf(phase + 1.173f) * amplitude * tremor_gate,
+    };
+}
+
 bool is_pressed(uint8_t button) {
     return button != 0 && (current_buttons & (1u << (button - 1u))) != 0;
 }
@@ -246,6 +297,10 @@ bool bind_matches(const char *received, const char *configured) {
            (is_right_alt(received) && is_right_alt(configured));
 }
 
+int active_profile_index() {
+    return active_profile.load(std::memory_order_acquire);
+}
+
 void reset_sequence() {
     sequence_started = false;
     sequence_finished = false;
@@ -255,7 +310,7 @@ void reset_sequence() {
     smoothing_tick = 0;
     smoothing_ticks_total = 0;
     target_x = target_y = sent_x = sent_y = 0;
-    residual_x = residual_y = fractional_period = 0.0f;
+    residual_x = residual_y = 0.0f;
     next_due_us = 0;
     synthetic_left_pressed = false;
     synthetic_clicker_active = false;
@@ -267,13 +322,16 @@ void reset_sequence() {
 
 void select_profile(int index) {
     if (index < 0 || static_cast<size_t>(index) >= profile_count) return;
-    active_profile = index;
+    if (active_profile_index() != index) active_profile_changed = true;
+    active_profile.store(index, std::memory_order_release);
+    profile_generation.fetch_add(1, std::memory_order_acq_rel);
     reset_sequence();
 }
 
 void cycle_profile(int direction) {
     if (profile_count == 0) return;
-    const int base = active_profile >= 0 ? active_profile : 0;
+    const int current = active_profile_index();
+    const int base = current >= 0 ? current : 0;
     int next = base + direction;
     if (next < 0) next = static_cast<int>(profile_count) - 1;
     if (next >= static_cast<int>(profile_count)) next = 0;
@@ -281,14 +339,15 @@ void cycle_profile(int direction) {
 }
 
 bool should_stream() {
-    if (!settings.enabled || active_profile < 0 || !is_pressed(1)) return false;
+    if (!settings.enabled || active_profile_index() < 0 || !is_pressed(1)) return false;
     const bool aiming = is_pressed(settings.ads_button) || settings.keyboard_ads;
     return !settings.ads_only || aiming || settings.hipfire_enabled;
 }
 
 bool clicker_should_run() {
-    if (!settings.enabled || active_profile < 0 || !should_stream()) return false;
-    const ProfileDefinition &profile = profiles[active_profile];
+    const int index = active_profile_index();
+    if (!settings.enabled || index < 0 || !should_stream()) return false;
+    const ProfileDefinition &profile = profiles[index];
     return profile.semi_auto && profile.options.auto_clicker;
 }
 
@@ -321,7 +380,7 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         return changed;
     }
 
-    const ProfileDefinition &profile = profiles[active_profile];
+    const ProfileDefinition &profile = profiles[active_profile_index()];
     const int64_t period_us = static_cast<int64_t>(fmaxf(5.0f,
         profile.shot_period_ms * fire_rate_multiplier(profile)) * 1000.0f);
     if (!synthetic_clicker_active) {
@@ -457,30 +516,46 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance) {
     target_y = round_kinematic(intended_y);
     residual_x = intended_x - static_cast<float>(target_x);
     residual_y = intended_y - static_cast<float>(target_y);
-    smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(profile.attack_ms * timing_multiplier)));
+    // Follow the trajectory until the next shot boundary instead of ending
+    // the movement at attack_ms and idling through the rest of the period.
+    smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(profile.shot_period_ms * timing_multiplier)));
     smoothing_tick = 1;
     sent_x = sent_y = 0;
     shot_active = true;
-}
-
-int64_t inter_shot_pause_us(const ProfileDefinition &profile, Stance stance) {
-    const float timing_multiplier = fire_rate_multiplier(profile);
-    const float period = profile.shot_period_ms * timing_multiplier;
-    const float attack = profile.attack_ms * timing_multiplier;
-    float pause = period - attack;
-    fractional_period += period - floorf(period);
-    if (strcasecmp(profile.id, "AK47") != 0 && fractional_period > 1.0f) {
-        pause += 1.0f;
-        fractional_period -= 1.0f;
-    }
-    pause *= (stance == Crouch ? settings.crouch_timing_percent : settings.stand_timing_percent) / 100.0f;
-    return static_cast<int64_t>(fmaxf(0.0f, roundf(pause))) * 1000;
 }
 
 } // namespace
 
 bool profile_runtime_take_output_buttons(int64_t now_us, uint8_t *buttons) {
     return profile_runtime_take_output_buttons_impl(now_us, buttons);
+}
+
+uint32_t profile_runtime_kinematic_last_us() { return kinematic_last_us.load(std::memory_order_acquire); }
+uint32_t profile_runtime_kinematic_max_us() { return kinematic_max_us.load(std::memory_order_acquire); }
+uint32_t profile_runtime_kinematic_late_ticks() { return kinematic_late_ticks.load(std::memory_order_acquire); }
+uint32_t profile_runtime_kinematic_total_ticks() { return kinematic_total_ticks.load(std::memory_order_acquire); }
+
+ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_t iterations) {
+    const uint32_t count = iterations == 0 ? 1u : fminf(static_cast<float>(iterations), 4096.0f);
+    uint32_t max_us = 0;
+    uint32_t over_budget = 0;
+    volatile float checksum = 0.0f;
+    const int64_t started_us = esp_timer_get_time();
+    for (uint32_t index = 0; index < count; ++index) {
+        const int64_t tick_started_us = esp_timer_get_time();
+        const float progress = static_cast<float>(index % 32u) / 31.0f;
+        const KinematicPosition position = kinematic_position(
+            96.0f, -48.0f, progress, 1.0f, true, index % 17u,
+            static_cast<float>(index) * 1.0f);
+        checksum += position.x * 0.5f + position.y * 0.25f;
+        const uint32_t elapsed_us = static_cast<uint32_t>(
+            fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - tick_started_us)));
+        if (elapsed_us > max_us) max_us = elapsed_us;
+        if (elapsed_us > 100u) ++over_budget;
+    }
+    const uint32_t total_us = static_cast<uint32_t>(
+        fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - started_us)));
+    return ProfileRuntimeKinematicBenchmark{count, total_us, max_us, over_budget, checksum};
 }
 
 bool profile_runtime_load_file(const char *path) {
@@ -571,11 +646,16 @@ void profile_runtime_unload() {
     memset(profiles, 0, sizeof(profiles));
     profile_count = 0;
     point_count = 0;
-    active_profile = -1;
+    active_profile.store(-1, std::memory_order_release);
+    profile_generation.fetch_add(1, std::memory_order_acq_rel);
     current_buttons = 0;
     previous_buttons = 0;
     macro_enabled_changed = false;
     active_profile_changed = false;
+    kinematic_last_us.store(0, std::memory_order_release);
+    kinematic_max_us.store(0, std::memory_order_release);
+    kinematic_late_ticks.store(0, std::memory_order_release);
+    kinematic_total_ticks.store(0, std::memory_order_release);
     reset_sequence();
 }
 
@@ -596,10 +676,11 @@ void profile_runtime_reset_configuration() {
     }
 }
 
-bool profile_runtime_loaded() { return profile_count > 0 && active_profile >= 0; }
+bool profile_runtime_loaded() { return profile_count > 0 && active_profile_index() >= 0; }
 
 const char *profile_runtime_active_profile() {
-    return active_profile >= 0 ? profiles[active_profile].id : "";
+    const int index = active_profile_index();
+    return index >= 0 ? profiles[index].id : "";
 }
 
 bool profile_runtime_macro_enabled() { return settings.enabled; }
@@ -622,8 +703,9 @@ bool profile_runtime_take_macro_enabled_change(bool *enabled) {
 }
 
 bool profile_runtime_take_active_profile_change(char *output, size_t output_size) {
-    if (!active_profile_changed || output == nullptr || output_size == 0 || active_profile < 0) return false;
-    strncpy(output, profiles[active_profile].id, output_size - 1);
+    const int index = active_profile_index();
+    if (!active_profile_changed || output == nullptr || output_size == 0 || index < 0) return false;
+    strncpy(output, profiles[index].id, output_size - 1);
     output[output_size - 1] = '\0';
     active_profile_changed = false;
     return true;
@@ -643,8 +725,6 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
         settings.humanizer_enabled = parse_bool(value, settings.humanizer_enabled);
     } else if (strcmp(key, "humanizer_strength") == 0) {
         settings.humanizer_strength = fminf(2.0f, fmaxf(0.1f, parse_float(value, settings.humanizer_strength)));
-    } else if (strcmp(key, "hipfire_mult") == 0) {
-        settings.hipfire_multiplier = parse_float(value, settings.hipfire_multiplier);
     } else if (strcmp(key, "stp_crouch") == 0) {
         settings.crouch_timing_percent = parse_float(value, settings.crouch_timing_percent);
     } else if (strcmp(key, "stp_stand") == 0) {
@@ -682,7 +762,11 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
         ProfileDefinition &profile = profiles[index];
         const char *field = nullptr;
         if (!profile_key_field(key, profile, field)) continue;
-        if (strcmp(field, "bind") == 0) profile.activation_button = mouse_button_from_label(value);
+        if (strcmp(field, "bind") == 0) {
+            strncpy(profile.activation_bind, value, MAX_BIND_BYTES);
+            profile.activation_bind[MAX_BIND_BYTES] = '\0';
+            profile.activation_button = mouse_button_from_label(value);
+        }
         else if (strcmp(field, "sight") == 0) {
             const Sight sight = parse_sight(value);
             if (sight == SightNone || (profile.capabilities & sight_capability(sight)) != 0) profile.options.sight = sight;
@@ -722,10 +806,17 @@ void profile_runtime_on_keyboard_binding(const char *bind, bool pressed) {
         }
         settings.keyboard_pause = pressed;
     }
+    if (pressed) {
+        for (size_t index = 0; index < profile_count; ++index) {
+            if (profiles[index].activation_bind[0] != '\0' && bind_matches(bind, profiles[index].activation_bind)) {
+                select_profile(static_cast<int>(index));
+            }
+        }
+    }
 }
 
 void profile_runtime_on_mouse_report(uint8_t buttons, int8_t wheel) {
-    const int previous_profile = active_profile;
+    const int previous_profile = active_profile_index();
     const uint8_t pressed = buttons & ~previous_buttons;
     if (settings.pause_button != 0 && (pressed & (1u << (settings.pause_button - 1u))) != 0) {
         settings.enabled = !settings.enabled;
@@ -740,14 +831,20 @@ void profile_runtime_on_mouse_report(uint8_t buttons, int8_t wheel) {
     if ((settings.keyboard_cycle || (settings.cycle_button != 0 && is_pressed(settings.cycle_button))) && wheel != 0) {
         cycle_profile(wheel > 0 ? 1 : -1);
     }
-    if (active_profile != previous_profile) active_profile_changed = true;
+    if (active_profile_index() != previous_profile) active_profile_changed = true;
     previous_buttons = buttons;
     if (!should_stream()) reset_sequence();
 }
 
 bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
-    if (x == nullptr || y == nullptr || !should_stream() || sequence_finished || active_profile < 0) return false;
-    ProfileDefinition &profile = profiles[active_profile];
+    const uint32_t generation = profile_generation.load(std::memory_order_acquire);
+    const int index = active_profile_index();
+    if (x == nullptr || y == nullptr || !should_stream() || sequence_finished || index < 0) return false;
+    if (generation != profile_generation.load(std::memory_order_acquire) || index != active_profile_index()) {
+        reset_sequence();
+        return false;
+    }
+    ProfileDefinition &profile = profiles[index];
     if (!sequence_started) {
         sequence_started = true;
         const int64_t click_offset = profile.semi_auto && profile.options.auto_clicker
@@ -770,16 +867,26 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
         shot_active = false;
     }
     if (!shot_active) prepare_shot(profile, stance);
-    int32_t intended_x = round_kinematic(static_cast<float>(target_x) * smoothing_tick / smoothing_ticks_total);
-    int32_t intended_y = round_kinematic(static_cast<float>(target_y) * smoothing_tick / smoothing_ticks_total);
-    if (settings.humanizer_enabled && smoothing_tick < smoothing_ticks_total) {
-        // FPU-accelerated WindMouse biomechanical kinematic damping and physiological tremor simulation (~10 Hz)
-        const float amplitude = fmaxf(0.05f, 0.75f * settings.humanizer_strength);
-        const float damping = 1.0f - (static_cast<float>(smoothing_tick) / static_cast<float>(smoothing_ticks_total));
-        const float rad = static_cast<float>(smoothing_tick) * 0.06283185f;
-        intended_x = round_kinematic(static_cast<float>(intended_x) + (sinf(rad) * amplitude * damping));
-        intended_y = round_kinematic(static_cast<float>(intended_y) + (cosf(rad + 1.570796f) * amplitude * damping));
+    if (generation != profile_generation.load(std::memory_order_acquire) || index != active_profile_index()) {
+        reset_sequence();
+        return false;
     }
+    const int64_t kinematic_started_us = esp_timer_get_time();
+    const float progress = static_cast<float>(smoothing_tick) / static_cast<float>(smoothing_ticks_total);
+    const float elapsed_ms = static_cast<float>(bullet_index) * profile.shot_period_ms * fire_rate_multiplier(profile)
+        + static_cast<float>(smoothing_tick);
+    const KinematicPosition position = kinematic_position(
+        static_cast<float>(target_x), static_cast<float>(target_y), progress,
+        settings.humanizer_strength, settings.humanizer_enabled, bullet_index, elapsed_ms);
+    const int32_t intended_x = round_kinematic(position.x);
+    const int32_t intended_y = round_kinematic(position.y);
+    const uint32_t kinematic_elapsed_us = static_cast<uint32_t>(
+        fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - kinematic_started_us)));
+    kinematic_last_us.store(kinematic_elapsed_us, std::memory_order_release);
+    const uint32_t previous_max = kinematic_max_us.load(std::memory_order_relaxed);
+    if (kinematic_elapsed_us > previous_max) kinematic_max_us.store(kinematic_elapsed_us, std::memory_order_release);
+    kinematic_total_ticks.fetch_add(1, std::memory_order_relaxed);
+    if (kinematic_elapsed_us > 100u) kinematic_late_ticks.fetch_add(1, std::memory_order_relaxed);
     const int32_t delta_x = intended_x - sent_x;
     const int32_t delta_y = intended_y - sent_y;
     sent_x = intended_x;
@@ -788,9 +895,16 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     if (smoothing_tick > smoothing_ticks_total) {
         shot_active = false;
         waiting_between_shots = true;
-        next_due_us = now_us + inter_shot_pause_us(profile, stance);
+        // The next shot starts on the next cadence tick. The trajectory is
+        // continuous across the old attack/pause split; fire timing remains
+        // governed by profile_runtime_take_output_buttons().
+        next_due_us = now_us + 1000;
     } else {
         next_due_us = now_us + 1000;
+    }
+    if (generation != profile_generation.load(std::memory_order_acquire) || index != active_profile_index()) {
+        reset_sequence();
+        return false;
     }
     *x = static_cast<int16_t>(delta_x);
     *y = static_cast<int16_t>(delta_y);

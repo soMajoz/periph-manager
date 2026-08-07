@@ -13,7 +13,6 @@ pub struct ControlSettings {
     pub humanizer_enabled: bool,
     pub humanizer_strength: f32,
     pub hipfire_enabled: bool,
-    pub hipfire_multiplier: f32,
     pub crouch_timing_percent: f32,
     pub stand_timing_percent: f32,
     pub profile_cycle_bind: String,
@@ -33,7 +32,6 @@ impl Default for ControlSettings {
             humanizer_enabled: false,
             humanizer_strength: 1.0,
             hipfire_enabled: false,
-            hipfire_multiplier: 1.0,
             crouch_timing_percent: 100.0,
             stand_timing_percent: 100.0,
             profile_cycle_bind: "Left Alt".to_string(),
@@ -146,7 +144,6 @@ impl SavedControlState {
         self.control.sensitivity = self.control.sensitivity.clamp(0.01, 10.0);
         self.control.ads_sensitivity = self.control.ads_sensitivity.clamp(0.01, 10.0);
         self.control.humanizer_strength = self.control.humanizer_strength.clamp(0.1, 2.0);
-        self.control.hipfire_multiplier = self.control.hipfire_multiplier.clamp(0.1, 3.0);
         self.control.crouch_timing_percent = self.control.crouch_timing_percent.clamp(0.0, 100.0);
         self.control.stand_timing_percent = self.control.stand_timing_percent.clamp(0.0, 100.0);
         self.control.crouch_bind = normalize_bind(&self.control.crouch_bind);

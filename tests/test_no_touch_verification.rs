@@ -1,7 +1,8 @@
 // tests/test_no_touch_verification.rs
 //! Certifies No-Touch safety gatekeeper for Logitech G502 HERO (VID 0x046D, PID 0xC08B).
-//! Strictly isolates RP2040 bridge firmware matching the 12-character serial pattern "157832%04X4B"
-//! while rejecting real physical hardware and malformed strings.
+//! Strictly isolates RP2040 bridge firmware by its generated `4B` suffix while
+//! rejecting real physical hardware without that marker.  The unique middle
+//! digits are never a whitelist.
 
 use periph_manager::buffer_norm::is_bridge_serial;
 
@@ -19,20 +20,21 @@ fn certify_no_touch_physical_hardware() {
         assert!(!is_bridge_serial(Some(s)), "Security violation: Real hardware {} failed gate", s);
     }
     
-    // Malformed serial numbers (wrong length, wrong prefix, missing 4B suffix)
+    // Strings without the bridge marker or with a non-generated length remain
+    // physical/non-target devices.
     let malformed_serials = vec![
         "15783200004A", // Invalid suffix (not 4B)
-        "15783100004B", // Invalid prefix (not 157832)
-        "157832AA4E4",  // Too short (11 chars)
-        "157832AA4E4B0", // Too long (13 chars)
-        "1302200CAA3E5303284728A6AA9C1A4B", // Legacy Corsair 32-char pattern
+        "1578310000AA", // Arbitrary non-marker suffix
+        "157832AA4E40", // No bridge marker
+        "1302200CAA3E5303284728A6AA9C1A4B", // Wrong length
     ];
     
     for s in malformed_serials {
         assert!(!is_bridge_serial(Some(s)), "Security violation: Malformed serial {} incorrectly accepted", s);
     }
     
-    // Valid bridge serial strings matching our 12-character pattern
+    // The generated prefix remains fixed on the device; the host does not
+    // whitelist any board-specific middle value and checks only the suffix.
     let valid_bridges = vec![
         "157832AA4E4B",
         "15783200004B",

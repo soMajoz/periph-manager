@@ -16,13 +16,31 @@ struct HostBridgeStatus {
 using LegacyMotionCallback = bool (*)(int32_t x, int32_t y);
 using ProtocolOutputCallback = void (*)(const uint8_t *bytes, size_t length);
 
+enum class StateProtocolRoute : uint8_t {
+    Rp2040,
+    DirectUart,
+};
+
 // The PM1 protocol stores its canonical state on the ESP32 only and never
 // formats an existing LittleFS partition.
 bool state_protocol_init();
 // Commands can arrive through either the direct ESP32 UART/COM port
 // or the RP2040 link.  Replies always return through the originating route.
 void state_protocol_start(LegacyMotionCallback legacy_motion_callback);
-void state_protocol_process_line(const uint8_t *bytes, size_t length, ProtocolOutputCallback output_callback);
+void state_protocol_process_line(const uint8_t *bytes, size_t length,
+                                 StateProtocolRoute route,
+                                 ProtocolOutputCallback output_callback);
+// Event frames use a dedicated output path so unsolicited traffic never
+// blocks the command-response queue (or the USB HID callback).
+void state_protocol_set_event_output(StateProtocolRoute route,
+                                     ProtocolOutputCallback output_callback);
+// Marks an in-memory state transition.  The actual event frame is emitted by
+// a non-USB task so the HID callback never blocks on UART/HID back-pressure.
+void state_protocol_mark_runtime_changed();
+void state_protocol_mark_parameter_changed(const char *key, const char *value);
+void state_protocol_mark_metadata_changed(const char *changed);
+void state_protocol_mark_host_changed();
+void state_protocol_flush_events();
 // Persists an execution-state change raised by the physical mouse callback.
 // This path has no desktop dependency.
 void state_protocol_store_macro_enabled(bool enabled);

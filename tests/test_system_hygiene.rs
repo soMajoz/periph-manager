@@ -8,15 +8,30 @@ fn workspace_file(relative: &str) -> PathBuf {
 #[test]
 fn active_kinematic_paths_are_deterministic_and_entropy_free() {
     let host = fs::read_to_string(workspace_file("src/profile_engine.rs")).expect("profile engine source");
+    let kinematic = fs::read_to_string(workspace_file("src/kinematic.rs")).expect("host kinematic source");
     let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
         .expect("ESP32 profile runtime source");
 
     assert!(!host.contains("rand::thread_rng"));
     assert!(!controller.contains("esp_random"));
     assert!(!controller.contains("random_range_ms"));
-    assert!(host.contains("damping"));
-    assert!(controller.contains("damping"));
+    assert!(host.contains("kinematic_position"));
+    assert!(kinematic.contains("smoothstep"));
+    assert!(kinematic.contains("smoothstep_velocity"));
+    assert!(controller.contains("smoothstep"));
+    assert!(controller.contains("smoothstep_velocity"));
+    assert!(controller.contains("kinematic_max_us"));
+    assert!(controller.contains("esp_timer_get_time"));
     assert!(controller.contains("deterministic_cadence_ms"));
+}
+
+#[test]
+fn controller_trajectory_spans_the_full_shot_period_without_pause() {
+    let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
+        .expect("ESP32 profile runtime source");
+    assert!(controller.contains("ceilf(profile.shot_period_ms * timing_multiplier)"));
+    assert!(controller.contains("next_due_us = now_us + 1000"));
+    assert!(!controller.contains("inter_shot_pause_us"));
 }
 
 #[test]
@@ -95,6 +110,19 @@ fn desktop_uses_neutral_product_language_and_has_no_overlay_notifications() {
     assert!(!source.contains("MACRO PACK LIBRARY"));
     assert!(!source.contains("PREVIEW NOTIFICATION"));
     assert!(!source.contains("overlay_notification"));
+}
+
+#[test]
+fn desktop_runtime_state_uses_event_drain_instead_of_periodic_polling() {
+    let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
+    let sync = fs::read_to_string(workspace_file("src/device_sync.rs")).expect("device sync source");
+    let bus = fs::read_to_string(workspace_file("src/port_bus.rs")).expect("transport source");
+    assert!(main.contains("drain_controller_events"));
+    assert!(!main.contains("poll_runtime_status"));
+    assert!(!sync.contains("last_runtime_poll"));
+    assert!(!sync.contains("runtime_receiver"));
+    assert!(bus.contains("if line.starts_with(\"PM1 EVENT \")"));
+    assert!(bus.contains("self.accept_event_line(&line)"));
 }
 
 #[test]

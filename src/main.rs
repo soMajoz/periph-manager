@@ -6,6 +6,7 @@ mod console_log;
 mod device_state;
 mod device_sync;
 mod event_dispatcher;
+mod kinematic;
 mod macro_vault;
 mod port_bus;
 mod profile_firmware;
@@ -123,6 +124,7 @@ fn main() -> Result<(), eframe::Error> {
                 pending_preset_delete: None,
                 profile_engine,
                 selected_profile,
+                pending_profile_selection: None,
                 profile_status,
                 saved_control,
                 binding_capture: None,
@@ -203,6 +205,9 @@ struct TelebotDashboard {
     pending_preset_delete: Option<String>,
     profile_engine: ProfileEngine,
     selected_profile: String,
+    /// The most recent UI profile command awaiting the controller's event
+    /// acknowledgement.  Older runtime snapshots must not roll it back.
+    pending_profile_selection: Option<String>,
     profile_status: String,
     saved_control: SavedControlState,
     binding_capture: Option<BindCaptureTarget>,
@@ -1213,7 +1218,7 @@ impl TelebotDashboard {
                 changed |= ui.checkbox(&mut settings.auto_clicker, RichText::new("Auto clicker").size(13.5).strong().color(TEXT)).changed();
             }
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Hip-fire scale").size(13.5).strong().color(TEXT));
+                ui.label(RichText::new("Hip-fire modifier").size(13.5).strong().color(TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     changed |= ui.add_sized(
                         [80.0, 32.0],
@@ -1286,7 +1291,11 @@ impl TelebotDashboard {
 
     fn select_profile(&mut self, weapon: &str) {
         if self.profile_engine.profile(weapon).is_none() { return; }
+        if self.selected_profile == weapon {
+            return;
+        }
         self.selected_profile = weapon.to_string();
+        self.pending_profile_selection = Some(self.selected_profile.clone());
         self.active_modules_scroll_offset = 0.0;
         self.saved_control.selected_weapon = Some(self.selected_profile.clone());
         self.persist_hot_control_state();
@@ -1341,6 +1350,7 @@ impl TelebotDashboard {
             self.state.lock().is_attached = false;
             self.device_sync.on_disconnected();
             self.runtime_status = None;
+            self.pending_profile_selection = None;
             self.install_profile_engine(ProfileEngine::new());
             self.disconnect_requested = true;
             self.log_status = "Device link disconnected; releasing the controller handle…".to_string();
@@ -1377,6 +1387,7 @@ impl TelebotDashboard {
         if let Some(result) = self.device_sync.poll_hot_parameters() {
             if let Err(error) = result {
                 if error != "Controller operation cancelled." {
+                    self.pending_profile_selection = None;
                     self.console_log.push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
                     self.log_status = format!("Hot parameter sync failed: {error}");
                 }
@@ -1448,7 +1459,19 @@ impl TelebotDashboard {
     fn apply_runtime_status(&mut self, status: ControllerRuntimeStatus, allow_profile_sync: bool) {
         EventDispatcher::set_macro_execution_enabled(status.macro_enabled);
         if allow_profile_sync && self.profile_engine.profile(&status.active_profile).is_some() {
-            if self.selected_profile != status.active_profile {
+            let stale_for_pending_selection = self
+                .pending_profile_selection
+                .as_deref()
+                .is_some_and(|pending| pending != status.active_profile);
+            if stale_for_pending_selection {
+                // A snapshot queued before the S active_weapon command is
+                // still valid for pause/ADS state, but not for the profile
+                // selector.  Keep the optimistic latest selection until its
+                // matching parameter/runtime event arrives.
+            } else {
+                self.pending_profile_selection = None;
+            }
+            if !stale_for_pending_selection && self.selected_profile != status.active_profile {
                 self.selected_profile = status.active_profile.clone();
                 self.active_modules_scroll_offset = 0.0;
                 self.saved_control.selected_weapon = Some(status.active_profile.clone());
@@ -1460,6 +1483,7 @@ impl TelebotDashboard {
     fn apply_device_restore(&mut self, restored: RestoredState) {
         self.saved_control = restored.control_state;
         self.selected_profile = self.saved_control.selected_weapon.clone().unwrap_or_default();
+        self.pending_profile_selection = None;
         self.profile_status = "Controller state restored; PMFW profile data remains controller-owned.".to_string();
         self.selected_pack = None;
         self.pending_pack_delete = None;
@@ -1548,16 +1572,6 @@ impl TelebotDashboard {
         });
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             changed |= ui.checkbox(&mut control.hipfire_enabled, RichText::new("Hip-fire mode").size(12.5).strong().color(TEXT)).changed();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                changed |= ui.add_enabled(
-                    control.hipfire_enabled,
-                    egui::DragValue::new(&mut control.hipfire_multiplier)
-                        .range(0.1..=3.0)
-                        .speed(0.05)
-                        .min_decimals(2)
-                        .max_decimals(2),
-                ).changed();
-            });
         });
         for (label, value) in [
             ("ST % (Crouch Timing)", &mut control.crouch_timing_percent),
@@ -2116,6 +2130,13 @@ impl TelebotDashboard {
                     crouching: runtime.crouching,
                     keyboard_crouch: runtime.keyboard_crouch,
                     keyboard_ads: runtime.keyboard_ads,
+                    // Runtime events carry the authoritative state edges. The
+                    // optional calculation counters are sampled explicitly
+                    // from `PM1 RUNTIME` when diagnostics request them.
+                    kinematic_last_us: None,
+                    kinematic_max_us: None,
+                    kinematic_late_ticks: None,
+                    kinematic_total_ticks: None,
                 }, true);
             }
             ControllerEvent::Parameter(parameter) => {
@@ -2158,7 +2179,6 @@ impl TelebotDashboard {
             "humanizer_enabled" => flag(value).map(|v| { self.saved_control.control.humanizer_enabled = v; changed = true; }),
             "humanizer_strength" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.humanizer_strength = v; changed = true; }),
             "hipfire_en" => flag(value).map(|v| { self.saved_control.control.hipfire_enabled = v; changed = true; }),
-            "hipfire_mult" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.hipfire_multiplier = v; changed = true; }),
             "stp_crouch" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.crouch_timing_percent = v; changed = true; }),
             "stp_stand" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.stand_timing_percent = v; changed = true; }),
             "cycle_bind" => { self.saved_control.control.profile_cycle_bind = app_state::normalize_bind(value); changed = true; Some(()) },
@@ -2166,9 +2186,22 @@ impl TelebotDashboard {
             "ads_only" => flag(value).map(|v| { self.saved_control.control.ads_only_enabled = v; changed = true; }),
             "ads_bind" => { self.saved_control.control.ads_bind = app_state::normalize_bind(value); changed = true; Some(()) },
             "active_weapon" => {
+                if self
+                    .pending_profile_selection
+                    .as_deref()
+                    .is_some_and(|pending| pending != value)
+                {
+                    // An older parameter event can be queued ahead of the
+                    // acknowledgement for the latest profile click.  It is
+                    // not authoritative while that click is pending.
+                    return;
+                }
                 if self.profile_engine.profile(value).is_some() {
                     self.selected_profile = value.to_string();
                     self.saved_control.selected_weapon = Some(value.to_string());
+                    if self.pending_profile_selection.as_deref() == Some(value) {
+                        self.pending_profile_selection = None;
+                    }
                     self.active_modules_scroll_offset = 0.0;
                     changed = true;
                 }
@@ -2246,6 +2279,7 @@ mod runtime_status_tests {
             pending_preset_delete: None,
             profile_engine,
             selected_profile,
+            pending_profile_selection: None,
             profile_status: String::new(),
             saved_control,
             binding_capture: None,
@@ -2292,12 +2326,78 @@ mod runtime_status_tests {
             crouching: false,
             keyboard_crouch: false,
             keyboard_ads: false,
+            kinematic_last_us: None,
+            kinematic_max_us: None,
+            kinematic_late_ticks: None,
+            kinematic_total_ticks: None,
         }, false);
 
         assert_eq!(dashboard.selected_profile, "SAR");
         assert_eq!(dashboard.saved_control.selected_weapon.as_deref(), Some("SAR"));
         assert_eq!(dashboard.runtime_status.as_ref().map(|status| status.macro_enabled), Some(false));
         assert_eq!(dashboard.runtime_status.as_ref().map(|status| status.streaming), Some(false));
+    }
+
+    #[test]
+    fn stale_runtime_snapshot_does_not_roll_back_a_pending_profile_selection() {
+        let mut dashboard = dashboard_fixture();
+        dashboard.select_profile("AK47");
+        assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
+
+        dashboard.apply_runtime_status(ControllerRuntimeStatus {
+            macro_enabled: true,
+            streaming: false,
+            active_profile: "SAR".to_string(),
+            crouching: false,
+            keyboard_crouch: false,
+            keyboard_ads: false,
+            kinematic_last_us: None,
+            kinematic_max_us: None,
+            kinematic_late_ticks: None,
+            kinematic_total_ticks: None,
+        }, true);
+
+        assert_eq!(dashboard.selected_profile, "AK47");
+        assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
+
+        dashboard.apply_runtime_status(ControllerRuntimeStatus {
+            macro_enabled: true,
+            streaming: false,
+            active_profile: "AK47".to_string(),
+            crouching: false,
+            keyboard_crouch: false,
+            keyboard_ads: false,
+            kinematic_last_us: None,
+            kinematic_max_us: None,
+            kinematic_late_ticks: None,
+            kinematic_total_ticks: None,
+        }, true);
+        assert_eq!(dashboard.pending_profile_selection, None);
+        assert_eq!(dashboard.selected_profile, "AK47");
+    }
+
+    #[test]
+    fn stale_active_profile_parameter_does_not_roll_back_a_pending_selection() {
+        let mut dashboard = dashboard_fixture();
+        dashboard.select_profile("AK47");
+        dashboard.apply_controller_parameter("active_weapon", "SAR");
+        assert_eq!(dashboard.selected_profile, "AK47");
+        assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
+        dashboard.apply_controller_parameter("active_weapon", "AK47");
+        assert_eq!(dashboard.pending_profile_selection, None);
+    }
+
+    #[test]
+    fn hipfire_is_not_a_global_active_control() {
+        let source = include_str!("main.rs");
+        let controls = source
+            .split("fn render_controls_content")
+            .nth(1)
+            .and_then(|body| body.split("fn render_bind_button").next())
+            .expect("active controls renderer");
+        assert!(controls.contains("Hip-fire mode"));
+        assert!(!controls.contains("control.hipfire_multiplier"));
+        assert!(source.contains("Hip-fire modifier"));
     }
 
     #[test]

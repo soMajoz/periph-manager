@@ -22,10 +22,15 @@ add_executable(rp2040_mouse_bridge
     src/usb_descriptors.c
 )
 
+pico_generate_pio_header(rp2040_mouse_bridge
+    ${CMAKE_CURRENT_LIST_DIR}/src/uart_rx.pio
+    ${CMAKE_CURRENT_LIST_DIR}/src/uart_tx.pio
+)
+
 target_include_directories(rp2040_mouse_bridge PRIVATE src)
 target_link_libraries(rp2040_mouse_bridge
     pico_stdlib
-    hardware_uart
+    hardware_pio
     tinyusb_device
     tinyusb_board
 )

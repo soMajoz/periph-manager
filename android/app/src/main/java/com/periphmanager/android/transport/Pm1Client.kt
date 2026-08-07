@@ -8,6 +8,11 @@ import java.io.Closeable
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.LinkedHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 
 /**
@@ -21,6 +26,54 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
     // UsbSerialPort.read() is allowed to return a whole burst. Keep bytes
     // after the first newline so a multi-line `L` reply is not truncated.
     private val pendingBytes = ByteArrayOutputStream(512)
+    private val commandLock = Any()
+    private val responseLines = LinkedBlockingQueue<String>()
+    private val readerExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "pm1-event-reader").apply { isDaemon = true }
+    }
+    private val ackExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "pm1-event-ack").apply { isDaemon = true }
+    }
+    private val readerRunning = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private var eventListener: ((ControllerEvent) -> Unit)? = null
+    private var transportErrorListener: ((Throwable) -> Unit)? = null
+    private var eventTracker = EventSequenceTracker()
+
+    /**
+     * Starts the one long-lived reader and subscribes to ESP32 events.  The
+     * response queue still belongs to the serialized command path, so event
+     * frames can arrive while a profile/archive command is in flight without
+     * being mistaken for that command's reply.
+     */
+    @Throws(IOException::class)
+    fun startEventSession(
+        listener: (ControllerEvent) -> Unit,
+        onTransportError: (Throwable) -> Unit = {},
+    ): Boolean {
+        synchronized(commandLock) {
+            eventListener = listener
+            transportErrorListener = onTransportError
+            if (readerRunning.compareAndSet(false, true)) {
+                readerExecutor.execute { readerLoop() }
+            }
+            val response = requestLocked("SUBSCRIBE EVENTS")
+            if (!response.startsWith("PM1 EVENTS READY")) {
+                Log.i(TAG, "Controller does not support event mode: $response")
+                return false
+            }
+            parseReadyCursor(response)?.let { eventTracker.seedIfEmpty(it.first, it.second) }
+            return true
+        }
+    }
+
+    /** Re-subscribes after a sequence gap or a controller reboot. */
+    @Throws(IOException::class)
+    fun resubscribeEvents(): Boolean = synchronized(commandLock) {
+        val response = requestLocked("SUBSCRIBE EVENTS")
+        parseReadyCursor(response)?.let { eventTracker.seedIfEmpty(it.first, it.second) }
+        response.startsWith("PM1 EVENTS READY")
+    }
 
     @Throws(IOException::class)
     fun ping(): String = request("P")
@@ -175,9 +228,14 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
     }
 
     @Throws(IOException::class)
-    private fun request(command: String): String {
+    private fun request(command: String): String = synchronized(commandLock) {
+        requestLocked(command)
+    }
+
+    private fun requestLocked(command: String): String {
+        check(!closed.get()) { "PM1 client is closed" }
         port.write((command.trimEnd() + "\n").toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
-        return readProtocolLine()
+        return if (readerRunning.get()) takeResponseLine() else readProtocolLine()
     }
 
     private fun writeTransfer(bytes: ByteArray, command: String, responsePrefix: String, progress: (Int, Int) -> Unit) {
@@ -232,6 +290,81 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
         throw IOException("ESP32 produced too many diagnostic lines without a PM1 reply")
     }
 
+    private fun takeResponseLine(): String {
+        val deadline = System.nanoTime() + RESPONSE_TIMEOUT_MS * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            val remaining = deadline - System.nanoTime()
+            val line = responseLines.poll(remaining.coerceAtLeast(1L), TimeUnit.NANOSECONDS)
+                ?: throw IOException("ESP32 did not answer in time")
+            if (!isEspLogLine(line)) return line
+        }
+        throw IOException("ESP32 did not answer in time")
+    }
+
+    private fun readerLoop() {
+        try {
+            while (readerRunning.get() && !closed.get()) {
+                val line = try {
+                    readLine()
+                } catch (error: IOException) {
+                    // readLine has a finite deadline so a healthy but idle
+                    // controller simply wakes periodically without a busy
+                    // loop.  Transport exceptions after close are expected.
+                    if (closed.get() || !readerRunning.get()) break
+                    if (error.message == "ESP32 did not answer in time") continue
+                    throw error
+                }
+                if (line.startsWith("PM1 EVENT ")) {
+                    val event = runCatching { ControllerEventParser.parse(line) }
+                        .onFailure { Log.w(TAG, "Invalid controller event: $line", it) }
+                        .getOrNull() ?: continue
+                    when (eventTracker.observe(event.bootId, event.sequence)) {
+                        SequenceObservation.GAP,
+                        SequenceObservation.BOOT_CHANGED ->
+                            Log.w(TAG, "PM1 event cursor requires resync: ${event.bootId}/${event.sequence}")
+                        else -> Unit
+                    }
+                    runCatching { eventListener?.invoke(event) }
+                        .onFailure { Log.e(TAG, "Event listener failed", it) }
+                    sendEventAck(event)
+                } else {
+                    responseLines.put(line)
+                }
+            }
+        } catch (error: Throwable) {
+            if (!closed.get() && readerRunning.get()) {
+                Log.e(TAG, "PM1 event reader stopped", error)
+                runCatching { transportErrorListener?.invoke(error) }
+            }
+        } finally {
+            readerRunning.set(false)
+        }
+    }
+
+    private fun sendEventAck(event: ControllerEvent) {
+        // Never hold the reader behind a command writer.  An unsolicited
+        // event may arrive immediately before a command response; waiting for
+        // the writer lock here would deadlock the response waiter. ACKs have
+        // their own serialized writer and are fire-and-forget.
+        ackExecutor.execute {
+            synchronized(commandLock) {
+                if (closed.get()) return@synchronized
+                runCatching {
+                    val command = "EVENT ACK ${event.bootId} ${event.sequence}\n"
+                    port.write(command.toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
+                }.onFailure { Log.w(TAG, "Unable to ACK PM1 event", it) }
+            }
+        }
+    }
+
+    private fun parseReadyCursor(line: String): Pair<Int, Int>? {
+        if (!line.startsWith("PM1 EVENTS READY")) return null
+        val fields = line.split(Regex("\\s+"))
+        val boot = fields.firstOrNull { it.startsWith("boot=") }?.substringAfter('=')?.toIntOrNull() ?: return null
+        val sequence = fields.firstOrNull { it.startsWith("seq=") }?.substringAfter('=')?.toIntOrNull() ?: return null
+        return boot to sequence
+    }
+
     private fun isEspLogLine(line: String): Boolean {
         val plain = line.replace(ANSI_COLOR, "")
         return plain.matches(ESP_LOG_LINE)
@@ -262,7 +395,12 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
     }
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        readerRunning.set(false)
         runCatching { port.close() }
+        readerExecutor.shutdownNow()
+        ackExecutor.shutdownNow()
+        responseLines.clear()
     }
 
     companion object {

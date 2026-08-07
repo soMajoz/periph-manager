@@ -1005,6 +1005,7 @@ mod tests {
                 crouch_bind: "Left Ctrl".to_string(),
                 humanizer_enabled: true,
                 humanizer_strength: 1.4,
+                hipfire_enabled: true,
                 profile_cycle_bind: "Left Alt".to_string(),
                 macro_toggle_bind: "F6".to_string(),
                 ads_only_enabled: true,
@@ -1032,6 +1033,8 @@ mod tests {
         let params = hot_parameters_for_control_state(&state);
         assert!(params.contains(&("sensitivity".to_string(), "1.25".to_string())));
         assert!(params.contains(&("ads_only".to_string(), "1".to_string())));
+        assert!(params.contains(&("hipfire_en".to_string(), "1".to_string())));
+        assert!(!params.iter().any(|(key, _)| key == "hipfire_mult"));
         assert!(params.contains(&("active_weapon".to_string(), "SAR".to_string())));
         assert!(params.contains(&("w_SAR_bind".to_string(), "F7".to_string())));
         assert!(params.contains(&("w_SAR_muzzle".to_string(), "Muzzle Boost".to_string())));
@@ -1169,7 +1172,6 @@ pub fn merge_hot_parameters_into_control_state(
             "humanizer_enabled" => if let Some(value) = flag(value) { state.control.humanizer_enabled = value; },
             "humanizer_strength" => if let Ok(value) = value.parse() { state.control.humanizer_strength = value; },
             "hipfire_en" => if let Some(value) = flag(value) { state.control.hipfire_enabled = value; },
-            "hipfire_mult" => if let Ok(value) = value.parse() { state.control.hipfire_multiplier = value; },
             "stp_crouch" => if let Ok(value) = value.parse() { state.control.crouch_timing_percent = value; },
             "stp_stand" => if let Ok(value) = value.parse() { state.control.stand_timing_percent = value; },
             "cycle_bind" => state.control.profile_cycle_bind = crate::app_state::normalize_bind(value),
@@ -1245,7 +1247,6 @@ pub fn hot_parameters_for_control_state(state: &SavedControlState) -> Vec<(Strin
         ("humanizer_enabled".to_string(), flag(state.control.humanizer_enabled)),
         ("humanizer_strength".to_string(), number(state.control.humanizer_strength)),
         ("hipfire_en".to_string(), flag(state.control.hipfire_enabled)),
-        ("hipfire_mult".to_string(), number(state.control.hipfire_multiplier)),
         ("stp_crouch".to_string(), number(state.control.crouch_timing_percent)),
         ("stp_stand".to_string(), number(state.control.stand_timing_percent)),
         ("cycle_bind".to_string(), state.control.profile_cycle_bind.clone()),

@@ -47,7 +47,7 @@ const char *const PARAM_KEYS[] = {
     "sensitivity", "ads_sensitivity", "fov", "crouch_enabled", "crouch_bind",
     "humanizer_enabled", "humanizer_strength", "cycle_bind", "toggle_bind",
     "macro_enabled", "ads_only", "ads_bind", "active_weapon", "profile_order", "profile_names",
-    "hipfire_en", "hipfire_mult", "stp_crouch", "stp_stand", nullptr,
+    "hipfire_en", "stp_crouch", "stp_stand", nullptr,
 };
 const char *const WEAPON_NAMES[] = {
     "AK47", "LR300", "MP5A4", "THOMPSON", "Custom_SMG", "HMLMG", "M249", "SAR",
@@ -1043,13 +1043,15 @@ void send_host_status()
 
 void send_runtime_status()
 {
-    protocol_print("PM1 RUNTIME enabled=%u streaming=%u active=%s crouch=%u k_crouch=%u k_ads=%u\n",
+    protocol_print("PM1 RUNTIME enabled=%u streaming=%u active=%s crouch=%u k_crouch=%u k_ads=%u kin_last_us=%" PRIu32 " kin_max_us=%" PRIu32 " kin_late=%" PRIu32 " kin_ticks=%" PRIu32 "\n",
                    profile_runtime_macro_enabled() ? 1u : 0u,
                    profile_runtime_is_streaming() ? 1u : 0u,
                    profile_runtime_active_profile(),
                    profile_runtime_is_crouching() ? 1u : 0u,
                    profile_runtime_keyboard_crouch() ? 1u : 0u,
-                   profile_runtime_keyboard_ads() ? 1u : 0u);
+                   profile_runtime_keyboard_ads() ? 1u : 0u,
+                   profile_runtime_kinematic_last_us(), profile_runtime_kinematic_max_us(),
+                   profile_runtime_kinematic_late_ticks(), profile_runtime_kinematic_total_ticks());
 }
 
 void apply_keyboard_event(char *payload)
@@ -1126,6 +1128,21 @@ void process_command(char *command)
             return;
         }
         legacy_motion(static_cast<int32_t>(x), static_cast<int32_t>(y));
+    } else if (strncmp(command, "KIN BENCH", 9) == 0) {
+        char *payload = &command[9];
+        skip_spaces(payload);
+        char *end = nullptr;
+        const unsigned long requested = *payload == '\0' ? 512ul : strtoul(payload, &end, 10);
+        if (*payload != '\0' && (end == payload || *end != '\0')) {
+            send_error("ARGUMENT", "KIN BENCH requires an iteration count");
+            return;
+        }
+        const ProfileRuntimeKinematicBenchmark benchmark =
+            profile_runtime_run_kinematic_benchmark(static_cast<uint32_t>(requested));
+        protocol_print("PM1 KIN BENCH iterations=%" PRIu32 " total_us=%" PRIu32
+                       " max_us=%" PRIu32 " over_100us=%" PRIu32 " checksum=%.3f\n",
+                       benchmark.iterations, benchmark.total_us, benchmark.max_us,
+                       benchmark.over_budget, static_cast<double>(benchmark.checksum));
     } else if (strcmp(command, "P") == 0 || strcmp(command, "p") == 0) {
         protocol_print("OK_SAKURA_V2\n");
     } else if (strcmp(command, "R") == 0 || strcmp(command, "r") == 0) {

@@ -17,6 +17,6 @@ enum {
 #define CFG_TUD_HID_EP_BUFSIZE_VENDOR  20
 
 extern const uint8_t hid_report_desc_mi00[73];
-extern const uint8_t hid_report_desc_mi01[174];
+extern const uint8_t hid_report_desc_mi01[187];
 
 #endif // USB_DESCRIPTORS_H

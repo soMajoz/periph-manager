@@ -41,3 +41,23 @@ bool profile_runtime_keyboard_ads();
 bool profile_runtime_is_crouching();
 bool profile_runtime_take_macro_enabled_change(bool *enabled);
 bool profile_runtime_take_active_profile_change(char *output, size_t output_size);
+
+// In-memory execution telemetry. These counters are read by the PM1 runtime
+// status command and never participate in motion decisions.
+uint32_t profile_runtime_kinematic_last_us();
+uint32_t profile_runtime_kinematic_max_us();
+uint32_t profile_runtime_kinematic_late_ticks();
+uint32_t profile_runtime_kinematic_total_ticks();
+
+struct ProfileRuntimeKinematicBenchmark {
+    uint32_t iterations;
+    uint32_t total_us;
+    uint32_t max_us;
+    uint32_t over_budget;
+    float checksum;
+};
+
+// Runs the same trajectory function used by autonomous execution without
+// emitting any HID movement. This is a diagnostic command for measuring the
+// ESP32-S3 calculation budget on the actual target CPU.
+ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_t iterations);

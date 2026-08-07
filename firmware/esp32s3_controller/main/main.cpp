@@ -28,6 +28,8 @@ static const char *TAG = "periph_host";
 
 static constexpr uart_port_t RP2040_UART = UART_NUM_1;
 static constexpr uart_port_t DESKTOP_UART = UART_NUM_0;
+// Wiring: ESP32 GPIO17 (TX) -> RP2040 GP0 (RX),
+// RP2040 GP1 (TX) -> ESP32 GPIO18 (RX).
 static constexpr int RP2040_UART_TX_PIN = 17;
 static constexpr int RP2040_UART_RX_PIN = 18;
 // A 13-byte mouse frame takes more than 1 ms at 115200 baud.  1 Mbit/s is
@@ -144,8 +146,10 @@ static QueueHandle_t mouse_events = nullptr;
 static QueueHandle_t hid_events = nullptr;
 static QueueHandle_t pm_commands = nullptr;
 static QueueHandle_t rp_responses = nullptr;
+static QueueHandle_t rp_event_responses = nullptr;
 static QueueHandle_t rp_response_acks = nullptr;
 static SemaphoreHandle_t rp_uart_mutex = nullptr;
+static SemaphoreHandle_t desktop_uart_mutex = nullptr;
 static volatile bool rp_response_reset_requested = false;
 static volatile bool rp_reset_ack_requested = false;
 static hid_host_device_handle_t active_mouse = nullptr;
@@ -552,18 +556,44 @@ static void pm_protocol_output(const uint8_t *bytes, size_t length)
     }
 }
 
+static void pm_protocol_event_output(const uint8_t *bytes, size_t length)
+{
+    if (rp_event_responses == nullptr || bytes == nullptr || length == 0) return;
+    const size_t fragments = (length + LINK_FRAGMENT_DATA - 1) / LINK_FRAGMENT_DATA;
+    // Admission is all-or-nothing: accepting only the first half of an event
+    // would make the RP2040 acknowledge a fragment that can never be retried.
+    if (uxQueueSpacesAvailable(rp_event_responses) < fragments) return;
+    for (size_t offset = 0; offset < length; offset += LINK_FRAGMENT_DATA) {
+        const size_t chunk_length = (length - offset) > LINK_FRAGMENT_DATA ? LINK_FRAGMENT_DATA : (length - offset);
+        ResponseFragment fragment = {};
+        fragment.flags = (offset == 0 ? LINK_FLAG_START : 0)
+            | (offset + chunk_length == length ? LINK_FLAG_END : 0);
+        fragment.length = static_cast<uint8_t>(chunk_length);
+        memcpy(fragment.data, bytes + offset, chunk_length);
+        xQueueSend(rp_event_responses, &fragment, 0);
+    }
+}
+
 static void direct_uart_output(const uint8_t *bytes, size_t length)
 {
+    if (desktop_uart_mutex != nullptr) xSemaphoreTake(desktop_uart_mutex, portMAX_DELAY);
     uart_write_bytes(DESKTOP_UART, reinterpret_cast<const char *>(bytes), length);
+    if (desktop_uart_mutex != nullptr) xSemaphoreGive(desktop_uart_mutex);
 }
 
 static void response_uart_task(void *)
 {
+    enum class ResponseStream : uint8_t { None, Event, Command };
+    ResponseStream active_stream = ResponseStream::None;
+    bool prefer_event = true;
     while (true) {
         if (rp_response_reset_requested) {
             rp_response_reset_requested = false;
             xQueueReset(rp_response_acks);
             xQueueReset(rp_responses);
+            xQueueReset(rp_event_responses);
+            active_stream = ResponseStream::None;
+            prefer_event = true;
             if (rp_reset_ack_requested) {
                 rp_reset_ack_requested = false;
                 const uint8_t acknowledgement = 1;
@@ -572,7 +602,33 @@ static void response_uart_task(void *)
             }
         }
         ResponseFragment fragment = {};
-        if (xQueueReceive(rp_responses, &fragment, pdMS_TO_TICKS(20)) != pdPASS) {
+        bool received = false;
+        if (active_stream == ResponseStream::Event) {
+            received = xQueueReceive(rp_event_responses, &fragment, pdMS_TO_TICKS(20)) == pdPASS;
+        } else if (active_stream == ResponseStream::Command) {
+            received = xQueueReceive(rp_responses, &fragment, pdMS_TO_TICKS(20)) == pdPASS;
+        } else if (prefer_event) {
+            received = xQueueReceive(rp_event_responses, &fragment, 0) == pdPASS;
+            if (received) {
+                active_stream = ResponseStream::Event;
+                prefer_event = false;
+            } else if (xQueueReceive(rp_responses, &fragment, pdMS_TO_TICKS(20)) == pdPASS) {
+                received = true;
+                active_stream = ResponseStream::Command;
+                prefer_event = true;
+            }
+        } else {
+            received = xQueueReceive(rp_responses, &fragment, 0) == pdPASS;
+            if (received) {
+                active_stream = ResponseStream::Command;
+                prefer_event = true;
+            } else if (xQueueReceive(rp_event_responses, &fragment, pdMS_TO_TICKS(20)) == pdPASS) {
+                received = true;
+                active_stream = ResponseStream::Event;
+                prefer_event = false;
+            }
+        }
+        if (!received) {
             continue;
         }
         uint8_t payload[LINK_MAX_PAYLOAD] = {fragment.flags, fragment.length};
@@ -587,6 +643,8 @@ static void response_uart_task(void *)
         // If an ACK or fragment is dropped over UART, retransmit after 50ms.
         bool cancelled = false;
         bool acknowledged = false;
+        bool dropped_event = false;
+        uint32_t retry_count = 0;
         while (!acknowledged) {
             if (rp_response_reset_requested) {
                 cancelled = true;
@@ -597,12 +655,39 @@ static void response_uart_task(void *)
             if (xQueueReceive(rp_response_acks, &acknowledgement_sequence, pdMS_TO_TICKS(50)) == pdPASS &&
                 acknowledgement_sequence == sequence) {
                 acknowledged = true;
+                break;
             }
+            // An unsolicited event must never hold the command response
+            // stream hostage forever. If the bridge stopped accepting one
+            // event fragment while a stale USB IN transfer is discarded,
+            // reset only the RP link and let queued S/Q/L replies through.
+            // The desktop observes the sequence gap and requests a fresh
+            // runtime snapshot after the link is healthy again.
+            if (active_stream == ResponseStream::Event && ++retry_count >= 20) {
+                ESP_LOGW(TAG, "event fragment stalled; resetting RP2040 response link");
+                const uint8_t reset = 1;
+                send_control_frame_with_sequence(LINK_TYPE_RESET, &reset, sizeof(reset), control_packet_sequence++);
+                xQueueReset(rp_response_acks);
+                xQueueReset(rp_event_responses);
+                active_stream = ResponseStream::None;
+                prefer_event = false;
+                dropped_event = true;
+                break;
+            }
+        }
+        if (dropped_event) {
+            continue;
+        }
+        if ((fragment.flags & LINK_FLAG_END) != 0) {
+            active_stream = ResponseStream::None;
         }
         if (cancelled) {
             rp_response_reset_requested = false;
             xQueueReset(rp_response_acks);
             xQueueReset(rp_responses);
+            xQueueReset(rp_event_responses);
+            active_stream = ResponseStream::None;
+            prefer_event = true;
             if (rp_reset_ack_requested) {
                 rp_reset_ack_requested = false;
                 const uint8_t reset_acknowledgement = 1;
@@ -730,7 +815,11 @@ static void pm_command_task(void *)
         if (xQueueReceive(pm_commands, &command, portMAX_DELAY) == pdPASS) {
             state_protocol_process_line(command.data, command.length,
                                         command.reply_route == PmReplyRoute::DirectUart
+                                            ? StateProtocolRoute::DirectUart
+                                            : StateProtocolRoute::Rp2040,
+                                        command.reply_route == PmReplyRoute::DirectUart
                                             ? direct_uart_output : pm_protocol_output);
+            state_protocol_flush_events();
         }
     }
 }
@@ -742,6 +831,7 @@ static void mouse_uart_task(void *)
         // Persist only the latest runtime state outside the HID callback.  A
         // flash commit here no longer delays mouse reports or profile binds.
         state_protocol_flush_runtime_persistence();
+        state_protocol_flush_events();
         MouseEvent event = {};
         // Prepared profiles use the source macro's 1 ms smoothing cadence.
         // While firing, do not sleep through ten table steps: wake each tick;
@@ -787,12 +877,14 @@ static void deselect_mouse_if_active(hid_host_device_handle_t handle, const hid_
 {
     if (active_mouse == handle) {
         current_physical_buttons = 0;
+        state_protocol_mark_runtime_changed();
         enqueue_mouse_event({MOUSE_EVENT_DISCONNECTED, 0, 0, 0, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL});
         ++usb_host_event_count;
         usb_host_last_event = MOUSE_EVENT_DISCONNECTED;
         active_mouse = nullptr;
         active_mouse_addr = 0;
         active_mouse_iface = 0;
+        state_protocol_mark_host_changed();
         ESP_LOGI(TAG, "USB mouse disconnected");
     }
     (void)params;
@@ -832,6 +924,7 @@ static void hid_interface_callback(hid_host_device_handle_t handle,
     }
     current_physical_buttons = mouse_event.buttons;
     profile_runtime_on_mouse_report(mouse_event.buttons, static_cast<int8_t>(mouse_event.wheel));
+    state_protocol_mark_runtime_changed();
     bool macro_enabled = true;
     if (profile_runtime_take_macro_enabled_change(&macro_enabled)) {
         state_protocol_store_macro_enabled(macro_enabled);
@@ -893,6 +986,7 @@ static void start_hid_interface(hid_host_device_handle_t handle)
     active_mouse = handle;
     active_mouse_addr = params.addr;
     active_mouse_iface = params.iface_num;
+    state_protocol_mark_host_changed();
     enqueue_mouse_event({MOUSE_EVENT_CONNECTED, 0, 0, 0, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL});
     ++usb_host_event_count;
     usb_host_last_event = MOUSE_EVENT_CONNECTED;
@@ -979,12 +1073,21 @@ extern "C" void app_main(void)
     hid_events = xQueueCreate(12, sizeof(HidEvent));
     pm_commands = xQueueCreate(4, sizeof(PmCommand));
     rp_responses = xQueueCreate(8, sizeof(ResponseFragment));
+    rp_event_responses = xQueueCreate(8, sizeof(ResponseFragment));
     rp_response_acks = xQueueCreate(2, sizeof(uint8_t));
     rp_uart_mutex = xSemaphoreCreateMutex();
+    desktop_uart_mutex = xSemaphoreCreateMutex();
     configASSERT(mouse_events != nullptr && hid_events != nullptr && pm_commands != nullptr &&
-                 rp_responses != nullptr && rp_response_acks != nullptr && rp_uart_mutex != nullptr);
+                 rp_responses != nullptr && rp_event_responses != nullptr && rp_response_acks != nullptr && rp_uart_mutex != nullptr &&
+                 desktop_uart_mutex != nullptr);
     state_protocol_start(enqueue_legacy_motion);
-    xTaskCreatePinnedToCore(mouse_uart_task, "mouse_uart", 3072, nullptr, 2, nullptr, 0);
+    state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
+    state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
+    // The mouse task also drains the event journal.  Event frames use bounded
+    // Base64/formatting buffers and therefore need more stack than the old
+    // motion-only loop; 3 KiB caused an immediate watchdog reboot after the
+    // event-channel firmware was flashed, leaving the USB host unpowered.
+    xTaskCreatePinnedToCore(mouse_uart_task, "mouse_uart", 8192, nullptr, 2, nullptr, 0);
     xTaskCreatePinnedToCore(rp_uart_rx_task, "rp_uart_rx", 4096, nullptr, 4, nullptr, 0);
     // Archive/profile responses format base64 buffers on the command task
     // stack.  4 KiB was enough for short status lines but overflowed during

@@ -1,8 +1,9 @@
 // RP2040 bridge: USB HID mouse plus a private MI_01 Interrupt IN/OUT
 // transport.  The legacy Feature Report callbacks remain available for
 // compatibility, but the desktop client uses the isolated interrupt queues.
-// UART0 GP0/GP1 connects only to the ESP32-S3.  Mouse reports travel ESP->RP
-// as 0xA5 frames; controller state travels in both directions as 0x5A frames.
+// A PIO UART connects the user's fixed wiring: ESP32 GPIO17 TX -> RP2040 GP0
+// RX, and RP2040 GP1 TX -> ESP32 GPIO18 RX. Mouse reports travel ESP->RP as
+// 0xA5 frames; controller state travels in both directions as 0x5A frames.
 
 #include "tinyusb_api_check.h"
 
@@ -11,12 +12,14 @@
 #include <string.h>
 
 
-#include "hardware/gpio.h"
-#include "hardware/irq.h"
-#include "hardware/uart.h"
+#include "hardware/pio.h"
+#include "hardware/clocks.h"
 #include "pico/stdlib.h"
 #include "pico/time.h"
 #include "tusb.h"
+
+#include "uart_rx.pio.h"
+#include "uart_tx.pio.h"
 
 #include "aux_interfaces.h"
 #include "mouse_protocol.h"
@@ -51,6 +54,8 @@ enum {
     FEATURE_QUEUE_LENGTH = 32,
     HID_CONTROL_REPORT_ID = VENDOR_REPORT_ID_LONG,
     HID_FEATURE_BYTES = 63,
+    HID_FLAG_START = 1u << 7,
+    HID_FLAG_END = 1u << 6,
     HID_RESET_FLAG = 1u << 7,
 };
 
@@ -94,35 +99,77 @@ static bool delivered_response_valid;
 static uint8_t delivered_response_sequence;
 static uint16_t delivered_response_signature;
 static bool reset_ack_pending;
+static bool mi01_resync_required;
+static bool mi01_resync_marker_queued;
 
 static pm1_ring_buffer_t mi01_rx_ring;
 static pm1_ring_buffer_t mi01_tx_ring;
 
-#define UART_RX_BUFFER_SIZE 16384
-static uint8_t uart_rx_buffer[UART_RX_BUFFER_SIZE];
-static volatile uint16_t uart_rx_head = 0;
-static volatile uint16_t uart_rx_tail = 0;
+static PIO link_pio = pio0;
+static uint link_rx_sm;
+static uint link_tx_sm;
 
-static void on_uart_rx(void)
+static float pio_uart_clock_divider(void)
 {
-    while (uart_is_readable(uart0)) {
-        const uint8_t ch = uart_getc(uart0);
-        const uint16_t next_head = (uart_rx_head + 1) % UART_RX_BUFFER_SIZE;
-        if (next_head != uart_rx_tail) {
-            uart_rx_buffer[uart_rx_head] = ch;
-            uart_rx_head = next_head;
-        }
-    }
+    return (float)clock_get_hz(clk_sys) / (8.0f * (float)UART_BAUD);
+}
+
+static void pio_uart_init(void)
+{
+    const uint rx_pin = 0;
+    const uint tx_pin = 1;
+    const uint rx_offset = pio_add_program(link_pio, &uart_rx_program);
+    const uint tx_offset = pio_add_program(link_pio, &uart_tx_program);
+
+    link_rx_sm = pio_claim_unused_sm(link_pio, true);
+    link_tx_sm = pio_claim_unused_sm(link_pio, true);
+
+    pio_sm_config rx_config = uart_rx_program_get_default_config(rx_offset);
+    sm_config_set_in_pins(&rx_config, rx_pin);
+    sm_config_set_jmp_pin(&rx_config, rx_pin);
+    sm_config_set_in_shift(&rx_config, true, true, 8);
+    sm_config_set_fifo_join(&rx_config, PIO_FIFO_JOIN_RX);
+    sm_config_set_clkdiv(&rx_config, pio_uart_clock_divider());
+    pio_gpio_init(link_pio, rx_pin);
+    pio_sm_set_consecutive_pindirs(link_pio, link_rx_sm, rx_pin, 1, false);
+    pio_sm_init(link_pio, link_rx_sm, rx_offset, &rx_config);
+
+    pio_sm_config tx_config = uart_tx_program_get_default_config(tx_offset);
+    sm_config_set_out_pins(&tx_config, tx_pin, 1);
+    sm_config_set_set_pins(&tx_config, tx_pin, 1);
+    sm_config_set_out_shift(&tx_config, true, false, 32);
+    sm_config_set_fifo_join(&tx_config, PIO_FIFO_JOIN_TX);
+    sm_config_set_clkdiv(&tx_config, pio_uart_clock_divider());
+    pio_gpio_init(link_pio, tx_pin);
+    pio_sm_set_consecutive_pindirs(link_pio, link_tx_sm, tx_pin, 1, true);
+    pio_sm_init(link_pio, link_tx_sm, tx_offset, &tx_config);
+
+    pio_sm_set_enabled(link_pio, link_rx_sm, true);
+    pio_sm_set_enabled(link_pio, link_tx_sm, true);
 }
 
 static bool rx_buffer_pop(uint8_t *byte)
 {
-    if (uart_rx_head == uart_rx_tail) {
+    if (pio_sm_is_rx_fifo_empty(link_pio, link_rx_sm)) {
         return false;
     }
-    *byte = uart_rx_buffer[uart_rx_tail];
-    uart_rx_tail = (uart_rx_tail + 1) % UART_RX_BUFFER_SIZE;
+    // With right-shift + autopush, the received byte is left-justified in
+    // the 32-bit RX FIFO word.
+    *byte = (uint8_t)(pio_sm_get(link_pio, link_rx_sm) >> 24u);
     return true;
+}
+
+static void pio_uart_write_byte(uint8_t byte)
+{
+    const uint32_t framed = ((uint32_t)1u << 9u) | ((uint32_t)byte << 1u);
+    pio_sm_put_blocking(link_pio, link_tx_sm, framed);
+}
+
+static void pio_uart_write_bytes(const uint8_t *data, size_t length)
+{
+    for (size_t index = 0; index < length; ++index) {
+        pio_uart_write_byte(data[index]);
+    }
 }
 
 static uint8_t crc8(const uint8_t *data, size_t length)
@@ -186,7 +233,8 @@ static bool queue_feature_fragment(uint8_t sequence, const uint8_t *payload, siz
     }
     feature_fragment_t *fragment = &feature_queue[feature_write];
     fragment->sequence = sequence;
-    fragment->flags = payload[0];
+    fragment->flags = ((payload[0] & LINK_FLAG_START) != 0 ? HID_FLAG_START : 0)
+        | ((payload[0] & LINK_FLAG_END) != 0 ? HID_FLAG_END : 0);
     fragment->length = payload[1];
     memcpy(fragment->data, &payload[2], fragment->length);
     feature_write = next;
@@ -211,6 +259,8 @@ static void reset_feature_state(void)
     pending_response_mi01 = false;
     delivered_response_valid = false;
     reset_ack_pending = false;
+    mi01_resync_required = false;
+    mi01_resync_marker_queued = false;
 }
 
 static void send_control_frame(uint8_t type, const uint8_t *payload, size_t payload_length)
@@ -225,13 +275,25 @@ static void send_control_frame(uint8_t type, const uint8_t *payload, size_t payl
     packet[3] = type;
     memcpy(&packet[4], payload, payload_length);
     packet[4 + payload_length] = crc8(&packet[1], 3 + payload_length);
-    uart_write_blocking(uart0, packet, 5 + payload_length);
+    pio_uart_write_bytes(packet, 5 + payload_length);
 }
 
 static void send_response_ack(uint8_t sequence)
 {
     const uint8_t acknowledgement[2] = {1, sequence};
     send_control_frame(LINK_TYPE_RESPONSE_ACK, acknowledgement, sizeof(acknowledgement));
+}
+
+static uint8_t hid_flags_to_link(uint8_t flags)
+{
+    return ((flags & HID_FLAG_START) != 0 ? LINK_FLAG_START : 0)
+        | ((flags & HID_FLAG_END) != 0 ? LINK_FLAG_END : 0);
+}
+
+static uint8_t link_flags_to_hid(uint8_t flags)
+{
+    return ((flags & LINK_FLAG_START) != 0 ? HID_FLAG_START : 0)
+        | ((flags & LINK_FLAG_END) != 0 ? HID_FLAG_END : 0);
 }
 
 static bool queue_mi01_report(uint8_t flags, uint8_t length, const uint8_t *data)
@@ -246,7 +308,23 @@ static bool queue_mi01_report(uint8_t flags, uint8_t length, const uint8_t *data
     if (length > 0) {
         memcpy(&report[3], data, length);
     }
-    return ring_push(&mi01_tx_ring, report, PM1_FRAME_SIZE);
+    if (!ring_push(&mi01_tx_ring, report, PM1_FRAME_SIZE)) {
+        // Never silently drop a PM1 fragment.  The next available IN slot
+        // carries an explicit resync line, so the host can discard its
+        // partial assembly and request a fresh EVENTS snapshot.
+        mi01_resync_required = true;
+        return false;
+    }
+    return true;
+}
+
+static void queue_mi01_resync_marker(void)
+{
+    if (!mi01_resync_required || mi01_resync_marker_queued) return;
+    static const uint8_t marker[] = "PM1 ERROR RESYNC\n";
+    if (queue_mi01_report(HID_FLAG_START | HID_FLAG_END, (uint8_t)(sizeof(marker) - 1), marker)) {
+        mi01_resync_marker_queued = true;
+    }
 }
 
 static void process_mouse_packet(const uint8_t *packet)
@@ -318,11 +396,17 @@ static void process_control_packet(const uint8_t *packet, size_t length)
             // only the legacy Feature queue accepted it, retry the MI_01
             // enqueue now that space may have become available.
             if (pending_response_mi01) {
-                send_response_ack(packet[2]);
+                // The original fragment is still waiting for Interrupt IN
+                // delivery.  Keep the UART sender paused; acknowledging a
+                // retry here would reintroduce ring overrun under load.
             } else if (packet[1] >= 2 &&
-                       queue_mi01_report(packet[4], (uint8_t)(packet[1] - 2), &packet[6])) {
+                       queue_mi01_report(link_flags_to_hid(packet[4]),
+                                         (uint8_t)(packet[1] - 2), &packet[6])) {
                 pending_response_mi01 = true;
-                send_response_ack(packet[2]);
+                // The retry is now queued for Interrupt IN.  Keep the UART
+                // sender back-pressured until TinyUSB accepts that report;
+                // acknowledging here would allow the next fragment to race
+                // ahead and recreate the MI_01 ring overflow.
             }
             return;
         }
@@ -331,21 +415,28 @@ static void process_control_packet(const uint8_t *packet, size_t length)
             send_response_ack(packet[2]);
             return;
         }
-        const bool queued_feature = queue_feature_fragment(packet[2], &packet[4], packet[1]);
+        // MI_01 is the authoritative transport for the desktop client.  Do
+        // not admit a fragment to the legacy Feature queue first: if MI_01
+        // is temporarily full, treating the Feature copy as accepted leaves
+        // ESP32 waiting forever for an ACK that the Interrupt host will
+        // never receive.  Queue the interrupt copy first and only mirror it
+        // to the legacy queue after successful admission.
         const bool queued_mi01 = packet[1] >= 2 &&
-            queue_mi01_report(packet[4], (uint8_t)(packet[1] - 2), &packet[6]);
-        if (queued_feature || queued_mi01) {
+            queue_mi01_report(link_flags_to_hid(packet[4]),
+                              (uint8_t)(packet[1] - 2), &packet[6]);
+        if (queued_mi01) {
+            (void)queue_feature_fragment(packet[2], &packet[4], packet[1]);
+        }
+        if (queued_mi01) {
             pending_response_valid = true;
             pending_response_mi01 = queued_mi01;
             pending_response_sequence = packet[2];
             pending_response_signature = signature;
-            // The MI_01 path is interrupt based, so there is no subsequent
-            // GET_REPORT callback from which to acknowledge the UART frame.
-            // A successful private-queue copy provides the required
-            // back-pressure; the host will fetch the queued report via IN.
-            if (queued_mi01) {
-                send_response_ack(packet[2]);
-            }
+            // The MI_01 path is interrupt based.  Do not acknowledge merely
+            // because the fragment entered the private ring: ESP32 would
+            // immediately send the next fragment and a slow host could fill
+            // the ring before Windows fetched the first report.  The ACK is
+            // emitted after tud_hid_n_report() accepts this frame below.
         }
     }
 }
@@ -460,7 +551,7 @@ static void process_mi01_rx_frame(const uint8_t *frame)
         return;
     }
     uint8_t payload[LINK_MAX_PAYLOAD] = {0};
-    payload[0] = flags;
+    payload[0] = hid_flags_to_link(flags);
     payload[1] = length;
     memcpy(&payload[2], &frame[3], length);
     send_control_frame(LINK_TYPE_COMMAND, payload, (size_t)length + 2);
@@ -474,6 +565,7 @@ static void process_mi01_transport(void)
         // forward only from the private queue, never from TinyUSB's storage.
         process_mi01_rx_frame(rx_frame);
     }
+    queue_mi01_resync_marker();
     if (tud_hid_n_ready(ITF_NUM_VENDOR) && mi01_tx_ring.count > 0) {
         uint8_t tx_frame[PM1_FRAME_SIZE];
         if (ring_peek(&mi01_tx_ring, tx_frame) &&
@@ -483,6 +575,18 @@ static void process_mi01_transport(void)
             tud_hid_n_report(ITF_NUM_VENDOR, VENDOR_REPORT_ID_LONG,
                              &tx_frame[1], PM1_FRAME_SIZE - 1)) {
             (void)ring_pop(&mi01_tx_ring, tx_frame);
+            // Admission into TinyUSB means the previous interrupt-IN report
+            // was consumed by the host.  Only now release the matching UART
+            // fragment so ESP32 cannot outrun the HID reader and overflow
+            // this ring during F/G/PMFW streams.
+            if (pending_response_valid && pending_response_mi01) {
+                send_response_ack(pending_response_sequence);
+                delivered_response_valid = true;
+                delivered_response_sequence = pending_response_sequence;
+                delivered_response_signature = pending_response_signature;
+                pending_response_valid = false;
+                pending_response_mi01 = false;
+            }
         }
     }
 }
@@ -492,16 +596,7 @@ int main(void)
     ring_init(&mi01_rx_ring);
     ring_init(&mi01_tx_ring);
 
-    uart_init(uart0, UART_BAUD);
-    gpio_set_function(0, GPIO_FUNC_UART); // GP0: ESP32 GPIO18 RX
-    gpio_set_function(1, GPIO_FUNC_UART); // GP1: ESP32 GPIO17 TX
-    uart_set_format(uart0, 8, 1, UART_PARITY_NONE);
-    uart_set_hw_flow(uart0, false, false);
-    uart_set_fifo_enabled(uart0, true);
-
-    irq_set_exclusive_handler(UART0_IRQ, on_uart_rx);
-    irq_set_enabled(UART0_IRQ, true);
-    uart_set_irq_enables(uart0, true, false);
+    pio_uart_init();
 
     const tusb_rhport_init_t usb_config = {
         .role = TUSB_ROLE_DEVICE,

@@ -75,6 +75,20 @@ pub struct ControllerRuntimeStatus {
     pub crouching: bool,
     pub keyboard_crouch: bool,
     pub keyboard_ads: bool,
+    pub kinematic_last_us: Option<u32>,
+    pub kinematic_max_us: Option<u32>,
+    pub kinematic_late_ticks: Option<u32>,
+    pub kinematic_total_ticks: Option<u32>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KinematicBenchmark {
+    pub iterations: u32,
+    pub total_us: u32,
+    pub max_us: u32,
+    pub over_budget: u32,
+    pub checksum: f32,
 }
 
 pub fn parse_pm1_caps(line: &str) -> Result<DeviceCapabilities, String> {
@@ -401,6 +415,17 @@ impl BusInterface {
     #[allow(dead_code)]
     pub fn runtime_status(&mut self) -> Result<ControllerRuntimeStatus, String> {
         parse_runtime_status(&self.request_line_matching("T", |line| line.starts_with("PM1 RUNTIME"))?)
+    }
+
+    /// Runs the controller-side kinematic calculation without emitting HID
+    /// movement. This is intentionally an explicit diagnostic command rather
+    /// than part of the event/polling path.
+    #[allow(dead_code)]
+    pub fn kinematic_benchmark(&mut self, iterations: u32) -> Result<KinematicBenchmark, String> {
+        parse_kinematic_benchmark(&self.request_line_matching(
+            &format!("KIN BENCH {iterations}"),
+            |line| line.starts_with("PM1 KIN BENCH") || line.starts_with("PM1 ERROR"),
+        )?)
     }
 
     pub fn set_hot_parameter(&mut self, key: &str, value: &str) -> Result<(), String> {
@@ -973,6 +998,7 @@ mod tests {
     use super::{
         check_capacity, clamp_transfer_progress, parse_pm1_caps, parse_pmfw_data_header,
         parse_hot_parameters_header, parse_hot_parameters_lines, parse_runtime_status,
+        parse_kinematic_benchmark,
         DeviceCapabilities,
     };
 
@@ -1062,6 +1088,31 @@ mod tests {
     }
 
     #[test]
+    fn runtime_status_exposes_optional_kinematic_metrics() {
+        let status = parse_runtime_status(
+            "PM1 RUNTIME enabled=1 streaming=1 active=AK47 crouch=0 k_crouch=0 k_ads=0 kin_last_us=14 kin_max_us=31 kin_late=0 kin_ticks=512",
+        )
+        .expect("runtime status with kinematic metrics");
+        assert_eq!(status.kinematic_last_us, Some(14));
+        assert_eq!(status.kinematic_max_us, Some(31));
+        assert_eq!(status.kinematic_late_ticks, Some(0));
+        assert_eq!(status.kinematic_total_ticks, Some(512));
+    }
+
+    #[test]
+    fn parses_controller_kinematic_benchmark_metrics() {
+        let benchmark = parse_kinematic_benchmark(
+            "PM1 KIN BENCH iterations=512 total_us=431 max_us=4 over_100us=0 checksum=12.500",
+        )
+        .expect("benchmark response");
+        assert_eq!(benchmark.iterations, 512);
+        assert_eq!(benchmark.total_us, 431);
+        assert_eq!(benchmark.max_us, 4);
+        assert_eq!(benchmark.over_budget, 0);
+        assert!((benchmark.checksum - 12.5).abs() < 0.001);
+    }
+
+    #[test]
     fn parse_hot_parameters_preserves_spaces_and_last_duplicate_value() {
         let lines = vec![
             "sensitivity 1.25".to_string(),
@@ -1096,6 +1147,29 @@ mod tests {
             && entry.text == "SUBSCRIBE EVENTS"));
         assert!(!entries.iter().any(|entry| entry.kind == crate::console_log::ConsoleKind::Tx
             && entry.text == "T"));
+        bus.detach();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ESP32 controller on COM11"]
+    fn direct_com_session_reports_kinematic_budget_metrics() -> Result<(), String> {
+        let mut bus = super::BusInterface::create_instance();
+        bus.attach("COM11")?;
+        let benchmark = bus.kinematic_benchmark(512)?;
+        eprintln!(
+            "ESP32-S3 kinematic benchmark: iterations={} total_us={} max_us={} over_100us={} checksum={:.3}",
+            benchmark.iterations, benchmark.total_us, benchmark.max_us,
+            benchmark.over_budget, benchmark.checksum
+        );
+        assert_eq!(benchmark.iterations, 512);
+        assert_eq!(benchmark.over_budget, 0, "kinematic calculation exceeded the 100 us budget");
+        assert!(benchmark.max_us < 100, "kinematic max tick exceeded the 100 us budget");
+        let status = bus.runtime_status()?;
+        assert!(status.kinematic_last_us.is_some(), "ESP32 did not expose kin_last_us");
+        assert!(status.kinematic_max_us.is_some(), "ESP32 did not expose kin_max_us");
+        assert!(status.kinematic_late_ticks.is_some(), "ESP32 did not expose kin_late");
+        assert!(status.kinematic_total_ticks.is_some(), "ESP32 did not expose kin_ticks");
         bus.detach();
         Ok(())
     }
@@ -1308,6 +1382,18 @@ fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
         "1" => Ok(true),
         value => Err(format!("Invalid runtime flag {key}{value}")),
     };
+    let optional_u32_field = |key: &str| -> Result<Option<u32>, String> {
+        let Some(value) = payload
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(key))
+        else {
+            return Ok(None);
+        };
+        value
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("Invalid runtime metric {key}{value}"))
+    };
     let active_start = payload
         .find("active=")
         .map(|index| index + "active=".len())
@@ -1327,5 +1413,30 @@ fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
         crouching: bool_field("crouch=")?,
         keyboard_crouch: bool_field("k_crouch=")?,
         keyboard_ads: bool_field("k_ads=")?,
+        kinematic_last_us: optional_u32_field("kin_last_us=")?,
+        kinematic_max_us: optional_u32_field("kin_max_us=")?,
+        kinematic_late_ticks: optional_u32_field("kin_late=")?,
+        kinematic_total_ticks: optional_u32_field("kin_ticks=")?,
+    })
+}
+
+#[allow(dead_code)]
+fn parse_kinematic_benchmark(line: &str) -> Result<KinematicBenchmark, String> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 8 || fields[0] != "PM1" || fields[1] != "KIN" || fields[2] != "BENCH" {
+        return Err(format!("Unexpected kinematic benchmark response: {line}"));
+    }
+    let field = |prefix: &str| -> Result<&str, String> {
+        fields
+            .iter()
+            .find_map(|value| value.strip_prefix(prefix))
+            .ok_or_else(|| format!("Missing kinematic benchmark field {prefix}"))
+    };
+    Ok(KinematicBenchmark {
+        iterations: field("iterations=")?.parse().map_err(|_| "Invalid benchmark iterations".to_string())?,
+        total_us: field("total_us=")?.parse().map_err(|_| "Invalid benchmark total_us".to_string())?,
+        max_us: field("max_us=")?.parse().map_err(|_| "Invalid benchmark max_us".to_string())?,
+        over_budget: field("over_100us=")?.parse().map_err(|_| "Invalid benchmark over_100us".to_string())?,
+        checksum: field("checksum=")?.parse().map_err(|_| "Invalid benchmark checksum".to_string())?,
     })
 }

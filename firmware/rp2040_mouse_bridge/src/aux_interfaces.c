@@ -34,20 +34,38 @@ bool handle_aux_set_report(uint8_t instance, uint8_t report_id, const uint8_t *b
     if (instance != ITF_NUM_VENDOR || buffer == NULL || bufsize == 0 || bufsize > PM1_FRAME_SIZE || rx_ring == NULL) {
         return false;
     }
-    if (report_id == 0 || (bufsize > 0 && buffer[0] == report_id)) {
-        if (buffer[0] != VENDOR_REPORT_ID_SHORT && buffer[0] != VENDOR_REPORT_ID_LONG) {
-            return false;
-        }
-        return ring_push(rx_ring, buffer, bufsize);
-    }
-    if (report_id != VENDOR_REPORT_ID_SHORT && report_id != VENDOR_REPORT_ID_LONG) {
-        return false;
-    }
-    if (bufsize > PM1_FRAME_SIZE - 1) {
-        bufsize = PM1_FRAME_SIZE - 1;
-    }
+
+    // TinyUSB uses two different callback shapes here.  A control SET_REPORT
+    // passes the report ID separately and strips it from the payload, while
+    // an interrupt OUT transfer on Windows may arrive with report_id == 0
+    // and either retain or omit the leading report-ID byte.  Normalize all
+    // supported forms to the private 20-byte [report_id, payload...] frame
+    // used by the rest of the bridge.
     uint8_t frame[PM1_FRAME_SIZE] = {0};
-    frame[0] = report_id;
-    memcpy(&frame[1], buffer, bufsize);
-    return ring_push(rx_ring, frame, PM1_FRAME_SIZE);
+
+    if (buffer[0] == VENDOR_REPORT_ID_SHORT || buffer[0] == VENDOR_REPORT_ID_LONG) {
+        memcpy(frame, buffer, bufsize);
+        return ring_push(rx_ring, frame, PM1_FRAME_SIZE);
+    }
+
+    if (report_id == VENDOR_REPORT_ID_SHORT || report_id == VENDOR_REPORT_ID_LONG) {
+        frame[0] = report_id;
+        const uint16_t payload_size = bufsize < (PM1_FRAME_SIZE - 1) ? bufsize : (PM1_FRAME_SIZE - 1);
+        memcpy(&frame[1], buffer, payload_size);
+        return ring_push(rx_ring, frame, PM1_FRAME_SIZE);
+    }
+
+    // hidapi's Windows interrupt-OUT path can strip the report ID before
+    // TinyUSB invokes this callback.  The bridge has only one long private
+    // report on this endpoint, so restore that ID when the first byte is a
+    // valid transport flags byte (0, START, END, or START|END).
+    if (report_id == 0 && (buffer[0] == 0x00 || buffer[0] == 0x40 ||
+                           buffer[0] == 0x80 || buffer[0] == 0xC0)) {
+        frame[0] = VENDOR_REPORT_ID_LONG;
+        const uint16_t payload_size = bufsize < (PM1_FRAME_SIZE - 1) ? bufsize : (PM1_FRAME_SIZE - 1);
+        memcpy(&frame[1], buffer, payload_size);
+        return ring_push(rx_ring, frame, PM1_FRAME_SIZE);
+    }
+
+    return false;
 }
