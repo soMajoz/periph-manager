@@ -322,8 +322,9 @@ void emit_runtime_event(bool snapshot)
     encode_event_field(active_profile, active_b64, sizeof(active_b64));
     char line[EVENT_LINE_MAX] = {};
     const int written = snprintf(line, sizeof(line),
-        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s game=%s input=%s enabled=%u streaming=%u active_b64=%s crouch=%u k_crouch=%u k_ads=%u\n",
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s ctx=%u game=%s input=%s enabled=%u streaming=%u active_b64=%s crouch=%u k_crouch=%u k_ads=%u\n",
         event_boot_id, event_sequence + 1, snapshot ? "snapshot" : "change",
+        active_game[0] == 'A' ? 1u : 0u,
         active_game[0] == 'A' ? "apex" : "rust", input_mode_joystick ? "joystick" : "mouse",
         enabled ? 1u : 0u, streaming ? 1u : 0u, active_b64, crouching ? 1u : 0u, keyboard_crouch ? 1u : 0u,
         keyboard_ads ? 1u : 0u);
@@ -358,8 +359,9 @@ void emit_metadata_event(const char *changed)
 {
     char line[EVENT_LINE_MAX] = {};
     const int written = snprintf(line, sizeof(line),
-        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=metadata changed=%s game=%s input=%s\n",
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=metadata changed=%s ctx=%u game=%s input=%s\n",
         event_boot_id, event_sequence + 1, changed == nullptr ? "unknown" : changed,
+        active_game[0] == 'A' ? 1u : 0u,
         active_game[0] == 'A' ? "apex" : "rust", input_mode_joystick ? "joystick" : "mouse");
     if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
 }
@@ -1334,6 +1336,56 @@ void send_active_archive()
     protocol_print("PM1 END\n");
 }
 
+bool decode_neutral_parameter_key(const char *wire_key, uint8_t &context, uint16_t &field,
+                                  char *legacy_key, size_t legacy_key_size)
+{
+    if (wire_key == nullptr || strncmp(wire_key, "c", 1) != 0 || legacy_key == nullptr || legacy_key_size == 0) {
+        return false;
+    }
+    char *end = nullptr;
+    const unsigned long parsed_context = strtoul(wire_key + 1, &end, 10);
+    if (end == wire_key + 1 || *end != '.' || end[1] != 'f') return false;
+    const unsigned long parsed_field = strtoul(end + 2, &end, 10);
+    if (*end != '\0' || parsed_context > 1 || parsed_field > UINT16_MAX) return false;
+    context = static_cast<uint8_t>(parsed_context);
+    field = static_cast<uint16_t>(parsed_field);
+    const char *mapped = nullptr;
+    if (context == 1) {
+        switch (field) {
+            case 7: mapped = "apex_jitter"; break;
+            case 8: mapped = "apex_armor"; break;
+            case 9: mapped = "apex_sequence"; break;
+            case 10: mapped = "apex_superglide"; break;
+            case 11: mapped = "apex_quick_rope"; break;
+            case 12: mapped = "apex_x1"; break;
+            case 13: mapped = "apex_x2"; break;
+            case 14: mapped = "apex_caps"; break;
+            case 15: mapped = "apex_scroll"; break;
+            case 16: mapped = "apex_shift"; break;
+            case 17: mapped = "apex_e"; break;
+            case 18: mapped = "apex_space"; break;
+            case 19: mapped = "apex_w"; break;
+            case 20: mapped = "apex_wheel"; break;
+            default: break;
+        }
+    } else {
+        switch (field) {
+            case 0: mapped = "sensitivity"; break;
+            case 1: mapped = "ads_sensitivity"; break;
+            case 2: mapped = "fov"; break;
+            case 3: mapped = "crouch_enabled"; break;
+            case 4: mapped = "crouch_bind"; break;
+            case 5: mapped = "ads_bind"; break;
+            case 6: mapped = "active_weapon"; break;
+            default: break;
+        }
+    }
+    if (mapped == nullptr) return false;
+    strncpy(legacy_key, mapped, legacy_key_size - 1);
+    legacy_key[legacy_key_size - 1] = '\0';
+    return true;
+}
+
 void set_hot_param(char *payload)
 {
     skip_spaces(payload);
@@ -1341,7 +1393,8 @@ void set_hot_param(char *payload)
         send_error("ARGUMENT", "S requires key and value");
         return;
     }
-    char *key = payload;
+    char *wire_key = payload;
+    char *key = wire_key;
     char *value = payload;
     while (*value != '\0' && *value != ' ' && *value != '\t') {
         ++value;
@@ -1356,6 +1409,18 @@ void set_hot_param(char *payload)
         send_error("ARGUMENT", "key or value too long");
         return;
     }
+    char neutral_key[PARAM_KEY_MAX_LEN + 1] = {};
+    uint8_t neutral_context = 0;
+    uint16_t neutral_field = 0;
+    const bool neutral = decode_neutral_parameter_key(key, neutral_context, neutral_field,
+                                                      neutral_key, sizeof(neutral_key));
+    if (key[0] == 'c' && key[1] >= '0' && key[1] <= '9') {
+        if (!neutral || (neutral_context == 1) != active_game_is_apex()) {
+            send_error("ARGUMENT", "unknown or inactive neutral parameter");
+            return;
+        }
+        key = neutral_key;
+    }
     char previous[PARAM_VALUE_MAX_LEN + 1] = {};
     if (!hot_parameter_key_is_safe(key)) {
         send_error("ARGUMENT", "unsafe parameter key");
@@ -1364,7 +1429,7 @@ void set_hot_param(char *payload)
     if (hot_parameter_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
         // A reconnect or a coalesced UI update may repeat the current value.
         // Acknowledge it without another flash commit or duplicate event.
-        protocol_print("PM1 PARAM_OK %s\n", key);
+        protocol_print("PM1 PARAM_OK %s\n", wire_key);
         return;
     }
     if (hot_parameter_set_string(key, value) != ESP_OK) {
@@ -1372,9 +1437,9 @@ void set_hot_param(char *payload)
         return;
     }
     profile_runtime_apply_parameter(key, value);
-    state_protocol_mark_parameter_changed(key, value);
+    state_protocol_mark_parameter_changed(wire_key, value);
     state_protocol_mark_runtime_changed();
-    protocol_print("PM1 PARAM_OK %s\n", key);
+    protocol_print("PM1 PARAM_OK %s\n", wire_key);
 }
 
 void send_hot_param_if_present(const char *key)
@@ -1446,6 +1511,32 @@ bool apply_context_value(const char *key, char *value)
     if (key == nullptr || value == nullptr || *value == '\0' || strchr(value, ' ') != nullptr || strchr(value, '\t') != nullptr) {
         send_error("ARGUMENT", "SET requires a supported value");
         return false;
+    }
+    if (strcmp(key, "CTX") == 0) {
+        if (strcmp(value, "0") != 0 && strcmp(value, "1") != 0) {
+            send_error("ARGUMENT", "CTX must be 0 or 1");
+            return false;
+        }
+        const char *selected_game = value[0] == '1' ? "APEX" : "RUST";
+        if (strcmp(active_game, selected_game) == 0) {
+            protocol_print("PM1 PARAM_OK ctx %s\n", value);
+            return true;
+        }
+        if (upload_state != UploadState::Idle || firmware_upload_state != UploadState::Idle) {
+            send_error("BUSY", "cannot switch context during an upload");
+            return false;
+        }
+        state_protocol_flush_runtime_persistence();
+        if (nvs_set_str(preferences, "active_game", selected_game) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+            send_error("WRITE", "cannot store active context");
+            return false;
+        }
+        strncpy(active_game, selected_game, sizeof(active_game) - 1);
+        active_game[sizeof(active_game) - 1] = '\0';
+        schedule_profile_reload();
+        state_protocol_mark_metadata_changed("context");
+        protocol_print("PM1 PARAM_OK ctx %s\n", value);
+        return true;
     }
     if (strcmp(key, "ACTIVE_GAME") == 0) {
         if (strcmp(value, "RUST") != 0 && strcmp(value, "APEX") != 0) {

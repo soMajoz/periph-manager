@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serialport::{SerialPort, SerialPortType};
 
 use crate::profile_firmware::ProfileFirmware;
-use crate::game_context::{GameId, InputMode};
+use crate::game_context::{GameId, InputMode, ProtocolContext};
 use crate::controller_events::{
     event_ack_command, parse_event_line, subscribe_command, ControllerEvent, EventCursor,
     EventSequenceTracker, SequenceObservation,
@@ -34,6 +34,22 @@ const HID_FLAG_START: u8 = 0x80;
 const HID_FLAG_END: u8 = 0x40;
 const HID_RESET_FLAG: u8 = 0x80;
 
+pub fn format_context_command(context: ProtocolContext) -> String {
+    format!("SET CTX {}", context.wire_id())
+}
+
+pub fn parse_parameter_key(key: &str) -> Result<(ProtocolContext, u16), String> {
+    let Some((context, field)) = key.strip_prefix('c').and_then(|key| key.split_once(".f")) else {
+        return Err("Parameter key must use the neutral c<ctx>.f<id> form.".to_string());
+    };
+    let context = ProtocolContext::parse_wire_id(context)
+        .ok_or_else(|| "Unknown neutral parameter context.".to_string())?;
+    let field = field
+        .parse::<u16>()
+        .map_err(|_| "Neutral parameter field must be numeric.".to_string())?;
+    Ok((context, field))
+}
+
 fn is_rp2040_hidden_bridge(device: &hidapi::DeviceInfo) -> bool {
     matches!(
         (device.vendor_id(), device.product_id()),
@@ -42,7 +58,7 @@ fn is_rp2040_hidden_bridge(device: &hidapi::DeviceInfo) -> bool {
         // Usage 2 is the long 19-byte MI_01 collection. Usage 1 is the
         // six-byte legacy collection and cannot carry PM1 fragments.
         && device.usage() == 0x0002
-        && periph_manager::buffer_norm::is_target_rp2040_bridge(device.serial_number())
+        && crate::buffer_norm::is_target_rp2040_bridge(device.serial_number())
 }
 
 enum ControllerTransport {
@@ -550,6 +566,42 @@ impl BusInterface {
         self.save_device_archive_with_progress(bytes, |_, _| {})
     }
 
+    /// Selects the controller-owned context without putting a game name on the
+    /// PM1 wire. Legacy `SET ACTIVE_GAME` remains available for old firmware.
+    pub fn set_active_context(&mut self, context: ProtocolContext) -> Result<(), String> {
+        let expected = format!("PM1 PARAM_OK ctx {}", context.wire_id());
+        let response = self.request_line_matching(&format_context_command(context), |line| {
+            line == expected || line.starts_with("PM1 ERROR")
+        })?;
+        if response == expected {
+            Ok(())
+        } else {
+            Err(format!("Controller rejected context: {response}"))
+        }
+    }
+
+    /// Writes a neutral numeric field scoped to a controller-owned context.
+    pub fn set_context_parameter(&mut self, field_id: u16, value: &str) -> Result<(), String> {
+        if value.len() > 512 || value.contains(['\r', '\n']) {
+            return Err("Controller parameter is unsafe.".to_string());
+        }
+        let context = self.authoritative_context().unwrap_or(ProtocolContext::Primary);
+        let key = format!("c{}.f{:02}", context.wire_id(), field_id);
+        let expected = format!("PM1 PARAM_OK {key}");
+        let response = self.request_line_matching(&format!("S {key} {value}"), |line| {
+            line == expected || line.starts_with("PM1 ERROR")
+        })?;
+        if response == expected {
+            Ok(())
+        } else {
+            Err(format!("Controller rejected parameter {key}: {response}"))
+        }
+    }
+
+    pub fn authoritative_context(&self) -> Option<ProtocolContext> {
+        self.event_queue.iter().rev().find_map(ControllerEvent::context)
+    }
+
     pub fn set_active_game(&mut self, game: GameId) -> Result<(), String> {
         if self.authoritative_game == Some(game) {
             return Ok(());
@@ -978,7 +1030,7 @@ impl BusInterface {
                 if received == 0 {
                     continue;
                 }
-                if let Ok(response) = periph_manager::buffer_norm::normalize_hid_read(&read_buf, received) {
+                if let Ok(response) = crate::buffer_norm::normalize_hid_read(&read_buf, received) {
                     if response.len() >= 3 && response[0] == HID_REPORT_ID &&
                         response[1] == HID_RESET_FLAG && response[2] == 0 {
                         return Ok(());
@@ -1006,7 +1058,7 @@ impl BusInterface {
             if received == 0 {
                 continue;
             }
-            let report = match periph_manager::buffer_norm::normalize_hid_read(&read_buf, received) {
+            let report = match crate::buffer_norm::normalize_hid_read(&read_buf, received) {
                 Ok(norm) => norm,
                 Err(_) => continue,
             };

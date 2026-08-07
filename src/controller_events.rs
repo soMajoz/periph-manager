@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::game_context::{GameId, InputMode};
+use crate::game_context::{GameId, InputMode, ProtocolContext};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventCursor {
@@ -20,6 +20,7 @@ pub struct RuntimeEvent {
     pub keyboard_ads: bool,
     pub game: Option<GameId>,
     pub input_mode: Option<InputMode>,
+    pub context: Option<ProtocolContext>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,8 @@ pub struct ParameterEvent {
     pub cursor: EventCursor,
     pub key: String,
     pub value: String,
+    pub context: Option<ProtocolContext>,
+    pub field_id: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +53,7 @@ pub enum ControllerEvent {
         changed: String,
         game: Option<GameId>,
         input_mode: Option<InputMode>,
+        context: Option<ProtocolContext>,
     },
     Raw { cursor: EventCursor, kind: String, fields: BTreeMap<String, String> },
 }
@@ -62,6 +66,22 @@ impl ControllerEvent {
             Self::Host(event) => event.cursor,
             Self::Metadata { cursor, .. } | Self::Raw { cursor, .. } => *cursor,
         }
+    }
+
+    pub fn context(&self) -> Option<ProtocolContext> {
+        match self {
+            Self::Runtime(event) => event.context.or_else(|| event.game.map(game_to_context)),
+            Self::Parameter(event) => event.context,
+            Self::Metadata { context, game, .. } => context.or_else(|| game.map(game_to_context)),
+            Self::Host(_) | Self::Raw { .. } => None,
+        }
+    }
+}
+
+fn game_to_context(game: GameId) -> ProtocolContext {
+    match game {
+        GameId::Rust => ProtocolContext::Primary,
+        GameId::Apex => ProtocolContext::Secondary,
     }
 }
 
@@ -94,13 +114,20 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
                 keyboard_ads: parse_bool(values.get("k_ads"), "k_ads")?,
                 game: parse_optional_game(values.get("game"))?,
                 input_mode: parse_optional_input_mode(values.get("input"))?,
+                context: parse_optional_context(values.get("ctx"))?,
             }))
         }
-        "param" => Ok(ControllerEvent::Parameter(ParameterEvent {
-            cursor,
-            key: decode_b64(values.get("key_b64").copied().unwrap_or_default())?,
-            value: decode_b64(values.get("value_b64").copied().unwrap_or_default())?,
-        })),
+        "param" => {
+            let key = decode_b64(values.get("key_b64").copied().unwrap_or_default())?;
+            let (context, field_id) = parse_neutral_parameter_key(&key);
+            Ok(ControllerEvent::Parameter(ParameterEvent {
+                cursor,
+                key,
+                value: decode_b64(values.get("value_b64").copied().unwrap_or_default())?,
+                context,
+                field_id,
+            }))
+        }
         "host" => Ok(ControllerEvent::Host(HostEvent {
             cursor,
             ready: parse_bool(values.get("ready"), "ready")?,
@@ -116,6 +143,7 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
             changed: values.get("changed").copied().unwrap_or_default().to_string(),
             game: parse_optional_game(values.get("game"))?,
             input_mode: parse_optional_input_mode(values.get("input"))?,
+            context: parse_optional_context(values.get("ctx"))?,
         }),
         other => Ok(ControllerEvent::Raw {
             cursor,
@@ -199,6 +227,26 @@ fn parse_optional_input_mode(value: Option<&&str>) -> Result<Option<InputMode>, 
         .ok_or_else(|| format!("Invalid input mode in controller event: {value}"))
 }
 
+fn parse_optional_context(value: Option<&&str>) -> Result<Option<ProtocolContext>, String> {
+    let Some(value) = value.copied() else { return Ok(None); };
+    ProtocolContext::parse_wire_id(value)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid context in controller event: {value}"))
+}
+
+fn parse_neutral_parameter_key(key: &str) -> (Option<ProtocolContext>, Option<u16>) {
+    let Some((ctx, field)) = key.strip_prefix('c').and_then(|key| key.split_once(".f")) else {
+        return (None, None);
+    };
+    let context = ProtocolContext::parse_wire_id(ctx);
+    let field_id = field.parse::<u16>().ok();
+    if context.is_some() && field_id.is_some() {
+        (context, field_id)
+    } else {
+        (None, None)
+    }
+}
+
 fn parse_u8_value(value: Option<&&str>, key: &str) -> Result<u8, String> {
     value.ok_or_else(|| format!("Missing {key} in controller event"))?
         .parse::<u8>().map_err(|_| format!("Invalid {key} in controller event"))
@@ -229,6 +277,7 @@ mod tests {
             keyboard_ads: false,
             game: None,
             input_mode: None,
+            context: None,
         }));
     }
 
@@ -254,6 +303,8 @@ mod tests {
             cursor: EventCursor { boot_id: 2, sequence: 7 },
             key: "crouch_bind".to_string(),
             value: "Left Ctrl".to_string(),
+            context: None,
+            field_id: None,
         }));
     }
 

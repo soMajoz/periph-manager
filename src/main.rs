@@ -2,6 +2,7 @@ mod cli_console;
 mod apex_state;
 mod controller_events;
 mod bot_service;
+mod buffer_norm;
 mod app_state;
 mod console_log;
 mod device_state;
