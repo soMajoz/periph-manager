@@ -85,6 +85,8 @@ static uint8_t queue_read;
 static uint8_t queue_write;
 static mouse_event_t pending_event;
 static bool has_pending_event;
+static bool output_mode_known;
+static bool output_mode_joystick;
 static bool sequence_known;
 static uint8_t expected_sequence;
 static uint32_t malformed_packets;
@@ -225,6 +227,18 @@ static bool take_event(mouse_event_t *event)
     return true;
 }
 
+static void clear_mouse_output_state(void)
+{
+    // A joystick report can remain pending when its optional HID interface is
+    // not ready. Drop that stale mode together with queued reports when the
+    // ESP32 switches output mode; otherwise the blocked report prevents every
+    // subsequent mouse report from reaching MI_00.
+    queue_read = queue_write;
+    memset(&pending_event, 0, sizeof(pending_event));
+    has_pending_event = false;
+    output_mode_known = false;
+}
+
 static bool queue_feature_fragment(uint8_t sequence, const uint8_t *payload, size_t payload_length)
 {
     if (payload_length < 2 || payload[1] > LINK_FRAGMENT_DATA || (size_t)payload[1] + 2 > payload_length) {
@@ -264,6 +278,7 @@ static void reset_feature_state(void)
     reset_ack_pending = false;
     mi01_resync_required = false;
     mi01_resync_marker_queued = false;
+    clear_mouse_output_state();
 }
 
 static void send_control_frame(uint8_t type, const uint8_t *payload, size_t payload_length)
@@ -343,17 +358,24 @@ static void process_mouse_packet(const uint8_t *packet)
     sequence_known = true;
 
     switch (packet[3]) {
-    case EVENT_REPORT:
+    case EVENT_REPORT: {
+        const bool joystick = (packet[11] & MOUSE_FLAG_JOYSTICK) != 0;
+        if (output_mode_known && output_mode_joystick != joystick) {
+            clear_mouse_output_state();
+        }
+        output_mode_known = true;
+        output_mode_joystick = joystick;
         queue_event((mouse_event_t){
             .buttons = packet[4],
             .x = decode_i16_le(&packet[5]),
             .y = decode_i16_le(&packet[7]),
             .wheel = (int8_t)packet[9],
             .pan = (int8_t)packet[10],
-            .joystick = (packet[11] & MOUSE_FLAG_JOYSTICK) != 0,
+            .joystick = joystick,
             .send_even_if_idle = true,
         });
         break;
+    }
     case EVENT_DISCONNECTED:
         queue_event((mouse_event_t){.buttons = 0, .send_even_if_idle = true});
         break;

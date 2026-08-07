@@ -360,6 +360,36 @@ impl TelebotDashboard {
                 (DashboardPage::Console, "CONSOLE"),
                 (DashboardPage::Settings, "SETTINGS"),
             ].into_iter().enumerate() {
+                if index == 0 {
+                    let selected = self.page == DashboardPage::Control;
+                    Frame::default()
+                        .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .rounding(Rounding::same(5.0))
+                        .show(&mut columns[index], |ui| {
+                            ui.set_min_size(Vec2::new(ui.available_width(), 28.0));
+                            egui::ComboBox::from_id_source("game_navigation_dropdown")
+                                .selected_text(
+                                    RichText::new(self.active_game.as_wire())
+                                        .size(10.0)
+                                        .strong()
+                                        .color(if selected { TEXT } else { MUTED }),
+                                )
+                                .width((ui.available_width() - 22.0).max(0.0))
+                                .show_ui(ui, |ui| {
+                                    for game in supported_games() {
+                                        if ui
+                                            .selectable_label(self.active_game == *game, game.as_wire())
+                                            .clicked()
+                                        {
+                                            self.page = DashboardPage::Control;
+                                            self.request_context_change(ContextRequest::Game(*game));
+                                        }
+                                    }
+                                });
+                        });
+                    continue;
+                }
                 let selected = self.page == page;
                 let button = egui::Button::new(RichText::new(label).size(10.0).strong().color(if selected { TEXT } else { MUTED }))
                     .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
@@ -640,17 +670,6 @@ impl TelebotDashboard {
                             if self.connected { "LINK ACTIVE" } else { "LINK OFFLINE" },
                             self.connected,
                         );
-                        ui.add_space(12.0);
-                        egui::ComboBox::from_id_source("active_game_dropdown")
-                            .selected_text(RichText::new(self.active_game.as_wire()).color(TEXT))
-                            .width(92.0)
-                            .show_ui(ui, |ui| {
-                                for game in supported_games() {
-                                    if ui.selectable_label(self.active_game == *game, game.as_wire()).clicked() {
-                                        self.request_context_change(ContextRequest::Game(*game));
-                                    }
-                                }
-                            });
                     });
                 });
             });

@@ -11,3 +11,11 @@ fn control_page_label_is_rust_and_apex_is_not_a_navigation_page() {
     assert!(labels.contains(&"RUST"));
     assert!(!labels.contains(&"APEX"));
 }
+
+#[test]
+fn game_selector_lives_in_rust_navigation_instead_of_the_header() {
+    let source = std::fs::read_to_string("src/main.rs")
+        .expect("desktop source should be readable");
+    assert!(source.contains("from_id_source(\"game_navigation_dropdown\")"));
+    assert!(!source.contains("from_id_source(\"active_game_dropdown\")"));
+}

@@ -48,3 +48,13 @@ fn event_transport_queue_can_hold_a_maximum_pm1_event() {
     assert!(source.contains("xQueueCreate(RP_EVENT_QUEUE_LENGTH, sizeof(ResponseFragment))"));
     assert!(source.contains("bool prefer_event = false;"));
 }
+
+#[test]
+fn bridge_drops_stale_output_when_input_mode_changes() {
+    let source = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c")
+        .expect("RP2040 bridge source should be readable");
+    assert!(source.contains("output_mode_known"));
+    assert!(source.contains("output_mode_joystick != joystick"));
+    assert!(source.contains("queue_read = queue_write"));
+    assert!(source.contains("has_pending_event = false"));
+}
