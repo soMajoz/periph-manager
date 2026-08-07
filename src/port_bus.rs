@@ -642,7 +642,7 @@ impl BusInterface {
         let expected = parse_hot_parameters_header(&header)?;
         let mut lines = Vec::with_capacity(expected);
         loop {
-            let line = self.read_response_line()?;
+            let line = self.read_hot_parameter_line()?;
             if line == "PM1 PARAMS END" {
                 break;
             }
@@ -661,6 +661,29 @@ impl BusInterface {
             ));
         }
         parse_hot_parameters_lines(&lines)
+    }
+
+    fn read_hot_parameter_line(&mut self) -> Result<String, String> {
+        self.ensure_not_aborted()?;
+        self.ensure_attached()?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            self.ensure_not_aborted()?;
+            if let Some(error) = self.event_error.take() {
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Controller did not answer in time.".to_string());
+            }
+            let line = self.receive_transport_line(remaining.min(PM1_REPLY_TIMEOUT))?;
+            if line.starts_with("PM1 EVENT ") {
+                self.accept_event_line(&line);
+                continue;
+            }
+            self.console(ConsoleKind::Rx, line.clone());
+            return Ok(line);
+        }
     }
 
     fn ensure_not_aborted(&self) -> Result<(), String> {
