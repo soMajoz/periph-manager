@@ -38,7 +38,7 @@ fn controller_trajectory_spans_the_full_shot_period_without_pause() {
 fn semi_auto_clicker_uses_profile_cadence_and_gas_delay() {
     let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
         .expect("ESP32 profile runtime source");
-    assert!(controller.contains("clicker_should_run()"));
+    assert!(controller.contains("clicker_should_run(profile)"));
     assert!(controller.contains("profile.semi_auto && profile.options.auto_clicker"));
     assert!(controller.contains("profile.shot_period_ms * fire_rate_multiplier(profile)"));
     assert!(controller.contains("SEMI_AUTO_CLICK_TO_RECOIL_US"));
@@ -178,6 +178,17 @@ fn game_navigation_uses_body_navigation_and_arrow_menu_with_progress_modal() {
     assert!(main.contains("render_context_change_modal"));
     assert!(main.contains("pending_context_request.is_some()"));
     assert!(!main.contains("game_navigation_dropdown"));
+}
+
+#[test]
+fn weapon_module_hot_updates_are_published_to_the_execution_task() {
+    let runtime = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/main/profile_runtime.cpp",
+    ))
+    .expect("profile runtime source");
+    assert!(runtime.contains("profile_runtime_mux"));
+    assert!(runtime.contains("copy_active_profile"));
+    assert!(runtime.contains("profile_runtime_apply_parameter"));
 }
 
 #[test]

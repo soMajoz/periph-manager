@@ -9,6 +9,8 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 
 namespace {
 
@@ -117,6 +119,11 @@ std::atomic<int> active_profile{-1};
 // timing task run independently; a generation check prevents a shot that was
 // prepared for the previous profile from being emitted after a switch.
 std::atomic<uint32_t> profile_generation{0};
+// Profile options are updated by the PM1 command task while the mouse task
+// consumes them at HID cadence.  Publish a coherent snapshot instead of
+// letting the execution task race a live ProfileDefinition.
+portMUX_TYPE profile_runtime_mux = portMUX_INITIALIZER_UNLOCKED;
+std::atomic<bool> sequence_reset_requested{false};
 RuntimeSettings settings;
 uint8_t current_buttons = 0;
 uint8_t previous_buttons = 0;
@@ -388,12 +395,31 @@ void reset_sequence() {
     synthetic_click_sequence = 0;
 }
 
+void request_sequence_reset() {
+    profile_generation.fetch_add(1, std::memory_order_acq_rel);
+    sequence_reset_requested.store(true, std::memory_order_release);
+}
+
+void consume_sequence_reset() {
+    if (sequence_reset_requested.exchange(false, std::memory_order_acquire)) {
+        reset_sequence();
+    }
+}
+
+bool copy_active_profile(int index, ProfileDefinition *output) {
+    if (output == nullptr) return false;
+    portENTER_CRITICAL(&profile_runtime_mux);
+    const bool valid = index >= 0 && static_cast<size_t>(index) < profile_count;
+    if (valid) *output = profiles[index];
+    portEXIT_CRITICAL(&profile_runtime_mux);
+    return valid;
+}
+
 void select_profile(int index) {
     if (index < 0 || static_cast<size_t>(index) >= profile_count) return;
     if (active_profile_index() != index) active_profile_changed = true;
     active_profile.store(index, std::memory_order_release);
-    profile_generation.fetch_add(1, std::memory_order_acq_rel);
-    reset_sequence();
+    request_sequence_reset();
 }
 
 void cycle_profile(int direction) {
@@ -412,10 +438,8 @@ bool should_stream() {
     return !settings.ads_only || aiming || settings.hipfire_enabled;
 }
 
-bool clicker_should_run() {
-    const int index = active_profile_index();
-    if (!settings.enabled || index < 0 || !should_stream()) return false;
-    const ProfileDefinition &profile = profiles[index];
+bool clicker_should_run(const ProfileDefinition &profile) {
+    if (!settings.enabled || active_profile_index() < 0 || !should_stream()) return false;
     return profile.semi_auto && profile.options.auto_clicker;
 }
 
@@ -434,8 +458,12 @@ float fire_rate_multiplier(const ProfileDefinition &profile) {
 
 bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) {
     if (buttons == nullptr) return false;
+    consume_sequence_reset();
     const uint8_t physical_buttons = current_buttons;
-    const bool should_click = clicker_should_run();
+    const int index = active_profile_index();
+    ProfileDefinition profile{};
+    const bool profile_valid = copy_active_profile(index, &profile);
+    const bool should_click = profile_valid && clicker_should_run(profile);
     bool changed = false;
     if (!should_click) {
         changed = synthetic_clicker_active || synthetic_left_pressed;
@@ -448,7 +476,6 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         return changed;
     }
 
-    const ProfileDefinition &profile = profiles[active_profile_index()];
     const int64_t period_us = static_cast<int64_t>(fmaxf(5.0f,
         profile.shot_period_ms * fire_rate_multiplier(profile)) * 1000.0f);
     if (!synthetic_clicker_active) {
@@ -788,6 +815,7 @@ bool profile_runtime_take_active_profile_change(char *output, size_t output_size
 
 void profile_runtime_apply_parameter(const char *key, const char *value) {
     if (key == nullptr || value == nullptr) return;
+    portENTER_CRITICAL(&profile_runtime_mux);
     if (strcmp(key, "active_weapon") == 0) {
         select_profile(profile_index(value));
     } else if (strcmp(key, "sensitivity") == 0) {
@@ -865,7 +893,8 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
             profile.options.hipfire_multiplier = fminf(3.0f, fmaxf(0.1f, parse_float(value, profile.options.hipfire_multiplier)));
         }
     }
-    reset_sequence();
+    portEXIT_CRITICAL(&profile_runtime_mux);
+    request_sequence_reset();
 }
 
 void profile_runtime_on_keyboard_binding(const char *bind, bool pressed) {
@@ -877,7 +906,7 @@ void profile_runtime_on_keyboard_binding(const char *bind, bool pressed) {
         if (pressed && !settings.keyboard_pause) {
             settings.enabled = !settings.enabled;
             macro_enabled_changed = true;
-            reset_sequence();
+            request_sequence_reset();
         }
         settings.keyboard_pause = pressed;
     }
@@ -912,6 +941,7 @@ void profile_runtime_on_mouse_report(uint8_t buttons, int8_t wheel) {
 }
 
 bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
+    consume_sequence_reset();
     const uint32_t generation = profile_generation.load(std::memory_order_acquire);
     const int index = active_profile_index();
     if (x == nullptr || y == nullptr || !should_stream() || sequence_finished || index < 0) return false;
@@ -919,7 +949,8 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
         reset_sequence();
         return false;
     }
-    ProfileDefinition &profile = profiles[index];
+    ProfileDefinition profile{};
+    if (!copy_active_profile(index, &profile)) return false;
     if (!sequence_started) {
         sequence_started = true;
         const int64_t click_offset = profile.semi_auto && profile.options.auto_clicker
