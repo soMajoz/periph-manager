@@ -816,6 +816,10 @@ static void handle_control_packet(const uint8_t *packet, size_t length)
         // A new desktop HID session can arrive while the previous one was
         // interrupted mid-stream.  Abort the in-flight retransmission and
         // discard queued response fragments before accepting new commands.
+        // Also clear the ESP32-side subscription: otherwise the old route
+        // keeps pumping event-ring entries into a dead RP2040 session and a
+        // reconnect sees sequence gaps/timeouts before its READY response.
+        state_protocol_reset_route(StateProtocolRoute::Rp2040);
         rp_response_reset_requested = true;
         rp_reset_ack_requested = true;
         xQueueReset(rp_response_acks);

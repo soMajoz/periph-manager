@@ -142,6 +142,7 @@ char last_runtime_game[8] = {};
 bool last_runtime_input_mode_joystick = false;
 ApexRuntimeSnapshot last_apex_snapshot = {};
 bool last_apex_snapshot_valid = false;
+bool last_apex_input_mode_joystick = false;
 
 // These values are deliberately coalesced.  A profile bind can generate a
 // burst of HID reports while the user is testing it; committing each report
@@ -321,22 +322,25 @@ void emit_runtime_event(bool snapshot)
     if (active_game[0] == 'A') {
         ApexRuntimeSnapshot apex = last_apex_snapshot;
         const bool changed = apex_runtime_take_runtime_change(&apex);
+        const bool input_changed = !last_apex_snapshot_valid ||
+            input_mode_joystick != last_apex_input_mode_joystick;
+        if (!snapshot && !changed && !input_changed) return;
         if (changed) {
             last_apex_snapshot = apex;
             last_apex_snapshot_valid = true;
         }
-        if (!snapshot && !changed) return;
         if (!last_apex_snapshot_valid) return;
         const ApexRuntimeSnapshot &current = last_apex_snapshot;
         char line[EVENT_LINE_MAX] = {};
         const int written = snprintf(line, sizeof(line),
-            "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s ctx=1 enabled=1 streaming=0 active_b64= crouch=0 k_crouch=0 k_ads=0 phase=%u jitter=%u armor_armed=%u lmb=%u rmb=%u shift=%u e=%u space=%u w=%u keys_released=%u\n",
+            "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s ctx=1 input=%s enabled=1 streaming=0 active_b64= crouch=0 k_crouch=0 k_ads=0 phase=%u jitter=%u armor_armed=%u lmb=%u rmb=%u shift=%u e=%u space=%u w=%u keys_released=%u\n",
             event_boot_id, event_sequence + 1, snapshot ? "snapshot" : "change",
-            current.phase, current.jitter_active ? 1u : 0u, current.armor_armed ? 1u : 0u,
+            input_mode_joystick ? "joystick" : "mouse", current.phase, current.jitter_active ? 1u : 0u, current.armor_armed ? 1u : 0u,
             current.lmb ? 1u : 0u, current.rmb ? 1u : 0u, current.shift ? 1u : 0u,
             current.e ? 1u : 0u, current.space ? 1u : 0u, current.w ? 1u : 0u,
             current.keys_released ? 1u : 0u);
         if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
+        last_apex_input_mode_joystick = input_mode_joystick;
         return;
     }
     const bool enabled = profile_runtime_macro_enabled();
@@ -1978,6 +1982,19 @@ void state_protocol_set_event_output(StateProtocolRoute route,
     event_outputs[route_index(route)] = output_callback;
     EventSubscriber &subscriber = subscriber_for(route);
     if (subscriber.active) subscriber.output = output_callback;
+}
+
+void state_protocol_reset_route(StateProtocolRoute route)
+{
+    portENTER_CRITICAL(&event_mux);
+    EventSubscriber &subscriber = subscriber_for(route);
+    subscriber.active = false;
+    subscriber.output = nullptr;
+    subscriber.acknowledged = event_sequence;
+    subscriber.in_flight = 0;
+    subscriber.last_sent_ms = 0;
+    subscriber.needs_snapshot = false;
+    portEXIT_CRITICAL(&event_mux);
 }
 
 void state_protocol_mark_parameter_changed(const char *key, const char *value)

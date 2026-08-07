@@ -638,7 +638,9 @@ impl BusInterface {
                     game.map_or(true, |expected| runtime.game == Some(expected)) &&
                         mode.map_or(true, |expected| runtime.input_mode == Some(expected))
                 }
-                ControllerEvent::ApexRuntime(_) => game.is_none() && mode.is_none(),
+                ControllerEvent::ApexRuntime(event) => {
+                    game.is_none() && mode.map_or(true, |expected| event.input_mode == Some(expected))
+                }
                 ControllerEvent::Metadata { game: event_game, input_mode, .. } => {
                     game.map_or(true, |expected| *event_game == Some(expected)) &&
                         mode.map_or(true, |expected| *input_mode == Some(expected))
@@ -932,8 +934,11 @@ impl BusInterface {
                             self.authoritative_input_mode = runtime.input_mode;
                         }
                     }
-                    ControllerEvent::ApexRuntime(_) => {
+                    ControllerEvent::ApexRuntime(event) => {
                         self.authoritative_game = Some(GameId::Apex);
+                        if event.input_mode.is_some() {
+                            self.authoritative_input_mode = event.input_mode;
+                        }
                     }
                     ControllerEvent::Metadata { game, input_mode, .. } => {
                         if game.is_some() {
@@ -1153,6 +1158,7 @@ pub type SharedBus = Arc<Mutex<BusInterface>>;
 
 #[cfg(test)]
 mod tests {
+    use crate::game_context::{GameId, InputMode};
     use super::{
         check_capacity, clamp_transfer_progress, parse_pm1_caps, parse_pmfw_data_header,
         parse_hot_parameters_header, parse_hot_parameters_lines, parse_runtime_status,
@@ -1243,6 +1249,17 @@ mod tests {
         )
         .expect("runtime status with a spaced profile id");
         assert_eq!(status.active_profile, "Custom SMG");
+    }
+
+    #[test]
+    fn parses_apex_runtime_status_without_a_rust_profile() {
+        let status = parse_runtime_status(
+            "PM1 RUNTIME game=APEX input=MOUSE enabled=1 streaming=0 active= crouch=0 k_crouch=0 k_ads=0",
+        )
+        .expect("Apex runtime does not own a Rust profile");
+        assert_eq!(status.game, Some(GameId::Apex));
+        assert_eq!(status.input_mode, Some(InputMode::Mouse));
+        assert!(status.active_profile.is_empty());
     }
 
     #[test]
@@ -1605,7 +1622,12 @@ fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
         .map(|index| active_start + index)
         .ok_or_else(|| "Missing runtime field crouch".to_string())?;
     let active_profile = payload[active_start..active_end].trim();
-    if active_profile.is_empty() {
+    // Apex has no Rust PMFW profile.  The controller deliberately reports an
+    // empty `active=` field in that context; game/input state is still a
+    // complete runtime snapshot.  Keep the empty value instead of rejecting
+    // the whole snapshot (which used to make every reconnect in Apex fail
+    // before the input-mode control could be exercised).
+    if active_profile.is_empty() && optional_game != Some(GameId::Apex) {
         return Err("Missing runtime field active".to_string());
     }
     Ok(ControllerRuntimeStatus {

@@ -33,7 +33,11 @@ void state_protocol_process_line(const uint8_t *bytes, size_t length,
 // Event frames use a dedicated output path so unsolicited traffic never
 // blocks the command-response queue (or the USB HID callback).
 void state_protocol_set_event_output(StateProtocolRoute route,
-                                     ProtocolOutputCallback output_callback);
+                                      ProtocolOutputCallback output_callback);
+// Drop a transport's subscription when the RP2040 link is reset.  The next
+// SUBSCRIBE EVENTS starts from the current cursor and receives one fresh
+// snapshot instead of replaying fragments queued for a dead HID session.
+void state_protocol_reset_route(StateProtocolRoute route);
 // Marks an in-memory state transition.  The actual event frame is emitted by
 // a non-USB task so the HID callback never blocks on UART/HID back-pressure.
 void state_protocol_mark_runtime_changed();

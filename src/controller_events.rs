@@ -36,6 +36,7 @@ pub struct ParameterEvent {
 pub struct ApexRuntimeEvent {
     pub cursor: EventCursor,
     pub context: ProtocolContext,
+    pub input_mode: Option<InputMode>,
     pub phase: u8,
     pub jitter: bool,
     pub armor_armed: bool,
@@ -127,6 +128,7 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
                 return Ok(ControllerEvent::ApexRuntime(ApexRuntimeEvent {
                     cursor,
                     context: ProtocolContext::Secondary,
+                    input_mode: parse_optional_input_mode(values.get("input"))?,
                     phase: parse_u8_value(values.get("phase"), "phase")?,
                     jitter: parse_bool(values.get("jitter"), "jitter")?,
                     armor_armed: parse_bool(values.get("armor_armed"), "armor_armed")?,
@@ -315,6 +317,19 @@ mod tests {
             input_mode: None,
             context: None,
         }));
+    }
+
+    #[test]
+    fn parses_apex_runtime_input_mode_when_present() {
+        let event = parse_event_line(
+            "PM1 EVENT boot=12 seq=50 type=runtime mode=change ctx=1 input=joystick enabled=1 streaming=0 active_b64= crouch=0 k_crouch=0 k_ads=0 phase=0 jitter=0 armor_armed=0 lmb=0 rmb=0 shift=0 e=0 space=0 w=0 keys_released=1",
+        ).unwrap();
+        match event {
+            ControllerEvent::ApexRuntime(runtime) => {
+                assert_eq!(runtime.input_mode, Some(InputMode::Joystick));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]

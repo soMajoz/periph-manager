@@ -164,6 +164,9 @@ fn main() -> Result<(), eframe::Error> {
                 apex_armor_armed: false,
                 pending_context_request: None,
                 context_receiver: None,
+                connection_receiver: None,
+                apex_action_binds_scroll_offset: 0.0,
+                apex_action_binds_scroll_drag_grab: None,
             }))
         }),
     )
@@ -255,6 +258,9 @@ struct TelebotDashboard {
     apex_armor_armed: bool,
     pending_context_request: Option<ContextRequest>,
     context_receiver: Option<Receiver<Result<(ContextRequest, Option<Vec<u8>>), String>>>,
+    connection_receiver: Option<Receiver<Result<(String, String), String>>>,
+    apex_action_binds_scroll_offset: f32,
+    apex_action_binds_scroll_drag_grab: Option<f32>,
 }
 
 impl Drop for TelebotDashboard {
@@ -496,7 +502,7 @@ impl TelebotDashboard {
 
         ui.separator();
         ui.label(RichText::new("ACTION BINDS").size(10.0).strong().color(MUTED));
-        for (field_id, label, bind) in [
+        let binds = [
             (12, "Aerial action", settings.x1_bind.clone()),
             (13, "Quick pickup", settings.x2_bind.clone()),
             (14, "Jitter toggle", settings.caps_bind.clone()),
@@ -506,9 +512,28 @@ impl TelebotDashboard {
             (18, "Jump", settings.space_bind.clone()),
             (19, "Move", settings.w_bind.clone()),
             (20, "Wheel action", settings.wheel_up_bind.clone()),
-        ] {
-            self.render_apex_bind_row(ui, label, field_id, &bind);
-        }
+        ];
+        let viewport_height = ui.available_height().clamp(96.0, 210.0);
+        let scroll_output = egui::ScrollArea::vertical()
+            .id_source("apex_action_binds_scroll")
+            .max_height(viewport_height)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .enable_scrolling(false)
+            .vertical_scroll_offset(self.apex_action_binds_scroll_offset)
+            .show(ui, |scroll_ui| {
+                for (field_id, label, bind) in binds {
+                    self.render_apex_bind_row(scroll_ui, label, field_id, &bind);
+                }
+            });
+        render_external_scrollbar(
+            ui,
+            scroll_output.inner_rect,
+            scroll_output.content_size.y,
+            &mut self.apex_action_binds_scroll_offset,
+            &mut self.apex_action_binds_scroll_drag_grab,
+            egui::Id::new("apex_action_binds_external_scrollbar"),
+        );
 
         if !changed.is_empty() {
             settings.sanitize();
@@ -824,6 +849,9 @@ impl TelebotDashboard {
         let button = if self.disconnect_requested {
             egui::Button::new(RichText::new("DISCONNECTING…").strong().size(12.0).color(MUTED))
                 .fill(Color32::from_rgb(45, 35, 40))
+        } else if self.connection_receiver.is_some() {
+            egui::Button::new(RichText::new("CONNECTING…").strong().size(12.0).color(MUTED))
+                .fill(SURFACE_RAISED)
         } else if self.connected {
             egui::Button::new(RichText::new("DISCONNECT DEVICE").strong().size(12.0).color(TEXT))
                 .fill(Color32::from_rgb(65, 35, 46))
@@ -832,24 +860,11 @@ impl TelebotDashboard {
                 .fill(Color32::from_rgb(50, 190, 144))
         }.min_size(Vec2::new(ui.available_width(), 34.0));
 
-        if ui.add_enabled(!self.disconnect_requested, button).clicked() {
+        if ui.add_enabled(!self.disconnect_requested && self.connection_receiver.is_none(), button).clicked() {
             if self.connected {
                 self.request_disconnect();
             } else {
-                match self.bus.lock().attach(&current_port) {
-                    Ok(message) => {
-                        self.state.lock().is_attached = true;
-                        self.connected = true;
-                        self.runtime_status = None;
-                        self.log_status = message;
-                        self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, format!("connected to {current_port}"));
-                        self.device_sync.begin_connection_sync(self.bus.clone(), self.saved_control.clone());
-                    }
-                    Err(error) => {
-                        self.console_log.push(ConsoleSource::Ui, ConsoleKind::Error, format!("connection failed: {error}"));
-                        self.log_status = format!("Connection failed: {error}");
-                    }
-                }
+                self.request_connect(current_port.clone());
             }
         }
 
@@ -1670,6 +1685,50 @@ impl TelebotDashboard {
         });
     }
 
+    fn request_connect(&mut self, port: String) {
+        if self.connected || self.disconnect_requested || self.connection_receiver.is_some() {
+            return;
+        }
+        let bus = self.bus.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.connection_receiver = Some(receiver);
+        self.log_status = format!("Connecting to {port}…");
+        self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, format!("connection requested: {port}"));
+        std::thread::spawn(move || {
+            let result = bus
+                .lock()
+                .attach(&port)
+                .map(|message| (port, message));
+            let _ = sender.send(result);
+        });
+    }
+
+    fn poll_connect_request(&mut self) {
+        let Some(receiver) = self.connection_receiver.as_ref() else { return; };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Connection worker stopped unexpectedly.".to_string()),
+        };
+        self.connection_receiver = None;
+        match result {
+            Ok((port, message)) => {
+                self.state.lock().is_attached = true;
+                self.connected = true;
+                self.runtime_status = None;
+                self.log_status = message;
+                self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, format!("connected to {port}"));
+                self.device_sync.begin_connection_sync(self.bus.clone(), self.saved_control.clone());
+            }
+            Err(error) => {
+                self.connected = false;
+                self.state.lock().is_attached = false;
+                self.console_log.push(ConsoleSource::Ui, ConsoleKind::Error, format!("connection failed: {error}"));
+                self.log_status = format!("Connection failed: {error}");
+            }
+        }
+    }
+
     fn poll_context_request(&mut self) {
         let Some(receiver) = self.context_receiver.as_ref() else { return; };
         let result = match receiver.try_recv() {
@@ -1724,6 +1783,7 @@ impl TelebotDashboard {
     }
 
     fn poll_device_sync(&mut self) {
+        self.poll_connect_request();
         if self.disconnect_requested {
             self.process_pending_disconnect();
             return;
@@ -2514,6 +2574,9 @@ impl TelebotDashboard {
                     EventDispatcher::set_protocol_context(ProtocolContext::Secondary);
                     self.synchronize_apex_bindings();
                 }
+                if let Some(mode) = runtime.input_mode {
+                    self.input_mode = mode;
+                }
                 self.apex_phase = runtime.phase;
                 self.apex_jitter_active = runtime.jitter;
                 self.apex_armor_armed = runtime.armor_armed;
@@ -2745,6 +2808,9 @@ mod runtime_status_tests {
             apex_armor_armed: false,
             pending_context_request: None,
             context_receiver: None,
+            connection_receiver: None,
+            apex_action_binds_scroll_offset: 0.0,
+            apex_action_binds_scroll_drag_grab: None,
         }
     }
 

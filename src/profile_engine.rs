@@ -2,7 +2,11 @@ use std::sync::Arc;
 
 use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
-use crate::kinematic::{kinematic_position_with_mode, TremorMode};
+use crate::kinematic::{kinematic_segment_position, TremorMode};
+
+// `kinematic_position` remains the scalar compatibility primitive; the
+// renderer uses its continuous-segment counterpart below so both paths share
+// the same deterministic tremor model.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HumanizeMode {
@@ -140,6 +144,12 @@ impl ProfileEngine {
         let standing_multiplier = if options.crouch { 1.0 } else { 1.98 };
         let mut residual_x = 0.0;
         let mut residual_y = 0.0;
+        let mut trajectory_x = 0_i32;
+        let mut trajectory_y = 0_i32;
+        let mut previous_delta_x = 0_i32;
+        let mut previous_delta_y = 0_i32;
+        let mut sent_x = 0_i32;
+        let mut sent_y = 0_i32;
         let mut output = Vec::new();
         let tremor_mode = match options.humanize {
             HumanizeMode::Off => TremorMode::Off,
@@ -148,17 +158,25 @@ impl ProfileEngine {
         };
         for bullet in 0..bullets {
             let point = profile.points[bullet];
-            let target_x = point.x * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_x;
-            let target_y = point.y * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_y;
-            let total_x = target_x.round() as i32;
-            let total_y = target_y.round() as i32;
-            residual_x = target_x - total_x as f32;
-            residual_y = target_y - total_y as f32;
+            let delta_x = point.x * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_x;
+            let delta_y = point.y * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_y;
+            let delta_x = delta_x.round() as i32;
+            let delta_y = delta_y.round() as i32;
+            residual_x = (point.x * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_x) - delta_x as f32;
+            residual_y = (point.y * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_y) - delta_y as f32;
+            let start_x = trajectory_x;
+            let start_y = trajectory_y;
+            trajectory_x += delta_x;
+            trajectory_y += delta_y;
+            let end_x = trajectory_x;
+            let end_y = trajectory_y;
+            let start_velocity_x = previous_delta_x;
+            let start_velocity_y = previous_delta_y;
+            previous_delta_x = delta_x;
+            previous_delta_y = delta_y;
             let step_ms = options.smooth_step_ms.max(1);
             let parts = ((segment_ms + step_ms - 1) / step_ms).max(1);
             let base_delay = segment_ms / parts;
-            let mut sent_x = 0;
-            let mut sent_y = 0;
             for part in 1..=parts {
                 let progress = part as f32 / parts as f32;
                 // Keep the phase tied to the generated step timing. The
@@ -166,9 +184,15 @@ impl ProfileEngine {
                 // desktop preview may group those ticks into larger steps.
                 let elapsed_ms = bullet as f32 * segment_ms as f32
                     + part as f32 * segment_ms as f32 / parts as f32;
-                let (intended_x, intended_y) = kinematic_position_with_mode(
-                    total_x as f32,
-                    total_y as f32,
+                let (intended_x, intended_y) = kinematic_segment_position(
+                    start_x as f32,
+                    start_y as f32,
+                    end_x as f32,
+                    end_y as f32,
+                    start_velocity_x as f32,
+                    start_velocity_y as f32,
+                    delta_x as f32,
+                    delta_y as f32,
                     progress,
                     options.humanize_strength,
                     tremor_mode,
