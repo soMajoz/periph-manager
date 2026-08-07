@@ -422,20 +422,23 @@ impl DeviceSyncController {
             let mut unsent = changes;
             let result = (|| -> Result<HotFlushResult, String> {
                 let mut interface = lock_bus_with_cancel(&bus, || operation_cancel.load(Ordering::Acquire))?;
+                let mut error = None;
                 while let Some(change) = unsent.first().cloned() {
                     if operation_cancel.load(Ordering::Acquire) {
-                        return Ok(HotFlushResult { unsent, error: Some(OPERATION_CANCELLED.to_string()) });
+                        error = Some(OPERATION_CANCELLED.to_string());
+                        break;
                     }
                     if let Some(log) = &console_log {
                         log.push(ConsoleSource::Sync, ConsoleKind::Tx, format!("hot parameter {} = {}", change.key, change.value));
                     }
-                    if let Err(error) = interface.set_hot_parameter(&change.key, &change.value) {
-                        return Ok(HotFlushResult { unsent, error: Some(error) });
+                    if let Err(send_error) = interface.set_hot_parameter(&change.key, &change.value) {
+                        error = Some(send_error);
+                        break;
                     }
                     unsent.remove(0);
                 }
                 interface.release_os_handle();
-                Ok(HotFlushResult { unsent, error: None })
+                Ok(HotFlushResult { unsent, error })
             })();
             let _ = sender.send(result);
         });
