@@ -101,6 +101,8 @@ struct ConsoleState {
 #[derive(Clone)]
 pub struct ConsoleLog {
     state: Arc<Mutex<ConsoleState>>,
+    repaint_context: Arc<Mutex<Option<eframe::egui::Context>>>,
+    last_repaint: Arc<Mutex<Instant>>,
 }
 
 impl ConsoleLog {
@@ -117,7 +119,15 @@ impl ConsoleLog {
                     text: "console session started".to_string(),
                 }]),
             })),
+            repaint_context: Arc::new(Mutex::new(None)),
+            last_repaint: Arc::new(Mutex::new(Instant::now() - std::time::Duration::from_secs(1))),
         }
+    }
+
+    /// Register the UI context used to wake an otherwise idle event-driven
+    /// repaint loop. The context is held only in memory for this process.
+    pub fn set_repaint_context(&self, context: eframe::egui::Context) {
+        *self.repaint_context.lock() = Some(context);
     }
 
     pub fn push(&self, source: ConsoleSource, kind: ConsoleKind, text: impl Into<String>) -> u64 {
@@ -135,6 +145,21 @@ impl ConsoleLog {
         while state.entries.len() > MAX_ENTRIES {
             state.entries.pop_front();
         }
+        drop(state);
+        let should_repaint = {
+            let mut last = self.last_repaint.lock();
+            if last.elapsed() >= std::time::Duration::from_millis(100) {
+                *last = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if should_repaint {
+            if let Some(context) = self.repaint_context.lock().clone() {
+                context.request_repaint();
+            }
+        }
         sequence
     }
 
@@ -150,6 +175,9 @@ impl ConsoleLog {
 
     pub fn clear(&self) {
         self.state.lock().entries.clear();
+        if let Some(context) = self.repaint_context.lock().clone() {
+            context.request_repaint();
+        }
     }
 
     pub fn len(&self) -> usize {

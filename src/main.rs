@@ -134,6 +134,7 @@ fn main() -> Result<(), eframe::Error> {
                 // values remain controller-owned. Seeding this cache avoids
                 // a full PMFW HID transfer on the first Apex -> Rust switch.
                 rust_profile_firmware_cache: Some(device_sync::bundled_profile_firmware()),
+                hot_context_cache: [None, None],
                 selected_profile,
                 pending_profile_selection: None,
                 profile_status,
@@ -231,6 +232,11 @@ struct TelebotDashboard {
     /// re-reading the full package on every Apex/Rust context switch while
     /// keeping disk storage out of the desktop application.
     rust_profile_firmware_cache: Option<Vec<u8>>,
+    /// Last complete hot-parameter snapshots received from the controller,
+    /// kept separately for Rust (slot 0) and Apex (slot 1). These mirrors
+    /// avoid replaying the slow line-by-line `L` response on a context switch;
+    /// controller events refresh the selected slot whenever a value changes.
+    hot_context_cache: [Option<BTreeMap<String, String>>; 2],
     selected_profile: String,
     /// The most recent UI profile command awaiting the controller's event
     /// acknowledgement.  Older runtime snapshots must not roll it back.
@@ -319,11 +325,23 @@ fn cached_rust_profile_firmware(cached: Option<Vec<u8>>) -> Option<Vec<u8>> {
     })
 }
 
+fn cached_context_hot_parameters(
+    cache: &[Option<BTreeMap<String, String>>; 2],
+    context: ProtocolContext,
+) -> Option<BTreeMap<String, String>> {
+    cache
+        .get(context.wire_id() as usize)
+        .and_then(|snapshot| snapshot.as_ref())
+        .filter(|snapshot| !snapshot.is_empty())
+        .cloned()
+}
+
 #[cfg(test)]
 mod context_payload_tests {
-    use super::{cached_rust_profile_firmware, rust_context_firmware_or_bundled, ContextReadyPayload};
+    use super::{cached_context_hot_parameters, cached_rust_profile_firmware, rust_context_firmware_or_bundled, ContextReadyPayload};
     use crate::profile_firmware::ProfileFirmware;
     use crate::device_sync;
+    use crate::game_context::ProtocolContext;
     use std::collections::BTreeMap;
 
     #[test]
@@ -348,6 +366,19 @@ mod context_payload_tests {
     fn valid_rust_firmware_cache_can_be_reused_for_context_switch() {
         let bytes = device_sync::bundled_profile_firmware();
         assert!(cached_rust_profile_firmware(Some(bytes)).is_some());
+    }
+
+    #[test]
+    fn context_switch_reuses_the_last_controller_hot_snapshot() {
+        let mut cache: [Option<BTreeMap<String, String>>; 2] = [None, None];
+        cache[ProtocolContext::Primary.wire_id() as usize] = Some(BTreeMap::from([
+            ("active_weapon".to_string(), "AK47".to_string()),
+        ]));
+
+        let snapshot = cached_context_hot_parameters(&cache, ProtocolContext::Primary)
+            .expect("a controller snapshot should be reusable");
+        assert_eq!(snapshot.get("active_weapon").map(String::as_str), Some("AK47"));
+        assert!(cached_context_hot_parameters(&cache, ProtocolContext::Secondary).is_none());
     }
 }
 
@@ -379,10 +410,14 @@ struct ProfileTileEvents {
 
 impl eframe::App for TelebotDashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Controller readers and UI actions wake the context through
+        // ConsoleLog. Keep only a slow safety repaint when the window is
+        // otherwise idle; the old 60 ms full-tree repaint consumed a core.
+        self.console_log.set_repaint_context(ctx.clone());
         self.poll_device_sync();
         self.handle_bind_capture(ctx);
         let blocking_modal_open = self.device_sync.blocks_interaction() || self.pending_context_request.is_some();
-        ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() || blocking_modal_open { 16 } else { 60 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() || blocking_modal_open { 16 } else { 1000 }));
         egui::CentralPanel::default()
             .frame(Frame::default().fill(BACKGROUND).inner_margin(Margin {
                 left: CONTROL_FRAME_MARGIN,
@@ -1925,6 +1960,13 @@ impl TelebotDashboard {
         let bus = self.bus.clone();
         let context_progress = self.context_progress.clone();
         let cached_rust_firmware = cached_rust_profile_firmware(self.rust_profile_firmware_cache.clone());
+        let cached_hot_parameters = match request {
+            ContextRequest::Game(game) => cached_context_hot_parameters(
+                &self.hot_context_cache,
+                if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
+            ),
+            ContextRequest::InputMode(_) => None,
+        };
         *context_progress.lock() = SyncProgress::phase(SyncStage::Checking, "Switching controller context");
         let (sender, receiver) = mpsc::channel();
         self.pending_context_request = Some(request);
@@ -1937,8 +1979,19 @@ impl TelebotDashboard {
                     ContextRequest::Game(game) => {
                         match interface.set_active_context(if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary }) {
                             Ok(()) => {
-                                let hot_parameters = interface.load_hot_parameters()?;
-                                *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 2);
+                                let hot_parameters = if let Some(cached) = cached_hot_parameters {
+                                    // This snapshot was previously received
+                                    // from the controller in this process.
+                                    // Avoid the slow line-by-line `L` replay;
+                                    // subsequent controller events still
+                                    // refresh the mirror and remain authoritative.
+                                    *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 2);
+                                    cached
+                                } else {
+                                    let parameters = interface.load_hot_parameters()?;
+                                    *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 2);
+                                    parameters
+                                };
                                 let firmware = if game == GameId::Apex {
                                     None
                                 } else if let Some(cached) = cached_rust_firmware.clone() {
@@ -2040,7 +2093,9 @@ impl TelebotDashboard {
         match result {
             Ok((ContextRequest::Game(game), payload)) => {
                 self.active_game = game;
-                EventDispatcher::set_protocol_context(if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary });
+                let context = if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
+                EventDispatcher::set_protocol_context(context);
+                self.hot_context_cache[context.wire_id() as usize] = Some(payload.hot_parameters.clone());
                 self.device_sync.seed_hot_parameters(&payload.hot_parameters);
                 if game == GameId::Apex {
                     self.profile_engine = ProfileEngine::new();
@@ -2116,11 +2171,9 @@ impl TelebotDashboard {
             match result {
                 DeviceSyncResult::ContextReady { game, hot_parameters } => {
                     self.active_game = game;
-                    EventDispatcher::set_protocol_context(if game == GameId::Apex {
-                        ProtocolContext::Secondary
-                    } else {
-                        ProtocolContext::Primary
-                    });
+                    let context = if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
+                    EventDispatcher::set_protocol_context(context);
+                    self.hot_context_cache[context.wire_id() as usize] = Some(hot_parameters.clone());
                     if game == GameId::Apex {
                         self.profile_engine = ProfileEngine::new();
                         self.selected_profile.clear();
@@ -2133,6 +2186,11 @@ impl TelebotDashboard {
                     }
                 }
                 DeviceSyncResult::Restored { restored, firmware } => {
+                    self.hot_context_cache[ProtocolContext::Primary.wire_id() as usize] = Some(
+                        hot_parameters_for_control_state(&restored.control_state)
+                            .into_iter()
+                            .collect(),
+                    );
                     self.apply_device_restore(restored);
                     if let Some(bytes) = firmware {
                         self.rust_profile_firmware_cache = Some(bytes.clone());
@@ -2146,6 +2204,13 @@ impl TelebotDashboard {
                     }
                 }
                 DeviceSyncResult::Uploaded { firmware, .. } => {
+                    if self.active_game == GameId::Rust {
+                        self.hot_context_cache[ProtocolContext::Primary.wire_id() as usize] = Some(
+                            hot_parameters_for_control_state(&self.saved_control)
+                                .into_iter()
+                                .collect(),
+                        );
+                    }
                     if let Some(bytes) = firmware {
                         self.rust_profile_firmware_cache = Some(bytes.clone());
                         match ProfileEngine::from_bytes(&bytes) {
@@ -2915,6 +2980,14 @@ impl TelebotDashboard {
                 );
             }
             ControllerEvent::Parameter(parameter) => {
+                let context = parameter.context.unwrap_or(if self.active_game == GameId::Apex {
+                    ProtocolContext::Secondary
+                } else {
+                    ProtocolContext::Primary
+                });
+                self.hot_context_cache[context.wire_id() as usize]
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(parameter.key.clone(), parameter.value.clone());
                 self.apply_controller_parameter(&parameter.key, &parameter.value);
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
                     format!("device parameter updated: {}", parameter.key));
@@ -3115,6 +3188,7 @@ mod runtime_status_tests {
             pending_preset_delete: None,
             profile_engine,
             rust_profile_firmware_cache: Some(device_sync::bundled_profile_firmware()),
+            hot_context_cache: [None, None],
             selected_profile,
             pending_profile_selection: None,
             profile_status: String::new(),

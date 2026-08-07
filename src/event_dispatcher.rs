@@ -153,7 +153,7 @@ impl EventDispatcher {
         // to the ESP32 host path and must not be duplicated or suppressed by
         // the PC application.
         let kbd_listener = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_suppression_callback), None, 0);
-        let raw_input_window = create_raw_input_window();
+        let _raw_input_window = create_raw_input_window();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -161,10 +161,11 @@ impl EventDispatcher {
                 process_raw_input(HRAWINPUT(msg.lParam.0 as *mut _));
             }
             if msg.message == WM_INPUT_DEVICE_CHANGE {
-                if let Some(window) = raw_input_window {
-                    let _ = register_raw_input_collections(window);
-                    KEYBOARD_BIND_STATES.lock().clear();
-                }
+                // Registration is process-wide and remains valid across
+                // device arrival/removal. Re-registering from this message
+                // callback emits another WM_INPUT_DEVICE_CHANGE notification
+                // on Windows, creating a tight notification loop.
+                KEYBOARD_BIND_STATES.lock().clear();
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -174,7 +175,6 @@ impl EventDispatcher {
             let _ = UnhookWindowsHookEx(h);
         }
     }
-
 }
 
 unsafe fn create_raw_input_window() -> Option<HWND> {

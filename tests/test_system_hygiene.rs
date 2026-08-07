@@ -147,6 +147,25 @@ fn desktop_keyboard_rawinput_uses_a_hidden_top_level_sink() {
 }
 
 #[test]
+fn rawinput_device_notifications_do_not_reregister_the_collection() {
+    let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
+        .expect("event dispatcher source");
+    let start = source
+        .find("if msg.message == WM_INPUT_DEVICE_CHANGE")
+        .expect("device notification handler");
+    let end = source[start..]
+        .find("unsafe fn create_raw_input_window")
+        .map(|offset| start + offset)
+        .expect("raw input window helper");
+    let handler = &source[start..end];
+    assert!(handler.contains("KEYBOARD_BIND_STATES.lock().clear()"));
+    assert!(
+        !handler.contains("register_raw_input_collections"),
+        "re-registering from WM_INPUT_DEVICE_CHANGE recursively emits notifications and pegs a CPU core"
+    );
+}
+
+#[test]
 fn bridge_prioritizes_command_fragments_over_event_stream() {
     let source = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/main.cpp"))
         .expect("ESP32 bridge source");
