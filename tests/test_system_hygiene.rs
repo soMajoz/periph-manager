@@ -144,15 +144,16 @@ fn hidden_reset_cancels_inflight_controller_responses_before_new_commands() {
 #[test]
 fn weapon_module_edits_only_enqueue_the_selected_profile() {
     let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
-    assert!(main.contains("persist_hot_weapon_state"));
-    assert!(main.contains("hot_parameters_for_weapon(&self.saved_control, profile)"));
+    assert!(main.contains("hot_parameter_for_weapon_field"));
+    assert!(main.contains("changed_fields"));
     let render_start = main.find("fn render_weapon_modules_content").expect("weapon module renderer");
     let render_end = main[render_start..]
         .find("fn render_macro_settings")
         .map(|offset| render_start + offset)
         .expect("next renderer");
     let render = &main[render_start..render_end];
-    assert!(render.contains("persist_hot_weapon_state"));
+    assert!(render.contains("for field in changed_fields"));
+    assert!(render.contains("queue_hot_parameter_for_key"));
     assert!(!render.contains("persist_hot_control_state();"));
 }
 

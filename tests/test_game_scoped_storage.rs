@@ -44,6 +44,29 @@ fn hot_parameter_bulk_reads_reuse_a_bounded_runtime_cache() {
 }
 
 #[test]
+fn apex_hot_parameters_restore_through_neutral_wire_fields() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
+        .expect("ESP32 state protocol should be readable");
+    assert!(source.contains("APEX_PARAMETER_KEYS"));
+    assert!(source.contains("send_apex_hot_param_if_present"));
+    assert!(source.contains("if (active_game_is_apex()) {"));
+    assert!(source.contains("protocol_print(\"c1.f%02u %s\\n\""));
+    assert!(source.contains("index + 6u"));
+    for legacy in [
+        "apex_e_action",
+        "apex_jitter",
+        "apex_armor_idle",
+        "apex_resolution",
+    ] {
+        assert!(source.contains(legacy), "missing Apex storage key {legacy}");
+    }
+    // The Rust serializer must remain unchanged: Apex is a branch in L, not
+    // a replacement of the legacy generic/weapon parameter response.
+    assert!(source.contains("send_hot_param_if_present(PARAM_KEYS[index])"));
+    assert!(source.contains("send_hot_param_if_present(key)"));
+}
+
+#[test]
 fn active_game_switch_acks_before_profile_reload() {
     let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
         .expect("ESP32 state protocol should be readable");

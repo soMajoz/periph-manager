@@ -403,10 +403,22 @@ impl BusInterface {
     }
 
     pub fn subscribe_events(&mut self, cursor: Option<EventCursor>) -> Result<(), String> {
+        // A resubscribe is a synchronization boundary.  Drop frames queued
+        // before the gap so the UI cannot apply stale runtime state after the
+        // fresh snapshot arrives.  The queue is cleared both before and
+        // after the request: a misbehaving bridge may deliver buffered event
+        // fragments while SUBSCRIBE is in flight.
+        let resyncing = self.event_resync_required;
+        if resyncing {
+            self.event_queue.clear();
+        }
         let response = self.request_line_matching(&subscribe_command(cursor), |line| {
             line.starts_with("PM1 EVENTS READY") || line.starts_with("PM1 ERROR")
         })?;
         if response.starts_with("PM1 EVENTS READY") {
+            if resyncing {
+                self.event_queue.clear();
+            }
             if let Some(cursor) = parse_event_ready_cursor(&response) {
                 self.event_sequence.seed(cursor);
             }
@@ -965,42 +977,59 @@ impl BusInterface {
     fn accept_event_line(&mut self, line: &str) {
         match parse_event_line(line) {
             Ok(event) => {
-                match &event {
-                    ControllerEvent::Runtime(runtime) => {
-                        if runtime.game.is_some() {
-                            self.authoritative_game = runtime.game;
-                        }
-                        if runtime.input_mode.is_some() {
-                            self.authoritative_input_mode = runtime.input_mode;
-                        }
-                    }
-                    ControllerEvent::ApexRuntime(event) => {
-                        self.authoritative_game = Some(GameId::Apex);
-                        if event.input_mode.is_some() {
-                            self.authoritative_input_mode = event.input_mode;
-                        }
-                    }
-                    ControllerEvent::Metadata { game, input_mode, .. } => {
-                        if game.is_some() {
-                            self.authoritative_game = *game;
-                        }
-                        if input_mode.is_some() {
-                            self.authoritative_input_mode = *input_mode;
-                        }
-                    }
-                    _ => {}
-                }
                 let cursor = event.cursor();
+                // Once a gap or a reboot has been observed, no subsequent
+                // unsolicited frame is authoritative until SUBSCRIBE EVENTS
+                // returns a fresh READY cursor and snapshot.  We still ACK
+                // every frame so the controller's bounded retry queue can
+                // make progress, but keep stale data out of both the
+                // authority mirror and UI event queue.
+                if self.event_resync_required {
+                    let _ = self.transmit_packet(&event_ack_command(cursor));
+                    return;
+                }
                 let observation = self.event_sequence.observe(cursor);
                 match observation {
                     SequenceObservation::Gap | SequenceObservation::BootChanged => {
+                        let already_resyncing = self.event_resync_required;
                         self.event_resync_required = true;
-                        self.console(ConsoleKind::Error, format!("event sequence gap at {}:{}", cursor.boot_id, cursor.sequence));
+                        // The frame that exposed the gap is not safe to
+                        // apply.  Clear any earlier queued frames as they
+                        // belong to the same incomplete stream.
+                        self.event_queue.clear();
+                        if !already_resyncing {
+                            self.console(ConsoleKind::Error, format!("event sequence gap at {}:{}", cursor.boot_id, cursor.sequence));
+                        }
                     }
                     SequenceObservation::Duplicate => {}
                     SequenceObservation::First | SequenceObservation::Contiguous => {}
                 }
-                if !matches!(observation, SequenceObservation::Duplicate) {
+                if !self.event_resync_required && !matches!(observation, SequenceObservation::Duplicate) {
+                    match &event {
+                        ControllerEvent::Runtime(runtime) => {
+                            if runtime.game.is_some() {
+                                self.authoritative_game = runtime.game;
+                            }
+                            if runtime.input_mode.is_some() {
+                                self.authoritative_input_mode = runtime.input_mode;
+                            }
+                        }
+                        ControllerEvent::ApexRuntime(event) => {
+                            self.authoritative_game = Some(GameId::Apex);
+                            if event.input_mode.is_some() {
+                                self.authoritative_input_mode = event.input_mode;
+                            }
+                        }
+                        ControllerEvent::Metadata { game, input_mode, .. } => {
+                            if game.is_some() {
+                                self.authoritative_game = *game;
+                            }
+                            if input_mode.is_some() {
+                                self.authoritative_input_mode = *input_mode;
+                            }
+                        }
+                        _ => {}
+                    }
                     self.event_queue.push_back(event);
                 }
                 let _ = self.transmit_packet(&event_ack_command(cursor));
@@ -1207,6 +1236,38 @@ mod tests {
         parse_kinematic_benchmark,
         DeviceCapabilities,
     };
+
+    #[test]
+    fn event_gap_starts_one_resync_epoch_and_discards_stale_events() {
+        let mut bus = super::BusInterface::create_instance();
+        let diagnostics = crate::console_log::ConsoleLog::new();
+        bus.set_console_log(diagnostics.clone());
+
+        bus.accept_event_line(
+            "PM1 EVENT boot=7 seq=10 type=runtime mode=change enabled=1 streaming=0 active_b64=QUs0Nw== crouch=0 k_crouch=0 k_ads=0",
+        );
+        assert_eq!(bus.drain_events().len(), 1);
+
+        // A dropped event enters a resync epoch.  The dropped frame itself
+        // and later stale frames must not reach the UI while the snapshot is
+        // being reacquired.
+        bus.accept_event_line(
+            "PM1 EVENT boot=7 seq=12 type=runtime mode=change game=APEX enabled=1 streaming=0 active_b64=QUs0Nw== crouch=0 k_crouch=0 k_ads=0",
+        );
+        bus.accept_event_line(
+            "PM1 EVENT boot=7 seq=14 type=runtime mode=change enabled=0 streaming=0 active_b64=QUs0Nw== crouch=0 k_crouch=0 k_ads=0",
+        );
+        assert!(bus.event_resync_required());
+        assert!(bus.drain_events().is_empty());
+        assert!(bus.authoritative_game.is_none(), "a gap frame must not update authority");
+
+        let gap_logs = diagnostics
+            .snapshot(crate::console_log::ConsoleFilter::All)
+            .into_iter()
+            .filter(|entry| entry.text.contains("event sequence gap"))
+            .count();
+        assert_eq!(gap_logs, 1, "a resync epoch should emit one diagnostic");
+    }
 
     #[test]
     fn capabilities_identify_an_empty_device() {

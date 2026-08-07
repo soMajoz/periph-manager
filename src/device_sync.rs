@@ -412,9 +412,19 @@ impl DeviceSyncController {
     }
 
     pub fn seed_hot_parameters(&mut self, parameters: &std::collections::BTreeMap<String, String>) {
-        for (key, value) in parameters {
-            self.hot_shadow.insert(key.clone(), value.clone());
-        }
+        // `parameters` is a complete controller snapshot for the active
+        // context, not a delta. Replacing the shadow removes keys belonging
+        // to the previous game and prevents false duplicate suppression.
+        self.hot_shadow = parameters.clone();
+    }
+
+    /// Start a new game-scoped shadow epoch.  The controller stores Rust and
+    /// Apex values independently, while the desktop shadow is only an
+    /// optimization for suppressing duplicate writes.  Keeping entries from
+    /// the previous context would incorrectly suppress a valid same-valued
+    /// write after switching back.
+    pub fn reset_hot_parameter_shadow(&mut self) {
+        self.hot_shadow.clear();
     }
 
     pub fn pending_hot_parameters(&self) -> &[HotParameterChange] {
@@ -1087,6 +1097,30 @@ mod tests {
     }
 
     #[test]
+    fn context_switch_clears_hot_shadow_so_same_value_is_replayed() {
+        let mut controller = super::DeviceSyncController::new();
+        controller.seed_hot_parameters(&std::collections::BTreeMap::from([
+            ("toggle_bind".to_string(), "Left Ctrl".to_string()),
+        ]));
+        controller.reset_hot_parameter_shadow();
+        controller.queue_hot_parameter_for_key(ProtocolContext::Primary, "toggle_bind", "Left Ctrl", true);
+        assert_eq!(controller.pending_hot_parameters().len(), 1);
+    }
+
+    #[test]
+    fn seeding_a_controller_snapshot_replaces_stale_context_keys() {
+        let mut controller = super::DeviceSyncController::new();
+        controller.seed_hot_parameters(&std::collections::BTreeMap::from([
+            ("c1.f07".to_string(), "1".to_string()),
+        ]));
+        controller.seed_hot_parameters(&std::collections::BTreeMap::from([
+            ("toggle_bind".to_string(), "Left Ctrl".to_string()),
+        ]));
+        controller.queue_hot_parameter_for_key(ProtocolContext::Secondary, "c1.f07", "1", true);
+        assert_eq!(controller.pending_hot_parameters().len(), 1);
+    }
+
+    #[test]
     fn reconnect_merges_hot_parameters_over_an_older_archive() {
         let mut state = SavedControlState::default();
         state.control.sensitivity = 1.0;
@@ -1409,6 +1443,47 @@ pub fn hot_parameters_for_weapon(state: &SavedControlState, profile: &str) -> Ve
     ]
 }
 
+/// Serialize exactly one weapon field for an interactive hot update.  The
+/// controller applies each `S` immediately, so callers should not replay the
+/// complete eight-field weapon record when only one checkbox or selector
+/// changed.  Keeping this mapping beside the full serializer also prevents
+/// the UI and the connection restore path from drifting apart.
+pub fn hot_parameter_for_weapon_field(
+    state: &SavedControlState,
+    profile: &str,
+    field: &str,
+) -> Option<(String, String)> {
+    fn flag(value: bool) -> String {
+        if value { "1" } else { "0" }.to_string()
+    }
+    fn number(value: f32) -> String {
+        let mut rendered = format!("{value:.6}");
+        while rendered.ends_with('0') { rendered.pop(); }
+        if rendered.ends_with('.') { rendered.pop(); }
+        rendered
+    }
+
+    let settings = state.weapons.get(profile).cloned().unwrap_or_default();
+    let prefix = format!("w_{}", profile.replace(' ', "_"));
+    let value = match field {
+        "bind" => settings.activation_bind,
+        "sight" => settings.sight,
+        "muzzle" => {
+            if settings.muzzle != "None" { settings.muzzle }
+            else if settings.silencer { "Silencer".to_string() }
+            else if settings.muzzle_boost { "Muzzle Boost".to_string() }
+            else { "None".to_string() }
+        }
+        "burst" => flag(settings.burst),
+        "gas" => flag(settings.gas),
+        "extmag" => flag(settings.extended_mags),
+        "clicker" => flag(settings.auto_clicker),
+        "hipfire" => number(settings.hipfire_multiplier),
+        _ => return None,
+    };
+    Some((format!("{prefix}_{field}"), value))
+}
+
 pub fn hot_parameters_for_control_state(state: &SavedControlState) -> Vec<(String, String)> {
     fn number(value: f32) -> String {
         let mut rendered = format!("{value:.6}");
@@ -1479,6 +1554,21 @@ mod scoped_hot_parameter_tests {
         assert!(parameters.iter().any(|(key, value)| key == "w_SAR_gas" && value == "1"));
         assert!(parameters.iter().any(|(key, value)| key == "w_SAR_clicker" && value == "1"));
         assert!(!parameters.iter().any(|(key, _)| key == "sensitivity"));
+    }
+
+    #[test]
+    fn a_single_weapon_field_can_be_serialized_without_replaying_the_whole_profile() {
+        let mut state = SavedControlState::default();
+        state.weapons.insert("SAR".to_string(), WeaponSettings {
+            gas: true,
+            auto_clicker: true,
+            hipfire_multiplier: 1.25,
+            ..WeaponSettings::default()
+        });
+
+        let change = super::hot_parameter_for_weapon_field(&state, "SAR", "gas")
+            .expect("gas is a supported hot field");
+        assert_eq!(change, ("w_SAR_gas".to_string(), "1".to_string()));
     }
 }
 

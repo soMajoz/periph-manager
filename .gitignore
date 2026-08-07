@@ -8,3 +8,4 @@
 /firmware/esp32s3_controller/managed_components/
 /firmware/rp2040_mouse_bridge/.pio/
 /firmware/rp2040_mouse_bridge/build/
+.superdesign/tmp/

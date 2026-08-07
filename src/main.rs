@@ -18,7 +18,7 @@ mod presets;
 mod runtime_storage;
 mod vector_profiles;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -35,7 +35,7 @@ use game_context::{supported_games, GameId, InputMode, ProtocolContext};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
 use device_state::RestoredState;
-use device_sync::{hot_parameters_for_control_state, hot_parameters_for_weapon, DeviceSyncController, DeviceSyncResult, SyncProgress, SyncStage};
+use device_sync::{hot_parameter_for_weapon_field, hot_parameters_for_control_state, DeviceSyncController, DeviceSyncResult, SyncProgress, SyncStage};
 use macro_vault::MacroVault;
 use port_bus::{BusAbortHandle, BusInterface, ControllerRuntimeStatus, SharedBus};
 use presets::{MacroPreset, PresetStore};
@@ -164,6 +164,7 @@ fn main() -> Result<(), eframe::Error> {
                 apex_armor_armed: false,
                 pending_context_request: None,
                 context_receiver: None,
+                context_progress: Arc::new(Mutex::new(SyncProgress::idle())),
                 connection_receiver: None,
                 apex_action_binds_scroll_offset: 0.0,
                 apex_action_binds_scroll_drag_grab: None,
@@ -257,7 +258,8 @@ struct TelebotDashboard {
     apex_jitter_active: bool,
     apex_armor_armed: bool,
     pending_context_request: Option<ContextRequest>,
-    context_receiver: Option<Receiver<Result<(ContextRequest, Option<Vec<u8>>), String>>>,
+    context_receiver: Option<Receiver<Result<(ContextRequest, ContextReadyPayload), String>>>,
+    context_progress: Arc<Mutex<SyncProgress>>,
     connection_receiver: Option<Receiver<Result<(String, String), String>>>,
     apex_action_binds_scroll_offset: f32,
     apex_action_binds_scroll_drag_grab: Option<f32>,
@@ -282,6 +284,28 @@ enum DashboardPage {
 enum ContextRequest {
     Game(GameId),
     InputMode(InputMode),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ContextReadyPayload {
+    firmware: Option<Vec<u8>>,
+    hot_parameters: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod context_payload_tests {
+    use super::ContextReadyPayload;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn context_restore_keeps_firmware_and_hot_parameters_together() {
+        let payload = ContextReadyPayload {
+            firmware: Some(vec![1, 2, 3]),
+            hot_parameters: BTreeMap::from([("c0.f04".to_string(), "Left Ctrl".to_string())]),
+        };
+        assert_eq!(payload.firmware.as_deref(), Some(&[1, 2, 3][..]));
+        assert_eq!(payload.hot_parameters.get("c0.f04").map(String::as_str), Some("Left Ctrl"));
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -382,37 +406,36 @@ impl TelebotDashboard {
             ].into_iter().enumerate() {
                 if index == 0 {
                     let selected = self.page == DashboardPage::Control;
-                    Frame::default()
-                        .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .rounding(Rounding::same(5.0))
-                        .show(&mut columns[index], |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.set_min_size(Vec2::new(ui.available_width(), 28.0));
-                            ui.horizontal(|ui| {
-                                let arrow_width = 28.0;
-                                let body_width = (ui.available_width() - arrow_width - 4.0).max(32.0);
-                                let body = ui.add_sized(
-                                    [body_width, 28.0],
-                                    egui::Button::new(
-                                        RichText::new(self.active_game.as_wire())
-                                            .size(10.0)
-                                            .strong()
-                                            .color(if selected { TEXT } else { MUTED }),
-                                    )
-                                    .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
-                                    .stroke(Stroke::new(1.0, BORDER))
-                                    .rounding(Rounding::same(5.0)),
-                                );
-                                if body.clicked() {
-                                    self.page = DashboardPage::Control;
-                                }
-                                ui.push_id("game_navigation_arrow", |ui| {
-                                    let arrow_response = ui.allocate_ui_with_layout(
-                                        Vec2::new(arrow_width, 28.0),
-                                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                        |ui| ui.menu_button(
-                                        egui::RichText::new("▼").size(10.0).strong().color(MUTED),
+                    let cell_width = columns[index].available_width();
+                    columns[index].allocate_ui_with_layout(
+                        Vec2::new(cell_width, 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let arrow_width = 28.0;
+                            let body_width = (cell_width - arrow_width).max(44.0);
+                            let fill = if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE };
+                            let body = ui.add_sized(
+                                [body_width, 28.0],
+                                egui::Button::new(
+                                    RichText::new(self.active_game.as_wire())
+                                        .size(10.0)
+                                        .strong()
+                                        .color(if selected { TEXT } else { MUTED }),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0, BORDER))
+                                .rounding(Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 }),
+                            );
+                            if body.clicked() {
+                                self.page = DashboardPage::Control;
+                            }
+                            ui.push_id("game_navigation_arrow", |ui| {
+                                let arrow_response = ui.allocate_ui_with_layout(
+                                    Vec2::new(arrow_width, 28.0),
+                                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                    |ui| ui.menu_button(
+                                        RichText::new("▼").size(10.0).strong().color(if selected { TEXT } else { MUTED }),
                                         |ui| {
                                             ui.set_min_width(92.0);
                                             for game in supported_games() {
@@ -429,11 +452,11 @@ impl TelebotDashboard {
                                             }
                                         },
                                     ).response,
-                                    ).inner;
-                                    arrow_response.on_hover_text("Choose the active controller context");
-                                });
+                                ).inner;
+                                arrow_response.on_hover_text("Choose the active controller context");
                             });
-                        });
+                        },
+                    );
                     continue;
                 }
                 let selected = self.page == page;
@@ -993,6 +1016,7 @@ impl TelebotDashboard {
         let Some(request) = self.pending_context_request else {
             return;
         };
+        let progress = self.context_progress.lock().clone();
         let screen_rect = ctx.screen_rect();
         let (title, message) = match request {
             ContextRequest::Game(game) => (
@@ -1026,9 +1050,14 @@ impl TelebotDashboard {
                             modal_ui.add_space(7.0);
                             modal_ui.label(RichText::new(message).size(12.0).color(TEXT));
                             modal_ui.add_space(14.0);
+                            let progress_label = progress
+                                .fraction()
+                                .map(|fraction| format!("{}%", (fraction * 100.0).round() as u32))
+                                .unwrap_or_else(|| "Working…".to_string());
+                            modal_ui.label(RichText::new(progress_label).size(10.0).color(MUTED));
                             modal_ui.add(
-                                egui::ProgressBar::new(0.28)
-                                    .animate(true)
+                                egui::ProgressBar::new(progress.fraction().unwrap_or(0.0).clamp(0.0, 1.0))
+                                    .animate(progress.fraction().is_none())
                                     .fill(ACCENT_BRIGHT)
                                     .desired_height(10.0)
                                     .text(RichText::new("Please wait…").size(10.0).color(TEXT)),
@@ -1421,35 +1450,42 @@ impl TelebotDashboard {
         ui.label(RichText::new(&self.selected_profile).size(15.0).strong().color(TEXT));
         ui.add_space(5.0);
         let mut changed = false;
+        let mut changed_fields = BTreeSet::new();
         let semi_auto = self.profile_engine.profile(&self.selected_profile).is_some_and(|profile| profile.semi_auto);
         {
             let settings = self.saved_control.weapons.entry(self.selected_profile.clone()).or_insert_with(WeaponSettings::default);
             if !availability.sights.contains(&settings.sight.as_str()) {
                 settings.sight = "None".to_string();
                 changed = true;
+                changed_fields.insert("sight");
             }
             // Migrate settings created by the older boolean-only UI into the
             // single controller-compatible muzzle selector.
             if !availability.muzzles.contains(&settings.muzzle.as_str()) {
                 settings.muzzle = "None".to_string();
                 changed = true;
+                changed_fields.insert("muzzle");
             }
             if settings.muzzle == "None" {
                 if settings.silencer && availability.silencer {
                     settings.muzzle = "Silencer".to_string();
                     changed = true;
+                    changed_fields.insert("muzzle");
                 } else if settings.muzzle_boost && availability.muzzle_boost {
                     settings.muzzle = "Muzzle Boost".to_string();
                     changed = true;
+                    changed_fields.insert("muzzle");
                 }
             }
             if !availability.silencer && settings.silencer {
                 settings.silencer = false;
                 changed = true;
+                changed_fields.insert("muzzle");
             }
             if !availability.muzzle_boost && settings.muzzle_boost {
                 settings.muzzle_boost = false;
                 changed = true;
+                changed_fields.insert("muzzle");
             }
             let selected_muzzle = settings.muzzle.clone();
             let next_silencer = selected_muzzle == "Silencer";
@@ -1458,28 +1494,33 @@ impl TelebotDashboard {
                 settings.silencer = next_silencer;
                 settings.muzzle_boost = next_boost;
                 changed = true;
+                changed_fields.insert("muzzle");
             }
             if !availability.burst && settings.burst {
                 settings.burst = false;
                 changed = true;
+                changed_fields.insert("burst");
             }
             if !availability.gas && settings.gas {
                 settings.gas = false;
                 changed = true;
+                changed_fields.insert("gas");
             }
             if !availability.extended_mags && settings.extended_mags {
                 settings.extended_mags = false;
                 changed = true;
+                changed_fields.insert("extmag");
             }
             if settings.burst && settings.gas {
                 settings.gas = false;
                 changed = true;
+                changed_fields.insert("gas");
             }
             if availability.sights.len() > 1 {
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Sight").size(13.5).strong().color(TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        changed |= egui::ComboBox::from_id_source("active_weapon_sight")
+                        let field_changed = egui::ComboBox::from_id_source("active_weapon_sight")
                             .width(128.0)
                             .selected_text(&settings.sight)
                             .show_ui(ui, |ui| {
@@ -1489,6 +1530,8 @@ impl TelebotDashboard {
                             })
                             .response
                             .changed();
+                        changed |= field_changed;
+                        if field_changed { changed_fields.insert("sight"); }
                     });
                 });
             }
@@ -1496,7 +1539,7 @@ impl TelebotDashboard {
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Muzzle").size(13.5).strong().color(TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        changed |= egui::ComboBox::from_id_source("active_weapon_muzzle")
+                        let field_changed = egui::ComboBox::from_id_source("active_weapon_muzzle")
                             .width(128.0)
                             .selected_text(&settings.muzzle)
                             .show_ui(ui, |ui| {
@@ -1506,44 +1549,67 @@ impl TelebotDashboard {
                             })
                             .response
                             .changed();
+                        changed |= field_changed;
+                        if field_changed { changed_fields.insert("muzzle"); }
                     });
                 });
             }
             if availability.burst {
                 if ui.checkbox(&mut settings.burst, RichText::new("Burst module").size(13.5).strong().color(TEXT)).changed() {
                     changed = true;
-                    if settings.burst { settings.gas = false; }
+                    changed_fields.insert("burst");
+                    if settings.burst && settings.gas {
+                        settings.gas = false;
+                        changed_fields.insert("gas");
+                    }
                 }
             }
             if availability.gas {
                 if ui.checkbox(&mut settings.gas, RichText::new("Gas compression").size(13.5).strong().color(TEXT)).changed() {
                     changed = true;
-                    if settings.gas { settings.burst = false; }
+                    changed_fields.insert("gas");
+                    if settings.gas && settings.burst {
+                        settings.burst = false;
+                        changed_fields.insert("burst");
+                    }
                 }
             }
             if availability.extended_mags {
-                changed |= ui.checkbox(&mut settings.extended_mags, RichText::new("Extended magazine").size(13.5).strong().color(TEXT)).changed();
+                let field_changed = ui.checkbox(&mut settings.extended_mags, RichText::new("Extended magazine").size(13.5).strong().color(TEXT)).changed();
+                changed |= field_changed;
+                if field_changed { changed_fields.insert("extmag"); }
             }
             if semi_auto {
-                changed |= ui.checkbox(&mut settings.auto_clicker, RichText::new("Auto clicker").size(13.5).strong().color(TEXT)).changed();
+                let field_changed = ui.checkbox(&mut settings.auto_clicker, RichText::new("Auto clicker").size(13.5).strong().color(TEXT)).changed();
+                changed |= field_changed;
+                if field_changed { changed_fields.insert("clicker"); }
             }
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.label(RichText::new("Hip-fire modifier").size(13.5).strong().color(TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed |= ui.add_sized(
+                    let field_changed = ui.add_sized(
                         [80.0, 32.0],
                         egui::DragValue::new(&mut settings.hipfire_multiplier)
                             .range(0.1..=3.0)
                             .speed(0.05)
                             .fixed_decimals(2),
                     ).changed();
+                    changed |= field_changed;
+                    if field_changed { changed_fields.insert("hipfire"); }
                 });
             });
         }
         if changed {
             self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
             let profile = self.selected_profile.clone();
-            self.persist_hot_weapon_state(&profile);
+            self.saved_control.sanitize();
+            self.synchronize_control_runtime();
+            let context = if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
+            for field in changed_fields {
+                if let Some((key, value)) = hot_parameter_for_weapon_field(&self.saved_control, &profile, field) {
+                    self.device_sync.queue_hot_parameter_for_key(context, key, value, self.connected);
+                }
+            }
         }
     }
 
@@ -1647,20 +1713,6 @@ impl TelebotDashboard {
         }
     }
 
-    fn persist_hot_weapon_state(&mut self, profile: &str) {
-        self.saved_control.sanitize();
-        self.synchronize_control_runtime();
-        let context = if self.active_game == GameId::Apex {
-            ProtocolContext::Secondary
-        } else {
-            ProtocolContext::Primary
-        };
-        for (key, value) in hot_parameters_for_weapon(&self.saved_control, profile) {
-            self.device_sync
-                .queue_hot_parameter_for_key(context, key, value, self.connected);
-        }
-    }
-
     fn request_apex_parameter(&mut self, field_id: u16, value: impl Into<String>) {
         let key = format!("c{}.f{:02}", ProtocolContext::Secondary.wire_id(), field_id);
         self.device_sync.queue_hot_parameter_for_key(
@@ -1752,37 +1804,57 @@ impl TelebotDashboard {
         if !self.connected || self.pending_context_request.is_some() {
             return;
         }
+        // The controller has separate hot namespaces per game.  A shadow
+        // entry from the previous context must never suppress a same-valued
+        // write after switching back (for example the Rust pause bind).
+        if matches!(request, ContextRequest::Game(_)) {
+            self.device_sync.reset_hot_parameter_shadow();
+        }
         let bus = self.bus.clone();
+        let context_progress = self.context_progress.clone();
+        *context_progress.lock() = SyncProgress::phase(SyncStage::Checking, "Switching controller context");
         let (sender, receiver) = mpsc::channel();
         self.pending_context_request = Some(request);
         self.context_receiver = Some(receiver);
         std::thread::spawn(move || {
-            let result: Result<Option<Vec<u8>>, String> = {
+            let result: Result<ContextReadyPayload, String> = (|| {
                 let mut interface = bus.lock();
+                *context_progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading controller context");
                 match request {
                     ContextRequest::Game(game) => {
                         match interface.set_active_context(if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary }) {
-                            Ok(()) if game == GameId::Apex => {
-                                match interface.load_hot_parameters() {
-                                    Ok(parameters) => serde_json::to_vec(&parameters)
-                                        .map(Some)
-                                        .map_err(|error| format!("Apex settings cannot be decoded: {error}")),
-                                    Err(error) => Err(error),
-                                }
+                            Ok(()) => {
+                                let hot_parameters = interface.load_hot_parameters()?;
+                                *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 2);
+                                let firmware = if game == GameId::Apex {
+                                    None
+                                } else {
+                                    let progress = context_progress.clone();
+                                    interface.load_profile_firmware_with_progress(move |completed, total| {
+                                        *progress.lock() = SyncProgress::transfer(SyncStage::Restoring, total.saturating_add(completed), total.saturating_mul(2).max(1));
+                                    })?
+                                };
+                                *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 2, 2);
+                                Ok(ContextReadyPayload { firmware, hot_parameters })
                             }
-                            Ok(()) => interface.load_profile_firmware(),
                             Err(error) => Err(error),
                         }
                     }
                     ContextRequest::InputMode(mode) => {
                         match interface.set_input_mode(mode) {
-                            Ok(()) => Ok(None),
+                            Ok(()) => {
+                                *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 1);
+                                Ok(ContextReadyPayload::default())
+                            }
                             Err(error) => Err(error),
                         }
                     }
                 }
-            };
-            let _ = sender.send(result.map(|firmware| (request, firmware)));
+            })();
+            if result.is_err() {
+                *context_progress.lock() = SyncProgress::phase(SyncStage::Error, "Controller context switch failed");
+            }
+            let _ = sender.send(result.map(|payload| (request, payload)));
         });
     }
 
@@ -1844,26 +1916,26 @@ impl TelebotDashboard {
         self.context_receiver = None;
         self.pending_context_request = None;
         match result {
-            Ok((ContextRequest::Game(game), firmware)) => {
+            Ok((ContextRequest::Game(game), payload)) => {
                 self.active_game = game;
                 EventDispatcher::set_protocol_context(if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary });
+                self.device_sync.seed_hot_parameters(&payload.hot_parameters);
                 if game == GameId::Apex {
                     self.profile_engine = ProfileEngine::new();
                     self.selected_profile.clear();
                     self.saved_control.selected_weapon = None;
-                    if let Some(bytes) = firmware {
-                        if let Ok(parameters) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
-                            for (key, value) in parameters {
-                                self.apply_controller_parameter(&key, &value);
-                            }
-                        }
+                    for (key, value) in payload.hot_parameters {
+                        self.apply_controller_parameter(&key, &value);
                     }
                     self.synchronize_apex_bindings();
                     self.profile_status = "APEX action context selected; Rust PMFW is inactive.".to_string();
-                } else if let Some(bytes) = firmware {
+                } else if let Some(bytes) = payload.firmware {
                     match ProfileEngine::from_bytes(&bytes) {
                         Ok(engine) => {
                             self.install_profile_engine(engine);
+                            for (key, value) in payload.hot_parameters {
+                                self.apply_controller_parameter(&key, &value);
+                            }
                             self.profile_status = format!("{} PMFW package loaded from controller.", game.as_wire());
                         }
                         Err(error) => self.profile_status = format!("{} PMFW package rejected: {error}", game.as_wire()),
@@ -1872,17 +1944,23 @@ impl TelebotDashboard {
                     self.profile_engine = ProfileEngine::new();
                     self.selected_profile.clear();
                     self.saved_control.selected_weapon = None;
+                    for (key, value) in payload.hot_parameters {
+                        self.apply_controller_parameter(&key, &value);
+                    }
                     self.profile_status = format!("{} has no PMFW package on the controller.", game.as_wire());
                 }
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info, format!("active game synchronized: {}", game.as_wire()));
+                *self.context_progress.lock() = SyncProgress::idle();
             }
             Ok((ContextRequest::InputMode(mode), _)) => {
                 self.input_mode = mode;
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info, format!("input mode synchronized: {}", mode.as_wire()));
+                *self.context_progress.lock() = SyncProgress::idle();
             }
             Err(error) => {
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
                 self.log_status = format!("Controller context change failed: {error}");
+                *self.context_progress.lock() = SyncProgress::phase(SyncStage::Error, error);
             }
         }
     }
@@ -2931,6 +3009,7 @@ mod runtime_status_tests {
             apex_armor_armed: false,
             pending_context_request: None,
             context_receiver: None,
+            context_progress: Arc::new(Mutex::new(SyncProgress::idle())),
             connection_receiver: None,
             apex_action_binds_scroll_offset: 0.0,
             apex_action_binds_scroll_drag_grab: None,
