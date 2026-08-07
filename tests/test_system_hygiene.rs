@@ -208,6 +208,22 @@ fn weapon_module_edits_only_enqueue_the_selected_profile() {
 }
 
 #[test]
+fn weapon_module_combos_forward_inner_selection_changes() {
+    let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
+    let render_start = main.find("fn render_weapon_modules_content").expect("weapon module renderer");
+    let render_end = main[render_start..]
+        .find("fn render_macro_settings")
+        .map(|offset| render_start + offset)
+        .expect("next renderer");
+    let render = &main[render_start..render_end];
+
+    assert!(render.matches("let mut selection_changed = false;").count() >= 2);
+    assert!(render.contains("selection_changed |= ui"));
+    assert!(render.contains(".selectable_value"));
+    assert!(render.matches("let field_changed = selection_changed;").count() >= 2);
+}
+
+#[test]
 fn game_navigation_uses_body_navigation_and_arrow_menu_with_progress_modal() {
     let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
     assert!(main.contains("menu_button"));

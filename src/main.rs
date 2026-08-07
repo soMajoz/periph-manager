@@ -1667,16 +1667,19 @@ impl TelebotDashboard {
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Sight").size(13.5).strong().color(TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let field_changed = egui::ComboBox::from_id_source("active_weapon_sight")
+                        let mut selection_changed = false;
+                        egui::ComboBox::from_id_source("active_weapon_sight")
                             .width(128.0)
                             .selected_text(&settings.sight)
                             .show_ui(ui, |ui| {
                                 for sight in &availability.sights {
-                                    ui.selectable_value(&mut settings.sight, sight.to_string(), *sight);
+                                    selection_changed |= ui
+                                        .selectable_value(&mut settings.sight, sight.to_string(), *sight)
+                                        .changed();
                                 }
                             })
-                            .response
-                            .changed();
+                            .response;
+                        let field_changed = selection_changed;
                         changed |= field_changed;
                         if field_changed { changed_fields.insert("sight"); }
                     });
@@ -1686,16 +1689,19 @@ impl TelebotDashboard {
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new("Muzzle").size(13.5).strong().color(TEXT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let field_changed = egui::ComboBox::from_id_source("active_weapon_muzzle")
+                        let mut selection_changed = false;
+                        egui::ComboBox::from_id_source("active_weapon_muzzle")
                             .width(128.0)
                             .selected_text(&settings.muzzle)
                             .show_ui(ui, |ui| {
                                 for muzzle in &availability.muzzles {
-                                    ui.selectable_value(&mut settings.muzzle, muzzle.to_string(), *muzzle);
+                                    selection_changed |= ui
+                                        .selectable_value(&mut settings.muzzle, muzzle.to_string(), *muzzle)
+                                        .changed();
                                 }
                             })
-                            .response
-                            .changed();
+                            .response;
+                        let field_changed = selection_changed;
                         changed |= field_changed;
                         if field_changed { changed_fields.insert("muzzle"); }
                     });
