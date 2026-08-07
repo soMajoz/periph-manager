@@ -20,11 +20,11 @@ enum {
 #define CFG_TUD_HID_EP_BUFSIZE_MOUSE   8
 #define CFG_TUD_HID_EP_BUFSIZE_VENDOR  20
 #define CFG_TUD_HID_EP_BUFSIZE_KEYBOARD 8
-#define CFG_TUD_HID_EP_BUFSIZE_GAMEPAD  10
+#define CFG_TUD_HID_EP_BUFSIZE_GAMEPAD  11
 
 extern const uint8_t hid_report_desc_mi00[73];
 extern const uint8_t hid_report_desc_mi01[187];
 extern const uint8_t hid_report_desc_mi02[63];
-extern const uint8_t hid_report_desc_mi03[57];
+extern const uint8_t hid_report_desc_mi03[];
 
 #endif // USB_DESCRIPTORS_H

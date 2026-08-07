@@ -58,3 +58,19 @@ fn bridge_drops_stale_output_when_input_mode_changes() {
     assert!(source.contains("queue_read = queue_write"));
     assert!(source.contains("has_pending_event = false"));
 }
+
+#[test]
+fn joystick_mode_uses_standard_gamepad_report_and_maps_mouse_direction() {
+    let descriptors = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/usb_descriptors.c")
+        .expect("RP2040 descriptor source should be readable");
+    let descriptor_header = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/usb_descriptors.h")
+        .expect("RP2040 descriptor header should be readable");
+    let bridge = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c")
+        .expect("RP2040 bridge source should be readable");
+
+    assert!(descriptors.contains("TUD_HID_REPORT_DESC_GAMEPAD()"));
+    assert!(descriptor_header.contains("CFG_TUD_HID_EP_BUFSIZE_GAMEPAD  11"));
+    assert!(bridge.contains("joystick_axis_from_delta"));
+    assert!(bridge.contains("delta > 0 ? 127 : (delta < 0 ? -127 : 0)"));
+    assert!(bridge.contains("JOYSTICK_IDLE_TIMEOUT_MS"));
+}
