@@ -2,6 +2,62 @@
 #include "usb_descriptors.h"
 #include <string.h>
 
+#define OPTIONAL_REPORT_QUEUE_LENGTH 8u
+
+static uint8_t keyboard_reports[OPTIONAL_REPORT_QUEUE_LENGTH][CFG_TUD_HID_EP_BUFSIZE_KEYBOARD];
+static uint8_t gamepad_reports[OPTIONAL_REPORT_QUEUE_LENGTH][CFG_TUD_HID_EP_BUFSIZE_GAMEPAD];
+static uint8_t keyboard_read;
+static uint8_t keyboard_write;
+static uint8_t gamepad_read;
+static uint8_t gamepad_write;
+
+static bool queue_report(uint8_t (*queue)[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD],
+                         uint8_t *read, uint8_t *write,
+                         const uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])
+{
+    const uint8_t next = (uint8_t)((*write + 1u) % OPTIONAL_REPORT_QUEUE_LENGTH);
+    if (next == *read || report == NULL) {
+        return false;
+    }
+    memcpy(queue[*write], report, CFG_TUD_HID_EP_BUFSIZE_GAMEPAD);
+    *write = next;
+    return true;
+}
+
+static bool take_report(uint8_t (*queue)[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD],
+                        uint8_t *read, uint8_t write,
+                        uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])
+{
+    if (*read == write || report == NULL) {
+        return false;
+    }
+    memcpy(report, queue[*read], CFG_TUD_HID_EP_BUFSIZE_GAMEPAD);
+    *read = (uint8_t)((*read + 1u) % OPTIONAL_REPORT_QUEUE_LENGTH);
+    return true;
+}
+
+bool bridge_queue_keyboard_report(const uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD])
+{
+    return queue_report((uint8_t (*)[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])keyboard_reports,
+                        &keyboard_read, &keyboard_write, report);
+}
+
+bool bridge_take_keyboard_report(uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD])
+{
+    return take_report((uint8_t (*)[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])keyboard_reports,
+                       &keyboard_read, keyboard_write, report);
+}
+
+bool bridge_queue_gamepad_report(const uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])
+{
+    return queue_report(gamepad_reports, &gamepad_read, &gamepad_write, report);
+}
+
+bool bridge_take_gamepad_report(uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])
+{
+    return take_report(gamepad_reports, &gamepad_read, gamepad_write, report);
+}
+
 uint16_t handle_aux_get_report(uint8_t instance, uint8_t report_id, uint8_t *buffer, uint16_t reqlen, pm1_ring_buffer_t *tx_ring)
 {
     if (instance != ITF_NUM_VENDOR || buffer == NULL || reqlen == 0) {

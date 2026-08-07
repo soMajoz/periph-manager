@@ -101,6 +101,7 @@ static uint16_t delivered_response_signature;
 static bool reset_ack_pending;
 static bool mi01_resync_required;
 static bool mi01_resync_marker_queued;
+static bool keyboard_idle_sent;
 
 static pm1_ring_buffer_t mi01_rx_ring;
 static pm1_ring_buffer_t mi01_tx_ring;
@@ -591,6 +592,22 @@ static void process_mi01_transport(void)
     }
 }
 
+static void flush_optional_hid_output(void)
+{
+    uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD] = {0};
+    if (!keyboard_idle_sent && tud_hid_n_ready(ITF_NUM_KEYBOARD) &&
+        tud_hid_n_report(ITF_NUM_KEYBOARD, 0, report, sizeof(report))) {
+        keyboard_idle_sent = true;
+    }
+
+    if (tud_hid_n_ready(ITF_NUM_GAMEPAD)) {
+        uint8_t gamepad[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD] = {0};
+        if (bridge_take_gamepad_report(gamepad)) {
+            (void)tud_hid_n_report(ITF_NUM_GAMEPAD, 0, gamepad, sizeof(gamepad));
+        }
+    }
+}
+
 int main(void)
 {
     ring_init(&mi01_rx_ring);
@@ -608,6 +625,7 @@ int main(void)
         tud_task();
         receive_uart();
         flush_hid_output();
+        flush_optional_hid_output();
         process_mi01_transport();
     }
 }
@@ -686,6 +704,7 @@ void tud_umount_cb(void)
     ring_flush(&mi01_rx_ring);
     ring_flush(&mi01_tx_ring);
     reset_feature_state();
+    keyboard_idle_sent = false;
 }
 
 void tud_suspend_cb(bool remote_wakeup_en)

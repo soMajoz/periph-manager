@@ -58,9 +58,30 @@ const uint8_t hid_report_desc_mi01[187] = {
     0xC0,
 };
 
+// MI_02: standard boot keyboard.  The bridge keeps this interface present
+// for composite compatibility; its first-release report source is idle.
+const uint8_t hid_report_desc_mi02[63] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x75, 0x08,
+    0x95, 0x01, 0x81, 0x01, 0x75, 0x01, 0x95, 0x05, 0x05, 0x08, 0x19, 0x01,
+    0x29, 0x05, 0x91, 0x02, 0x75, 0x03, 0x95, 0x01, 0x91, 0x01, 0x75, 0x08,
+    0x95, 0x06, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
+    0x81, 0x00, 0xC0,
+};
+
+// MI_03: generic gamepad with 16 buttons and four signed 16-bit axes.
+const uint8_t hid_report_desc_mi03[57] = {
+    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x10,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01,
+    0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x04, 0x09, 0x30,
+    0x09, 0x31, 0x09, 0x33, 0x09, 0x34, 0x81, 0x02, 0xC0,
+};
+
 #define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + \
                           TUD_HID_DESC_LEN + \
-                          TUD_HID_INOUT_DESC_LEN)
+                          TUD_HID_INOUT_DESC_LEN + \
+                          TUD_HID_DESC_LEN + \
+                          TUD_HID_DESC_LEN)
 
 static const uint8_t configuration_descriptor[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0x04, CONFIG_TOTAL_LEN,
@@ -77,6 +98,16 @@ static const uint8_t configuration_descriptor[] = {
     TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_VENDOR, 0, HID_ITF_PROTOCOL_NONE,
                              sizeof(hid_report_desc_mi01), EPNUM_VENDOR_OUT,
                              EPNUM_VENDOR_IN, CFG_TUD_HID_EP_BUFSIZE_VENDOR, 1),
+
+    // MI_02: Boot keyboard kept idle until keyboard routing is enabled.
+    TUD_HID_DESCRIPTOR(ITF_NUM_KEYBOARD, 0, HID_ITF_PROTOCOL_KEYBOARD,
+                       sizeof(hid_report_desc_mi02), EPNUM_KEYBOARD,
+                       CFG_TUD_HID_EP_BUFSIZE_KEYBOARD, 1),
+
+    // MI_03: Generic gamepad/joystick output interface.
+    TUD_HID_DESCRIPTOR(ITF_NUM_GAMEPAD, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(hid_report_desc_mi03), EPNUM_GAMEPAD,
+                       CFG_TUD_HID_EP_BUFSIZE_GAMEPAD, 1),
 };
 
 const uint8_t *tud_descriptor_device_cb(void)
@@ -91,6 +122,10 @@ const uint8_t *tud_hid_descriptor_report_cb(uint8_t instance)
         return hid_report_desc_mi00;
     case ITF_NUM_VENDOR:
         return hid_report_desc_mi01;
+    case ITF_NUM_KEYBOARD:
+        return hid_report_desc_mi02;
+    case ITF_NUM_GAMEPAD:
+        return hid_report_desc_mi03;
     default:
         return NULL;
     }

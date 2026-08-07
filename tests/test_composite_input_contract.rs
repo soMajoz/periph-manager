@@ -1,0 +1,41 @@
+use periph_manager::game_context::{GameId, InputMode};
+
+#[test]
+fn game_and_input_tokens_are_canonical() {
+    assert_eq!(GameId::parse("RUST"), Some(GameId::Rust));
+    assert_eq!(GameId::parse("apex"), Some(GameId::Apex));
+    assert_eq!(InputMode::parse("JOYSTICK"), Some(InputMode::Joystick));
+    assert_eq!(InputMode::Mouse.as_wire(), "MOUSE");
+}
+
+#[test]
+fn rp2040_keeps_pm1_before_new_interfaces() {
+    let source = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/usb_descriptors.h")
+        .expect("RP2040 descriptor header should be readable");
+    assert!(source.contains("ITF_NUM_MOUSE = 0"));
+    assert!(source.contains("ITF_NUM_VENDOR = 1"));
+    assert!(source.contains("ITF_NUM_KEYBOARD = 2"));
+    assert!(source.contains("ITF_NUM_GAMEPAD = 3"));
+    assert!(source.contains("EPNUM_VENDOR_OUT 0x02"));
+    assert!(source.contains("EPNUM_VENDOR_IN") && source.contains("0x82"));
+}
+
+#[test]
+fn controller_commands_are_explicit() {
+    assert_eq!(format!("SET ACTIVE_GAME {}", GameId::Apex.as_wire()), "SET ACTIVE_GAME APEX");
+    assert_eq!(format!("SET INPUT_MODE {}", InputMode::Joystick.as_wire()), "SET INPUT_MODE JOYSTICK");
+}
+
+#[test]
+fn new_interfaces_have_unique_interrupt_in_endpoints() {
+    let source = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/usb_descriptors.h")
+        .expect("RP2040 descriptor header should be readable");
+    for endpoint in [
+        "EPNUM_MOUSE   0x81",
+        "EPNUM_VENDOR_IN",
+        "EPNUM_KEYBOARD 0x83",
+        "EPNUM_GAMEPAD 0x84",
+    ] {
+        assert!(source.contains(endpoint), "missing {endpoint}");
+    }
+}
