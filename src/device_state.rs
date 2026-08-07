@@ -107,6 +107,14 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
 }
 
+pub fn archive_identity(bytes: &[u8]) -> Result<u32, String> {
+    let mut archive = DeviceArchive::decode(bytes)?;
+    archive.created_at_utc.clear();
+    let canonical = serde_json::to_vec(&archive)
+        .map_err(|error| format!("Cannot canonicalize device archive: {error}"))?;
+    Ok(crc32(&canonical))
+}
+
 mod base64_bytes {
     use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -196,6 +204,28 @@ mod tests {
     fn archive_rejects_unknown_schema_version() {
         let bytes = br#"{"format_version":999,"created_at_utc":"2026-08-02T00:00:00Z","control_state":{},"sara_script":null,"macro_vault":{"index_pvault":null,"pack_files":[]}}"#;
         assert!(DeviceArchive::decode(bytes).is_err());
+    }
+
+    #[test]
+    fn archive_identity_ignores_creation_timestamp_but_tracks_state() {
+        let bytes = DeviceArchive::from_parts(state(), VaultArchive::default(), BTreeMap::new()).expect("archive");
+        let mut first = DeviceArchive::decode(&bytes).expect("decode");
+        let mut second = first.clone();
+        first.created_at_utc = "2026-08-07T00:00:00Z".to_string();
+        second.created_at_utc = "2026-08-07T01:00:00Z".to_string();
+
+        let first_bytes = serde_json::to_vec(&first).expect("first archive");
+        let second_bytes = serde_json::to_vec(&second).expect("second archive");
+        assert_eq!(super::archive_identity(&first_bytes), super::archive_identity(&second_bytes));
+
+        second.control_state.control.sensitivity += 0.1;
+        let changed_bytes = serde_json::to_vec(&second).expect("changed archive");
+        assert_ne!(super::archive_identity(&first_bytes), super::archive_identity(&changed_bytes));
+    }
+
+    #[test]
+    fn archive_identity_rejects_malformed_bytes() {
+        assert!(super::archive_identity(b"not-json").is_err());
     }
 
     #[test]
