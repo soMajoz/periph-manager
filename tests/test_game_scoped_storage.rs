@@ -32,3 +32,13 @@ fn hot_parameter_scans_yield_to_the_controller_scheduler() {
         .expect("ESP32 state protocol should be readable");
     assert!(source.contains("vTaskDelay(1)"));
 }
+
+#[test]
+fn hot_parameter_bulk_reads_reuse_a_bounded_runtime_cache() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
+        .expect("ESP32 state protocol should be readable");
+    assert!(source.contains("HOT_PARAMETER_CACHE_CAPACITY = 224"));
+    assert!(source.contains("HOT_PARAMETER_CACHE_VALUE_MAX = 128"));
+    assert!(source.contains("hot_parameter_cache_lookup"));
+    assert!(source.contains("hot_parameter_cache_store"));
+}

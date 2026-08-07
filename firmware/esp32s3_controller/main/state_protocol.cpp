@@ -47,6 +47,12 @@ constexpr const char *APEX_FIRMWARE_SLOT_B_PATH = "/littlefs/profile-fw-apex-b.p
 constexpr const char *NVS_NAMESPACE = "periphmgr";
 constexpr size_t PARAM_KEY_MAX_LEN = 48;
 constexpr size_t PARAM_VALUE_MAX_LEN = 512;
+// Hot values are read repeatedly during boot, archive restore, and PM1 L
+// requests. Keep a compact cache of the common short values populated by the
+// normal runtime-parameter load; long values transparently fall back to their
+// individual files and therefore never consume a large fixed buffer.
+constexpr size_t HOT_PARAMETER_CACHE_CAPACITY = 224;
+constexpr size_t HOT_PARAMETER_CACHE_VALUE_MAX = 128;
 constexpr size_t EVENT_RING_DEPTH = 32;
 constexpr size_t EVENT_LINE_MAX = 1024;
 constexpr uint32_t EVENT_RETRY_MS = 200;
@@ -89,6 +95,12 @@ struct EventRecord {
     uint32_t sequence = 0;
     size_t length = 0;
     char line[EVENT_LINE_MAX] = {};
+};
+
+struct HotParameterCacheEntry {
+    bool valid = false;
+    char key[PARAM_KEY_MAX_LEN + 1] = {};
+    char value[HOT_PARAMETER_CACHE_VALUE_MAX + 1] = {};
 };
 
 struct EventSubscriber {
@@ -136,6 +148,8 @@ bool pending_macro_enabled_valid = false;
 bool pending_macro_enabled = true;
 bool pending_active_profile_valid = false;
 char pending_active_profile[64] = {};
+HotParameterCacheEntry hot_parameter_cache[HOT_PARAMETER_CACHE_CAPACITY] = {};
+char hot_parameter_cache_game[8] = {};
 
 void protocol_print(const char *format, ...)
 {
@@ -483,9 +497,64 @@ bool hot_parameter_key_is_safe(const char *key)
     return true;
 }
 
+const char *active_hot_parameter_game()
+{
+    return active_game_is_apex() ? "apex" : "rust";
+}
+
+void hot_parameter_cache_prepare(const char *game)
+{
+    if (game == nullptr || strcmp(hot_parameter_cache_game, game) == 0) return;
+    memset(hot_parameter_cache, 0, sizeof(hot_parameter_cache));
+    strncpy(hot_parameter_cache_game, game, sizeof(hot_parameter_cache_game) - 1);
+    hot_parameter_cache_game[sizeof(hot_parameter_cache_game) - 1] = '\0';
+}
+
+HotParameterCacheEntry *hot_parameter_cache_lookup(const char *game, const char *key)
+{
+    if (game == nullptr || key == nullptr || strcmp(hot_parameter_cache_game, game) != 0) return nullptr;
+    for (auto &entry : hot_parameter_cache) {
+        if (entry.valid && strcmp(entry.key, key) == 0) return &entry;
+    }
+    return nullptr;
+}
+
+void hot_parameter_cache_store(const char *game, const char *key, const char *value)
+{
+    if (game == nullptr || !hot_parameter_key_is_safe(key) || value == nullptr) return;
+    hot_parameter_cache_prepare(game);
+    HotParameterCacheEntry *entry = hot_parameter_cache_lookup(game, key);
+    if (strlen(value) > HOT_PARAMETER_CACHE_VALUE_MAX) {
+        if (entry != nullptr) entry->valid = false;
+        return;
+    }
+    if (entry == nullptr) {
+        for (auto &candidate : hot_parameter_cache) {
+            if (!candidate.valid) {
+                entry = &candidate;
+                break;
+            }
+        }
+    }
+    if (entry == nullptr) return;
+    entry->valid = true;
+    strncpy(entry->key, key, sizeof(entry->key) - 1);
+    entry->key[sizeof(entry->key) - 1] = '\0';
+    strncpy(entry->value, value, sizeof(entry->value) - 1);
+    entry->value[sizeof(entry->value) - 1] = '\0';
+}
+
 bool hot_parameter_string(const char *base, char *output, size_t output_size)
 {
     if (!hot_parameter_key_is_safe(base) || output == nullptr || output_size == 0) return false;
+    const char *game = active_hot_parameter_game();
+    hot_parameter_cache_prepare(game);
+    if (HotParameterCacheEntry *entry = hot_parameter_cache_lookup(game, base)) {
+        const size_t count = strlen(entry->value);
+        if (count >= output_size) return false;
+        memcpy(output, entry->value, count + 1);
+        return true;
+    }
     char path[PARAM_KEY_MAX_LEN + 64] = {};
     hot_parameter_path(base, path, sizeof(path));
     FILE *file = fopen(path, "rb");
@@ -495,6 +564,7 @@ bool hot_parameter_string(const char *base, char *output, size_t output_size)
     fclose(file);
     if (!valid) return false;
     output[count] = '\0';
+    hot_parameter_cache_store(game, base, output);
     return true;
 }
 
@@ -511,7 +581,10 @@ bool hot_parameter_file_present_for_game(const char *game, const char *base)
 
 bool hot_parameter_has_string(const char *base)
 {
-    return hot_parameter_file_present_for_game(active_game_is_apex() ? "apex" : "rust", base);
+    const char *game = active_hot_parameter_game();
+    hot_parameter_cache_prepare(game);
+    return hot_parameter_cache_lookup(game, base) != nullptr ||
+        hot_parameter_file_present_for_game(game, base);
 }
 
 esp_err_t hot_parameter_set_string_for_game(const char *game, const char *base, const char *value)
@@ -538,6 +611,9 @@ esp_err_t hot_parameter_set_string_for_game(const char *game, const char *base, 
             remove(temporary);
             return ESP_FAIL;
         }
+    }
+    if (game != nullptr && strcmp(game, active_hot_parameter_game()) == 0) {
+        hot_parameter_cache_store(game, base, value);
     }
     return ESP_OK;
 }
@@ -696,6 +772,8 @@ void remove_hot_parameter_files()
             }
         }
     }
+    memset(hot_parameter_cache, 0, sizeof(hot_parameter_cache));
+    hot_parameter_cache_game[0] = '\0';
 }
 
 uint32_t crc32_update(uint32_t crc, uint8_t value)
@@ -1295,7 +1373,7 @@ void send_hot_params()
         if (hot_parameter_has_string(PARAM_KEYS[index])) {
             ++count;
         }
-        vTaskDelay(1);
+        if ((index & 0x0Fu) == 0) vTaskDelay(1);
     }
     char key[PARAM_KEY_MAX_LEN + 1] = {};
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
@@ -1304,19 +1382,19 @@ void send_hot_params()
             if (hot_parameter_has_string(key)) {
                 ++count;
             }
-            vTaskDelay(1);
+            if ((field & 0x0Fu) == 0) vTaskDelay(1);
         }
     }
     protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count));
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
         send_hot_param_if_present(PARAM_KEYS[index]);
-        vTaskDelay(1);
+        if ((index & 0x0Fu) == 0) vTaskDelay(1);
     }
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
             send_hot_param_if_present(key);
-            vTaskDelay(1);
+            if ((field & 0x0Fu) == 0) vTaskDelay(1);
         }
     }
     protocol_print("PM1 PARAMS END\n");
