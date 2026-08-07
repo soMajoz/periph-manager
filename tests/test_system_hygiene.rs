@@ -138,6 +138,15 @@ fn desktop_keyboard_actions_use_rawinput_with_capslock_only_suppression() {
 }
 
 #[test]
+fn desktop_keyboard_rawinput_uses_a_hidden_top_level_sink() {
+    let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
+        .expect("event dispatcher source");
+    assert!(source.contains("WS_EX_TOOLWINDOW"), "RAWINPUT sink must be a hidden top-level window");
+    assert!(source.contains("WS_EX_NOACTIVATE"), "RAWINPUT sink must not steal focus");
+    assert!(!source.contains("HWND_MESSAGE"), "message-only windows are unreliable keyboard RAWINPUT sinks");
+}
+
+#[test]
 fn hidden_reset_cancels_inflight_controller_responses_before_new_commands() {
     let protocol = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.cpp"))
         .expect("ESP32 state protocol source");

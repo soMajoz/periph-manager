@@ -179,20 +179,25 @@ impl EventDispatcher {
 
 unsafe fn create_raw_input_window() -> Option<HWND> {
     let window = CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         w!("STATIC"),
         w!("PeripheralManagerRawInput"),
-        WINDOW_STYLE::default(),
+        WS_POPUP,
         0,
         0,
         0,
         0,
-        HWND_MESSAGE,
+        None,
         HMENU::default(),
         HINSTANCE::default(),
         None,
     )
     .ok()?;
+
+    // A hidden top-level window is required for reliable RIDEV_INPUTSINK
+    // delivery.  Message-only windows work for ordinary messages but can be
+    // skipped by the keyboard raw-input path on some Windows builds.
+    let _ = ShowWindow(window, SW_HIDE);
 
     register_raw_input_collections(window).ok()?;
     Some(window)
@@ -252,7 +257,10 @@ unsafe fn process_raw_keyboard_input(raw: &RAWINPUT) {
 
 fn is_controller_keyboard_bind(bind: &str) -> bool {
     if CONTROLLER_CONTEXT.load(Ordering::Acquire) == 1 {
-        return APEX_BINDINGS.lock().contains_key(bind);
+        return APEX_BINDINGS
+            .lock()
+            .keys()
+            .any(|candidate| keyboard_bind_matches(bind, candidate));
     }
     let controls = RUNTIME_CONTROLS.lock().clone();
     if [
@@ -261,20 +269,48 @@ fn is_controller_keyboard_bind(bind: &str) -> bool {
         controls.cycle_bind.as_str(),
         controls.macro_toggle_bind.as_str(),
     ]
-    .contains(&bind)
+    .iter()
+    .any(|candidate| keyboard_bind_matches(bind, candidate))
     {
         return true;
     }
-    PROFILE_BINDINGS.lock().values().any(|candidate| candidate == bind)
+    PROFILE_BINDINGS
+        .lock()
+        .values()
+        .any(|candidate| keyboard_bind_matches(bind, candidate))
 }
 
 fn controller_keyboard_payload(bind: &str, pressed: bool) -> Option<String> {
     let state = if pressed { 1 } else { 0 };
     if CONTROLLER_CONTEXT.load(Ordering::Acquire) == 1 {
-        let bind_id = APEX_BINDINGS.lock().get(bind).copied()?;
+        let bind_id = APEX_BINDINGS
+            .lock()
+            .iter()
+            .find(|(candidate, _)| keyboard_bind_matches(bind, candidate))
+            .map(|(_, bind_id)| *bind_id)?;
         Some(format!("K {bind_id} {state}"))
     } else {
         Some(format!("K {bind} {state}"))
+    }
+}
+
+fn keyboard_bind_matches(received: &str, configured: &str) -> bool {
+    canonical_keyboard_bind(received) == canonical_keyboard_bind(configured)
+}
+
+fn canonical_keyboard_bind(bind: &str) -> String {
+    let compact = bind
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match compact.as_str() {
+        "leftctrl" | "leftcontrol" | "lctrl" => "leftctrl".to_string(),
+        "rightctrl" | "rightcontrol" | "rctrl" => "rightctrl".to_string(),
+        "leftalt" | "lalt" => "leftalt".to_string(),
+        "rightalt" | "ralt" => "rightalt".to_string(),
+        "leftshift" | "lshift" => "leftshift".to_string(),
+        "rightshift" | "rshift" => "rightshift".to_string(),
+        _ => compact,
     }
 }
 
@@ -438,7 +474,8 @@ mod tests {
     use crate::port_bus::BusInterface;
     use super::{
         bind_from_virtual_key, keyboard_binding_transition, controller_keyboard_payload,
-        process_keyboard_transition, raw_keyboard_transition, EventDispatcher, KeyboardForwarder,
+        keyboard_bind_matches, process_keyboard_transition, raw_keyboard_transition,
+        EventDispatcher, KeyboardForwarder,
     };
 
     static GLOBAL_INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -499,6 +536,14 @@ mod tests {
             raw_keyboard_transition(0x14, 1),
             Some(("Caps Lock".to_string(), false)),
         );
+    }
+
+    #[test]
+    fn keyboard_bind_aliases_are_forwarded_as_the_same_controller_key() {
+        assert!(keyboard_bind_matches("Left Ctrl", "Left Control"));
+        assert!(keyboard_bind_matches("LCtrl", "Left Ctrl"));
+        assert!(keyboard_bind_matches("Right Alt", "RAlt"));
+        assert!(!keyboard_bind_matches("Left Ctrl", "Right Ctrl"));
     }
 
     #[test]
