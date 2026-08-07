@@ -112,7 +112,6 @@ static bool reset_ack_pending;
 static bool mi01_resync_required;
 static bool mi01_resync_marker_queued;
 static bool keyboard_idle_sent;
-static uint8_t keyboard_packet_sequence;
 
 static pm1_ring_buffer_t mi01_rx_ring;
 static pm1_ring_buffer_t mi01_tx_ring;
