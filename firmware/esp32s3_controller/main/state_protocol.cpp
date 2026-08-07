@@ -36,6 +36,14 @@ constexpr const char *SLOT_A_PATH = "/littlefs/pm-state-a.json";
 constexpr const char *SLOT_B_PATH = "/littlefs/pm-state-b.json";
 constexpr const char *FIRMWARE_SLOT_A_PATH = "/littlefs/profile-fw-a.pmfw";
 constexpr const char *FIRMWARE_SLOT_B_PATH = "/littlefs/profile-fw-b.pmfw";
+constexpr const char *RUST_SLOT_A_PATH = "/littlefs/pm-state-rust-a.json";
+constexpr const char *RUST_SLOT_B_PATH = "/littlefs/pm-state-rust-b.json";
+constexpr const char *APEX_SLOT_A_PATH = "/littlefs/pm-state-apex-a.json";
+constexpr const char *APEX_SLOT_B_PATH = "/littlefs/pm-state-apex-b.json";
+constexpr const char *RUST_FIRMWARE_SLOT_A_PATH = "/littlefs/profile-fw-rust-a.pmfw";
+constexpr const char *RUST_FIRMWARE_SLOT_B_PATH = "/littlefs/profile-fw-rust-b.pmfw";
+constexpr const char *APEX_FIRMWARE_SLOT_A_PATH = "/littlefs/profile-fw-apex-a.pmfw";
+constexpr const char *APEX_FIRMWARE_SLOT_B_PATH = "/littlefs/profile-fw-apex-b.pmfw";
 constexpr const char *NVS_NAMESPACE = "periphmgr";
 constexpr size_t PARAM_KEY_MAX_LEN = 48;
 constexpr size_t PARAM_VALUE_MAX_LEN = 512;
@@ -362,14 +370,63 @@ bool parse_uint32(char *&value, uint32_t &output)
     return true;
 }
 
-const char *path_for_slot(char slot) { return slot == 'b' ? SLOT_B_PATH : SLOT_A_PATH; }
-const char *length_key_for_slot(char slot) { return slot == 'b' ? "b_len" : "a_len"; }
-const char *crc_key_for_slot(char slot) { return slot == 'b' ? "b_crc" : "a_crc"; }
-const char *version_key_for_slot(char slot) { return slot == 'b' ? "b_ver" : "a_ver"; }
-const char *firmware_path_for_slot(char slot) { return slot == 'b' ? FIRMWARE_SLOT_B_PATH : FIRMWARE_SLOT_A_PATH; }
-const char *firmware_length_key_for_slot(char slot) { return slot == 'b' ? "fwb_len" : "fwa_len"; }
-const char *firmware_crc_key_for_slot(char slot) { return slot == 'b' ? "fwb_crc" : "fwa_crc"; }
-const char *firmware_version_key_for_slot(char slot) { return slot == 'b' ? "fwb_ver" : "fwa_ver"; }
+bool active_game_is_apex() { return active_game[0] == 'A'; }
+
+const char *path_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? APEX_SLOT_B_PATH : APEX_SLOT_A_PATH;
+    return slot == 'b' ? RUST_SLOT_B_PATH : RUST_SLOT_A_PATH;
+}
+
+const char *legacy_path_for_slot(char slot) { return slot == 'b' ? SLOT_B_PATH : SLOT_A_PATH; }
+
+const char *length_key_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? "apex_b_len" : "apex_a_len";
+    return slot == 'b' ? "rust_b_len" : "rust_a_len";
+}
+
+const char *crc_key_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? "apex_b_crc" : "apex_a_crc";
+    return slot == 'b' ? "rust_b_crc" : "rust_a_crc";
+}
+
+const char *version_key_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? "apex_b_ver" : "apex_a_ver";
+    return slot == 'b' ? "rust_b_ver" : "rust_a_ver";
+}
+
+const char *active_archive_key() { return active_game_is_apex() ? "active_apex" : "active_rust"; }
+
+const char *firmware_path_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? APEX_FIRMWARE_SLOT_B_PATH : APEX_FIRMWARE_SLOT_A_PATH;
+    return slot == 'b' ? RUST_FIRMWARE_SLOT_B_PATH : RUST_FIRMWARE_SLOT_A_PATH;
+}
+
+const char *legacy_firmware_path_for_slot(char slot) { return slot == 'b' ? FIRMWARE_SLOT_B_PATH : FIRMWARE_SLOT_A_PATH; }
+
+const char *firmware_length_key_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? "fw_apex_b_len" : "fw_apex_a_len";
+    return slot == 'b' ? "fw_rust_b_len" : "fw_rust_a_len";
+}
+
+const char *firmware_crc_key_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? "fw_apex_b_crc" : "fw_apex_a_crc";
+    return slot == 'b' ? "fw_rust_b_crc" : "fw_rust_a_crc";
+}
+
+const char *firmware_version_key_for_slot(char slot)
+{
+    if (active_game_is_apex()) return slot == 'b' ? "fw_apex_b_ver" : "fw_apex_a_ver";
+    return slot == 'b' ? "fw_rust_b_ver" : "fw_rust_a_ver";
+}
+
+const char *active_firmware_key() { return active_game_is_apex() ? "fw_active_apex" : "fw_active_rust"; }
 
 static void map_nvs_key(const char *key, char *mapped, size_t max_len)
 {
@@ -402,16 +459,46 @@ bool nvs_has_string(const char *key)
     return nvs_get_str(preferences, mkey, nullptr, &length) == ESP_OK;
 }
 
+void scoped_parameter_key(const char *base, char *output, size_t output_size)
+{
+    if (output == nullptr || output_size == 0) return;
+    snprintf(output, output_size, "%s_%s", base == nullptr ? "param" : base,
+             active_game_is_apex() ? "apex" : "rust");
+}
+
+bool scoped_nvs_string(const char *base, char *output, size_t output_size)
+{
+    char key[PARAM_KEY_MAX_LEN + 16] = {};
+    scoped_parameter_key(base, key, sizeof(key));
+    return nvs_string(key, output, output_size);
+}
+
+bool scoped_nvs_has_string(const char *base)
+{
+    char key[PARAM_KEY_MAX_LEN + 16] = {};
+    scoped_parameter_key(base, key, sizeof(key));
+    return nvs_has_string(key);
+}
+
+esp_err_t scoped_nvs_set_string(const char *base, const char *value)
+{
+    char key[PARAM_KEY_MAX_LEN + 16] = {};
+    scoped_parameter_key(base, key, sizeof(key));
+    char mapped[16] = {};
+    map_nvs_key(key, mapped, sizeof(mapped));
+    return nvs_set_str(preferences, mapped, value);
+}
+
 char configured_active_slot()
 {
     char slot[4] = {};
-    return nvs_string("active", slot, sizeof(slot)) && strcmp(slot, "b") == 0 ? 'b' : 'a';
+    return nvs_string(active_archive_key(), slot, sizeof(slot)) && strcmp(slot, "b") == 0 ? 'b' : 'a';
 }
 
 char configured_firmware_slot()
 {
     char slot[4] = {};
-    return nvs_string("fw_active", slot, sizeof(slot)) && strcmp(slot, "b") == 0 ? 'b' : 'a';
+    return nvs_string(active_firmware_key(), slot, sizeof(slot)) && strcmp(slot, "b") == 0 ? 'b' : 'a';
 }
 
 uint32_t nvs_u32(const char *key)
@@ -426,6 +513,59 @@ uint8_t nvs_u8(const char *key)
     uint8_t value = 0;
     nvs_get_u8(preferences, key, &value);
     return value;
+}
+
+bool legacy_file_present(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr) return false;
+    fclose(file);
+    return true;
+}
+
+void migrate_legacy_rust_storage()
+{
+    bool changed = false;
+    const char *legacy_archive_paths[2] = {SLOT_A_PATH, SLOT_B_PATH};
+    const char *rust_archive_paths[2] = {RUST_SLOT_A_PATH, RUST_SLOT_B_PATH};
+    const char *legacy_firmware_paths[2] = {FIRMWARE_SLOT_A_PATH, FIRMWARE_SLOT_B_PATH};
+    const char *rust_firmware_paths[2] = {RUST_FIRMWARE_SLOT_A_PATH, RUST_FIRMWARE_SLOT_B_PATH};
+    for (size_t index = 0; index < 2; ++index) {
+        if (!legacy_file_present(rust_archive_paths[index]) && legacy_file_present(legacy_archive_paths[index])) {
+            if (rename(legacy_archive_paths[index], rust_archive_paths[index]) == 0) changed = true;
+        }
+        if (!legacy_file_present(rust_firmware_paths[index]) && legacy_file_present(legacy_firmware_paths[index])) {
+            if (rename(legacy_firmware_paths[index], rust_firmware_paths[index]) == 0) changed = true;
+        }
+    }
+    char value[8] = {};
+    if (!nvs_has_string("active_rust") && nvs_string("active", value, sizeof(value))) {
+        changed = nvs_set_str(preferences, "active_rust", value) == ESP_OK || changed;
+    }
+    memset(value, 0, sizeof(value));
+    if (!nvs_has_string("fw_active_rust") && nvs_string("fw_active", value, sizeof(value))) {
+        changed = nvs_set_str(preferences, "fw_active_rust", value) == ESP_OK || changed;
+    }
+    const char *legacy_archive_keys[3] = {"a_len", "a_crc", "a_ver"};
+    const char *rust_archive_keys[3] = {"rust_a_len", "rust_a_crc", "rust_a_ver"};
+    const char *legacy_archive_b_keys[3] = {"b_len", "b_crc", "b_ver"};
+    const char *rust_archive_b_keys[3] = {"rust_b_len", "rust_b_crc", "rust_b_ver"};
+    const char *legacy_firmware_keys[3] = {"fwa_len", "fwa_crc", "fwa_ver"};
+    const char *rust_firmware_keys[3] = {"fw_rust_a_len", "fw_rust_a_crc", "fw_rust_a_ver"};
+    const char *legacy_firmware_b_keys[3] = {"fwb_len", "fwb_crc", "fwb_ver"};
+    const char *rust_firmware_b_keys[3] = {"fw_rust_b_len", "fw_rust_b_crc", "fw_rust_b_ver"};
+    const char **legacy_sets[4] = {legacy_archive_keys, legacy_archive_b_keys, legacy_firmware_keys, legacy_firmware_b_keys};
+    const char **rust_sets[4] = {rust_archive_keys, rust_archive_b_keys, rust_firmware_keys, rust_firmware_b_keys};
+    for (size_t set = 0; set < 4; ++set) {
+        for (size_t index = 0; index < 3; ++index) {
+            uint32_t number = 0;
+            if (nvs_get_u32(preferences, legacy_sets[set][index], &number) == ESP_OK &&
+                nvs_get_u32(preferences, rust_sets[set][index], &number) != ESP_OK) {
+                if (nvs_set_u32(preferences, rust_sets[set][index], number) == ESP_OK) changed = true;
+            }
+        }
+    }
+    if (changed) (void)nvs_commit(preferences);
 }
 
 uint32_t crc32_update(uint32_t crc, uint8_t value)
@@ -678,7 +818,7 @@ void finalize_upload()
     if (nvs_set_u32(preferences, length_key_for_slot(upload_slot), upload_expected_length) != ESP_OK ||
         nvs_set_u32(preferences, crc_key_for_slot(upload_slot), upload_expected_crc) != ESP_OK ||
         nvs_set_u8(preferences, version_key_for_slot(upload_slot), 1) != ESP_OK ||
-        nvs_set_str(preferences, "active", slot_value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+        nvs_set_str(preferences, active_archive_key(), slot_value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
         reset_upload(true);
         send_error("WRITE", "cannot commit archive metadata");
         return;
@@ -743,7 +883,7 @@ void apply_runtime_parameters()
 {
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
-        if (nvs_string(PARAM_KEYS[index], value, sizeof(value))) {
+        if (scoped_nvs_string(PARAM_KEYS[index], value, sizeof(value))) {
             profile_runtime_apply_parameter(PARAM_KEYS[index], value);
         }
     }
@@ -751,7 +891,7 @@ void apply_runtime_parameters()
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
-            if (nvs_string(key, value, sizeof(value))) {
+            if (scoped_nvs_string(key, value, sizeof(value))) {
                 profile_runtime_apply_parameter(key, value);
             }
         }
@@ -795,7 +935,7 @@ void clear_legacy_controller_state()
         if (nvs_set_u32(preferences, firmware_length_key_for_slot(active_slot), firmware_length) != ESP_OK ||
             nvs_set_u32(preferences, firmware_crc_key_for_slot(active_slot), firmware_crc) != ESP_OK ||
             nvs_set_u8(preferences, firmware_version_key_for_slot(active_slot), 1) != ESP_OK ||
-            nvs_set_str(preferences, "fw_active", slot_value) != ESP_OK) {
+            nvs_set_str(preferences, active_firmware_key(), slot_value) != ESP_OK) {
             send_error("WRITE", "cannot preserve prepared package");
             return;
         }
@@ -909,7 +1049,7 @@ void finalize_firmware_upload()
     if (nvs_set_u32(preferences, firmware_length_key_for_slot(firmware_upload_slot), firmware_upload_expected_length) != ESP_OK ||
         nvs_set_u32(preferences, firmware_crc_key_for_slot(firmware_upload_slot), firmware_upload_expected_crc) != ESP_OK ||
         nvs_set_u8(preferences, firmware_version_key_for_slot(firmware_upload_slot), 1) != ESP_OK ||
-        nvs_set_str(preferences, "fw_active", slot_value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+        nvs_set_str(preferences, active_firmware_key(), slot_value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
         reset_firmware_upload(true);
         load_active_profile_firmware();
         send_error("WRITE", "cannot commit profile firmware metadata");
@@ -987,15 +1127,13 @@ void set_hot_param(char *payload)
         return;
     }
     char previous[PARAM_VALUE_MAX_LEN + 1] = {};
-    if (nvs_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
+    if (scoped_nvs_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
         // A reconnect or a coalesced UI update may repeat the current value.
         // Acknowledge it without another flash commit or duplicate event.
         protocol_print("PM1 PARAM_OK %s\n", key);
         return;
     }
-    char mkey[16] = {};
-    map_nvs_key(key, mkey, sizeof(mkey));
-    if (nvs_set_str(preferences, mkey, value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+    if (scoped_nvs_set_string(key, value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
         send_error("WRITE", "cannot store parameter");
         return;
     }
@@ -1008,7 +1146,7 @@ void set_hot_param(char *payload)
 void send_hot_param_if_present(const char *key)
 {
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
-    if (nvs_string(key, value, sizeof(value))) {
+    if (scoped_nvs_string(key, value, sizeof(value))) {
         protocol_print("%s %s\n", key, value);
     }
 }
@@ -1017,7 +1155,7 @@ void send_hot_params()
 {
     uint32_t count = 0;
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
-        if (nvs_has_string(PARAM_KEYS[index])) {
+        if (scoped_nvs_has_string(PARAM_KEYS[index])) {
             ++count;
         }
     }
@@ -1025,7 +1163,7 @@ void send_hot_params()
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
-            if (nvs_has_string(key)) {
+            if (scoped_nvs_has_string(key)) {
                 ++count;
             }
         }
@@ -1080,12 +1218,18 @@ bool apply_context_value(const char *key, char *value)
             protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
             return true;
         }
+        if (upload_state != UploadState::Idle || firmware_upload_state != UploadState::Idle) {
+            send_error("BUSY", "cannot switch game during an upload");
+            return false;
+        }
+        state_protocol_flush_runtime_persistence();
         if (nvs_set_str(preferences, "active_game", value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
             send_error("WRITE", "cannot store active game");
             return false;
         }
         strncpy(active_game, value, sizeof(active_game) - 1);
         active_game[sizeof(active_game) - 1] = '\0';
+        (void)load_active_profile_firmware();
         state_protocol_mark_metadata_changed("game");
         state_protocol_mark_runtime_changed();
         protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
@@ -1295,6 +1439,7 @@ bool state_protocol_init()
         return false;
     }
     storage_ready = true;
+    migrate_legacy_rust_storage();
     char configured_game[sizeof(active_game)] = {};
     if (nvs_string("active_game", configured_game, sizeof(configured_game)) &&
         (strcmp(configured_game, "RUST") == 0 || strcmp(configured_game, "APEX") == 0)) {
@@ -1355,10 +1500,10 @@ void state_protocol_flush_runtime_persistence()
     bool failed = false;
     if (macro_valid) {
         const char *value = macro_value ? "1" : "0";
-        failed = nvs_set_str(preferences, "macro_enabled", value) != ESP_OK || failed;
+        failed = scoped_nvs_set_string("macro_enabled", value) != ESP_OK || failed;
     }
     if (profile_valid) {
-        failed = nvs_set_str(preferences, "active_weapon", profile) != ESP_OK || failed;
+        failed = scoped_nvs_set_string("active_weapon", profile) != ESP_OK || failed;
     }
     if (nvs_commit(preferences) != ESP_OK) {
         failed = true;
