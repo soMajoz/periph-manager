@@ -15,3 +15,20 @@ fn game_paths_are_independent_and_transactional() {
     assert!(source.contains("fw_active_rust"));
     assert!(source.contains("fw_active_apex"));
 }
+
+#[test]
+fn hot_parameters_use_filesystem_storage_instead_of_one_nvs_entry_per_value() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
+        .expect("ESP32 state protocol should be readable");
+    assert!(source.contains("hot_parameter_path"));
+    assert!(source.contains("migrate_hot_parameters_to_littlefs"));
+    assert!(source.contains("hot_parameter_set_string(key, value)"));
+    assert!(!source.contains("scoped_nvs_set_string(key, value)"));
+}
+
+#[test]
+fn hot_parameter_scans_yield_to_the_controller_scheduler() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
+        .expect("ESP32 state protocol should be readable");
+    assert!(source.contains("vTaskDelay(1)"));
+}

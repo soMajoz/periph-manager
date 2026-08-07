@@ -1,6 +1,6 @@
 // PM1 state protocol compatible with the desktop application's existing
 // ESP32 firmware. Archives live transactionally in two LittleFS slots; hot
-// parameters are individual NVS strings for low-latency updates.
+// parameters live in small game-scoped LittleFS files for low-latency updates.
 
 #include "state_protocol.hpp"
 #include "profile_runtime.hpp"
@@ -455,34 +455,96 @@ bool nvs_has_string(const char *key)
     return nvs_get_str(preferences, mkey, nullptr, &length) == ESP_OK;
 }
 
-void scoped_parameter_key(const char *base, char *output, size_t output_size)
+void nvs_game_key(const char *base, const char *game, char *output, size_t output_size)
 {
     if (output == nullptr || output_size == 0) return;
-    snprintf(output, output_size, "%s_%s", base == nullptr ? "param" : base,
-             active_game_is_apex() ? "apex" : "rust");
+    snprintf(output, output_size, "%s_%s", base == nullptr ? "param" : base, game == nullptr ? "rust" : game);
 }
 
-bool scoped_nvs_string(const char *base, char *output, size_t output_size)
+void hot_parameter_path_for_game(const char *game, const char *base, char *output, size_t output_size)
 {
-    char key[PARAM_KEY_MAX_LEN + 16] = {};
-    scoped_parameter_key(base, key, sizeof(key));
-    return nvs_string(key, output, output_size);
+    if (output == nullptr || output_size == 0) return;
+    snprintf(output, output_size, "%s/pm-hot-%s-%s.cfg", MOUNT_POINT,
+             game == nullptr ? "rust" : game, base == nullptr ? "param" : base);
 }
 
-bool scoped_nvs_has_string(const char *base)
+void hot_parameter_path(const char *base, char *output, size_t output_size)
 {
-    char key[PARAM_KEY_MAX_LEN + 16] = {};
-    scoped_parameter_key(base, key, sizeof(key));
-    return nvs_has_string(key);
+    hot_parameter_path_for_game(active_game_is_apex() ? "apex" : "rust", base, output, output_size);
 }
 
-esp_err_t scoped_nvs_set_string(const char *base, const char *value)
+bool hot_parameter_key_is_safe(const char *key)
 {
-    char key[PARAM_KEY_MAX_LEN + 16] = {};
-    scoped_parameter_key(base, key, sizeof(key));
-    char mapped[16] = {};
-    map_nvs_key(key, mapped, sizeof(mapped));
-    return nvs_set_str(preferences, mapped, value);
+    if (key == nullptr || *key == '\0' || strlen(key) > PARAM_KEY_MAX_LEN) return false;
+    for (const char *cursor = key; *cursor != '\0'; ++cursor) {
+        const char value = *cursor;
+        if (!(isalnum(static_cast<unsigned char>(value)) || value == '_' || value == '-')) return false;
+    }
+    return true;
+}
+
+bool hot_parameter_string(const char *base, char *output, size_t output_size)
+{
+    if (!hot_parameter_key_is_safe(base) || output == nullptr || output_size == 0) return false;
+    char path[PARAM_KEY_MAX_LEN + 64] = {};
+    hot_parameter_path(base, path, sizeof(path));
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr) return false;
+    const size_t count = fread(output, 1, output_size, file);
+    const bool valid = !ferror(file) && count < output_size;
+    fclose(file);
+    if (!valid) return false;
+    output[count] = '\0';
+    return true;
+}
+
+bool hot_parameter_file_present_for_game(const char *game, const char *base)
+{
+    if (!hot_parameter_key_is_safe(base)) return false;
+    char path[PARAM_KEY_MAX_LEN + 64] = {};
+    hot_parameter_path_for_game(game, base, path, sizeof(path));
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr) return false;
+    fclose(file);
+    return true;
+}
+
+bool hot_parameter_has_string(const char *base)
+{
+    return hot_parameter_file_present_for_game(active_game_is_apex() ? "apex" : "rust", base);
+}
+
+esp_err_t hot_parameter_set_string_for_game(const char *game, const char *base, const char *value)
+{
+    if (!hot_parameter_key_is_safe(base) || value == nullptr || strlen(value) > PARAM_VALUE_MAX_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char path[PARAM_KEY_MAX_LEN + 64] = {};
+    hot_parameter_path_for_game(game, base, path, sizeof(path));
+    char temporary[PARAM_KEY_MAX_LEN + 72] = {};
+    snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    FILE *file = fopen(temporary, "wb");
+    if (file == nullptr) return ESP_FAIL;
+    const size_t length = strlen(value);
+    const bool written = fwrite(value, 1, length, file) == length && fflush(file) == 0;
+    const bool closed = fclose(file) == 0;
+    if (!written || !closed) {
+        remove(temporary);
+        return ESP_FAIL;
+    }
+    if (rename(temporary, path) != 0) {
+        remove(path);
+        if (rename(temporary, path) != 0) {
+            remove(temporary);
+            return ESP_FAIL;
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t hot_parameter_set_string(const char *base, const char *value)
+{
+    return hot_parameter_set_string_for_game(active_game_is_apex() ? "apex" : "rust", base, value);
 }
 
 char configured_active_slot()
@@ -563,6 +625,77 @@ void migrate_legacy_rust_storage()
         }
     }
     if (changed) (void)nvs_commit(preferences);
+}
+
+bool migrate_hot_parameter_value_to_littlefs(const char *game, const char *base, bool &changed)
+{
+    char scoped_key[PARAM_KEY_MAX_LEN + 16] = {};
+    nvs_game_key(base, game, scoped_key, sizeof(scoped_key));
+    const char *stored_key = scoped_key;
+    char value[PARAM_VALUE_MAX_LEN + 1] = {};
+    const bool scoped_present = nvs_string(scoped_key, value, sizeof(value));
+    if (!scoped_present && strcmp(game, "rust") == 0 && nvs_string(base, value, sizeof(value))) {
+        // Versions before game-scoped storage used the unqualified key for Rust.
+        stored_key = base;
+    } else if (!scoped_present) {
+        return true;
+    }
+    if (!hot_parameter_file_present_for_game(game, base) &&
+        hot_parameter_set_string_for_game(game, base, value) != ESP_OK) {
+        ESP_LOGE(TAG, "cannot migrate hot parameter %s to LittleFS", base);
+        return false;
+    }
+    char mapped[16] = {};
+    map_nvs_key(stored_key, mapped, sizeof(mapped));
+    const esp_err_t erased = nvs_erase_key(preferences, mapped);
+    if (erased == ESP_OK) changed = true;
+    else if (erased != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "cannot remove legacy hot parameter %s: %s", base, esp_err_to_name(erased));
+        return false;
+    }
+    return true;
+}
+
+void migrate_hot_parameters_to_littlefs()
+{
+    bool changed = false;
+    const char *games[] = {"rust", "apex"};
+    for (const char *game : games) {
+        for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+            if (!migrate_hot_parameter_value_to_littlefs(game, PARAM_KEYS[index], changed)) return;
+        }
+        char key[PARAM_KEY_MAX_LEN + 1] = {};
+        for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
+            for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
+                snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
+                if (!migrate_hot_parameter_value_to_littlefs(game, key, changed)) return;
+            }
+        }
+    }
+    if (changed && nvs_commit(preferences) != ESP_OK) {
+        ESP_LOGE(TAG, "cannot commit hot parameter migration");
+    }
+}
+
+void remove_hot_parameter_files()
+{
+    const char *games[] = {"rust", "apex"};
+    for (const char *game : games) {
+        for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+            char path[PARAM_KEY_MAX_LEN + 64] = {};
+            hot_parameter_path_for_game(game, PARAM_KEYS[index], path, sizeof(path));
+            remove(path);
+        }
+        char key[PARAM_KEY_MAX_LEN + 1] = {};
+        for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
+            for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
+                snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
+                char path[PARAM_KEY_MAX_LEN + 64] = {};
+                hot_parameter_path_for_game(game, key, path, sizeof(path));
+                remove(path);
+            }
+        }
+    }
 }
 
 uint32_t crc32_update(uint32_t crc, uint8_t value)
@@ -880,17 +1013,19 @@ void apply_runtime_parameters()
 {
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
-        if (scoped_nvs_string(PARAM_KEYS[index], value, sizeof(value))) {
+        if (hot_parameter_string(PARAM_KEYS[index], value, sizeof(value))) {
             profile_runtime_apply_parameter(PARAM_KEYS[index], value);
         }
+        vTaskDelay(1);
     }
     char key[PARAM_KEY_MAX_LEN + 1] = {};
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
-            if (scoped_nvs_string(key, value, sizeof(value))) {
+            if (hot_parameter_string(key, value, sizeof(value))) {
                 profile_runtime_apply_parameter(key, value);
             }
+            vTaskDelay(1);
         }
     }
 }
@@ -943,6 +1078,7 @@ void clear_legacy_controller_state()
     }
     remove(SLOT_A_PATH);
     remove(SLOT_B_PATH);
+    remove_hot_parameter_files();
     if (keep_firmware) {
         remove(firmware_path_for_slot(active_slot == 'a' ? 'b' : 'a'));
         profile_runtime_reset_configuration();
@@ -1124,13 +1260,17 @@ void set_hot_param(char *payload)
         return;
     }
     char previous[PARAM_VALUE_MAX_LEN + 1] = {};
-    if (scoped_nvs_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
+    if (!hot_parameter_key_is_safe(key)) {
+        send_error("ARGUMENT", "unsafe parameter key");
+        return;
+    }
+    if (hot_parameter_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
         // A reconnect or a coalesced UI update may repeat the current value.
         // Acknowledge it without another flash commit or duplicate event.
         protocol_print("PM1 PARAM_OK %s\n", key);
         return;
     }
-    if (scoped_nvs_set_string(key, value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+    if (hot_parameter_set_string(key, value) != ESP_OK) {
         send_error("WRITE", "cannot store parameter");
         return;
     }
@@ -1143,7 +1283,7 @@ void set_hot_param(char *payload)
 void send_hot_param_if_present(const char *key)
 {
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
-    if (scoped_nvs_string(key, value, sizeof(value))) {
+    if (hot_parameter_string(key, value, sizeof(value))) {
         protocol_print("%s %s\n", key, value);
     }
 }
@@ -1152,27 +1292,31 @@ void send_hot_params()
 {
     uint32_t count = 0;
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
-        if (scoped_nvs_has_string(PARAM_KEYS[index])) {
+        if (hot_parameter_has_string(PARAM_KEYS[index])) {
             ++count;
         }
+        vTaskDelay(1);
     }
     char key[PARAM_KEY_MAX_LEN + 1] = {};
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
-            if (scoped_nvs_has_string(key)) {
+            if (hot_parameter_has_string(key)) {
                 ++count;
             }
+            vTaskDelay(1);
         }
     }
     protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count));
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
         send_hot_param_if_present(PARAM_KEYS[index]);
+        vTaskDelay(1);
     }
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
             send_hot_param_if_present(key);
+            vTaskDelay(1);
         }
     }
     protocol_print("PM1 PARAMS END\n");
@@ -1437,6 +1581,7 @@ bool state_protocol_init()
     }
     storage_ready = true;
     migrate_legacy_rust_storage();
+    migrate_hot_parameters_to_littlefs();
     char configured_game[sizeof(active_game)] = {};
     if (nvs_string("active_game", configured_game, sizeof(configured_game)) &&
         (strcmp(configured_game, "RUST") == 0 || strcmp(configured_game, "APEX") == 0)) {
@@ -1497,13 +1642,10 @@ void state_protocol_flush_runtime_persistence()
     bool failed = false;
     if (macro_valid) {
         const char *value = macro_value ? "1" : "0";
-        failed = scoped_nvs_set_string("macro_enabled", value) != ESP_OK || failed;
+        failed = hot_parameter_set_string("macro_enabled", value) != ESP_OK || failed;
     }
     if (profile_valid) {
-        failed = scoped_nvs_set_string("active_weapon", profile) != ESP_OK || failed;
-    }
-    if (nvs_commit(preferences) != ESP_OK) {
-        failed = true;
+        failed = hot_parameter_set_string("active_weapon", profile) != ESP_OK || failed;
     }
     if (failed) {
         ESP_LOGW(TAG, "cannot persist coalesced runtime state");
