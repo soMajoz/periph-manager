@@ -62,6 +62,11 @@ static constexpr uint8_t LINK_FLAG_END = 1u << 1;
 static constexpr size_t LINK_MAX_PAYLOAD = 63;
 static constexpr size_t LINK_MAX_PACKET = 5 + LINK_MAX_PAYLOAD;
 static constexpr size_t LINK_FRAGMENT_DATA = 17;
+// Runtime event lines can be larger than the command queue's eight-fragment
+// burst (a full snapshot is currently nine fragments and may grow with a
+// longer profile identifier). Keep the event route independently buffered so
+// an unsolicited event cannot be dropped before the RP2040 acknowledges it.
+static constexpr UBaseType_t RP_EVENT_QUEUE_LENGTH = 32;
 static constexpr size_t PM1_COMMAND_MAX = 384;
 static constexpr size_t MAX_MOUSE_REPORT_LAYOUTS = 8;
 static constexpr size_t MAX_LOCAL_USAGES = 16;
@@ -591,7 +596,11 @@ static void response_uart_task(void *)
 {
     enum class ResponseStream : uint8_t { None, Event, Command };
     ResponseStream active_stream = ResponseStream::None;
-    bool prefer_event = true;
+    // Command replies (including SUBSCRIBE's READY) always get the first
+    // slot.  Events remain independently queued and are selected once the
+    // command response has been admitted, so an initial snapshot cannot
+    // starve the request that enables it.
+    bool prefer_event = false;
     while (true) {
         if (rp_response_reset_requested) {
             rp_response_reset_requested = false;
@@ -1079,7 +1088,7 @@ extern "C" void app_main(void)
     hid_events = xQueueCreate(12, sizeof(HidEvent));
     pm_commands = xQueueCreate(4, sizeof(PmCommand));
     rp_responses = xQueueCreate(8, sizeof(ResponseFragment));
-    rp_event_responses = xQueueCreate(8, sizeof(ResponseFragment));
+    rp_event_responses = xQueueCreate(RP_EVENT_QUEUE_LENGTH, sizeof(ResponseFragment));
     rp_response_acks = xQueueCreate(2, sizeof(uint8_t));
     rp_uart_mutex = xSemaphoreCreateMutex();
     desktop_uart_mutex = xSemaphoreCreateMutex();

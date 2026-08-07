@@ -1349,6 +1349,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires the connected RP2040 hidden bridge"]
+    fn hidden_bridge_switches_and_reports_input_modes() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        let diagnostics = crate::console_log::ConsoleLog::new();
+        bus.set_console_log(diagnostics.clone());
+        bus.attach(&bridge)?;
+        let original = bus.runtime_status()?.input_mode.unwrap_or(crate::game_context::InputMode::Mouse);
+        let outcome = (|| -> Result<(), String> {
+            for mode in [crate::game_context::InputMode::Joystick, crate::game_context::InputMode::Mouse] {
+                bus.set_input_mode(mode)?;
+                let reported = bus.runtime_status()?.input_mode;
+                if reported != Some(mode) {
+                    return Err(format!("Expected {mode:?}, controller reports {reported:?}."));
+                }
+            }
+            Ok(())
+        })();
+        let restore = bus.set_input_mode(original);
+        if let Err(error) = &outcome {
+            for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+            }
+            eprintln!("input mode failure: {error}");
+        }
+        bus.detach();
+        outcome?;
+        restore
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge"]
     fn hidden_bridge_accepts_every_pmfw_profile_identifier() -> Result<(), String> {
         let bridge = super::BusInterface::scan_controllers()
             .into_iter()

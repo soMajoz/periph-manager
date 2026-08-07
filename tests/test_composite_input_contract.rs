@@ -39,3 +39,12 @@ fn new_interfaces_have_unique_interrupt_in_endpoints() {
         assert!(source.contains(endpoint), "missing {endpoint}");
     }
 }
+
+#[test]
+fn event_transport_queue_can_hold_a_maximum_pm1_event() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/main.cpp")
+        .expect("ESP32 controller source should be readable");
+    assert!(source.contains("RP_EVENT_QUEUE_LENGTH = 32"));
+    assert!(source.contains("xQueueCreate(RP_EVENT_QUEUE_LENGTH, sizeof(ResponseFragment))"));
+    assert!(source.contains("bool prefer_event = false;"));
+}
