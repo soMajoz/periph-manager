@@ -378,8 +378,6 @@ const char *path_for_slot(char slot)
     return slot == 'b' ? RUST_SLOT_B_PATH : RUST_SLOT_A_PATH;
 }
 
-const char *legacy_path_for_slot(char slot) { return slot == 'b' ? SLOT_B_PATH : SLOT_A_PATH; }
-
 const char *length_key_for_slot(char slot)
 {
     if (active_game_is_apex()) return slot == 'b' ? "apex_b_len" : "apex_a_len";
@@ -405,8 +403,6 @@ const char *firmware_path_for_slot(char slot)
     if (active_game_is_apex()) return slot == 'b' ? APEX_FIRMWARE_SLOT_B_PATH : APEX_FIRMWARE_SLOT_A_PATH;
     return slot == 'b' ? RUST_FIRMWARE_SLOT_B_PATH : RUST_FIRMWARE_SLOT_A_PATH;
 }
-
-const char *legacy_firmware_path_for_slot(char slot) { return slot == 'b' ? FIRMWARE_SLOT_B_PATH : FIRMWARE_SLOT_A_PATH; }
 
 const char *firmware_length_key_for_slot(char slot)
 {
