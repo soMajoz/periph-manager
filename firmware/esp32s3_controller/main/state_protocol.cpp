@@ -1144,6 +1144,22 @@ void send_active_profile_firmware()
 void apply_runtime_parameters()
 {
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
+    if (active_game_is_apex()) {
+        static const char *const apex_keys[] = {
+            "apex_e_action", "apex_jitter", "apex_armor", "apex_sequence",
+            "apex_superglide", "apex_quick_rope", "apex_x1", "apex_x2",
+            "apex_caps", "apex_scroll", "apex_shift", "apex_e", "apex_space",
+            "apex_w", "apex_wheel", "apex_armor_idle", "apex_resolution", nullptr,
+        };
+        for (size_t index = 0; apex_keys[index] != nullptr; ++index) {
+            if (hot_parameter_string(apex_keys[index], value, sizeof(value))) {
+                const uint16_t field = static_cast<uint16_t>(index + 6u);
+                apex_runtime_apply_parameter(field, value);
+            }
+            vTaskDelay(1);
+        }
+        return;
+    }
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
         if (hot_parameter_string(PARAM_KEYS[index], value, sizeof(value))) {
             profile_runtime_apply_parameter(PARAM_KEYS[index], value);
@@ -1164,6 +1180,13 @@ void apply_runtime_parameters()
 
 bool load_active_profile_firmware()
 {
+    if (active_game_is_apex()) {
+        profile_runtime_unload();
+        apply_runtime_parameters();
+        state_protocol_mark_metadata_changed("context");
+        state_protocol_mark_runtime_changed();
+        return true;
+    }
     char slot = 'a';
     uint32_t length = 0;
     uint32_t crc = 0;
@@ -1385,6 +1408,7 @@ bool decode_neutral_parameter_key(const char *wire_key, uint8_t &context, uint16
     const char *mapped = nullptr;
     if (context == 1) {
         switch (field) {
+            case 6: mapped = "apex_e_action"; break;
             case 7: mapped = "apex_jitter"; break;
             case 8: mapped = "apex_armor"; break;
             case 9: mapped = "apex_sequence"; break;
@@ -1399,6 +1423,8 @@ bool decode_neutral_parameter_key(const char *wire_key, uint8_t &context, uint16
             case 18: mapped = "apex_space"; break;
             case 19: mapped = "apex_w"; break;
             case 20: mapped = "apex_wheel"; break;
+            case 21: mapped = "apex_armor_idle"; break;
+            case 22: mapped = "apex_resolution"; break;
             default: break;
         }
     } else {
@@ -1508,7 +1534,13 @@ void set_hot_param(char *payload)
     }
     hot_parameter_cache_store(active_hot_parameter_game(), key, value);
     schedule_hot_parameter_commit(key, value);
-    profile_runtime_apply_parameter(key, value);
+    if (active_game_is_apex()) {
+        if (neutral && neutral_context == 1) {
+            apex_runtime_apply_parameter(neutral_field, value);
+        }
+    } else {
+        profile_runtime_apply_parameter(key, value);
+    }
     state_protocol_mark_parameter_changed(wire_key, value);
     state_protocol_mark_runtime_changed();
     protocol_print("PM1 PARAM_OK %s\n", wire_key);

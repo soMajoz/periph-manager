@@ -892,6 +892,7 @@ static void mouse_uart_task(void *)
         const bool has_physical_event = xQueueReceive(mouse_events, &event, receive_timeout) == pdPASS;
         const int64_t now_us = esp_timer_get_time();
         const bool apex_active = state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A';
+        if (apex_active) apex_runtime_tick();
         uint8_t output_buttons = current_physical_buttons;
         const bool output_buttons_changed = apex_active ? false : profile_runtime_take_output_buttons(now_us, &output_buttons);
         if (has_physical_event && event.type == MOUSE_EVENT_REPORT) {

@@ -30,6 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use event_dispatcher::EventDispatcher;
 use controller_events::ControllerEvent;
+use apex_state::{ApexResolution, ApexSettings};
 use game_context::{supported_games, GameId, InputMode, ProtocolContext};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
@@ -156,6 +157,10 @@ fn main() -> Result<(), eframe::Error> {
                 console_scroll_drag_grab: None,
                 active_game: GameId::Rust,
                 input_mode: InputMode::Mouse,
+                apex_settings: ApexSettings::default(),
+                apex_phase: 0,
+                apex_jitter_active: false,
+                apex_armor_armed: false,
                 pending_context_request: None,
                 context_receiver: None,
             }))
@@ -243,6 +248,10 @@ struct TelebotDashboard {
     console_scroll_drag_grab: Option<f32>,
     active_game: GameId,
     input_mode: InputMode,
+    apex_settings: ApexSettings,
+    apex_phase: u8,
+    apex_jitter_active: bool,
+    apex_armor_armed: bool,
     pending_context_request: Option<ContextRequest>,
     context_receiver: Option<Receiver<Result<(ContextRequest, Option<Vec<u8>>), String>>>,
 }
@@ -275,6 +284,7 @@ enum BindCaptureTarget {
     ProfileCycle,
     MacroToggle,
     Ads,
+    Apex(u16),
 }
 
 #[derive(Clone)]
@@ -402,6 +412,10 @@ impl TelebotDashboard {
     }
 
     fn render_control_page(&mut self, ui: &mut egui::Ui) {
+        if self.active_game == GameId::Apex {
+            self.render_apex_page(ui);
+            return;
+        }
         ui.columns(2, |columns| {
             render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), self);
             render_panel_card(&mut columns[1], "BASE SETTINGS", "Global sensitivity values for the active PMFW profile.", 184.0, |ui, this| this.render_macro_settings(ui), self);
@@ -412,6 +426,109 @@ impl TelebotDashboard {
         ui.columns(2, |columns| {
             render_fill_panel_card(&mut columns[0], "ACTIVE PROFILE MODULES", "Modules are saved independently for each weapon.", 156.0, |ui, this| this.render_weapon_modules(ui), self);
             render_fill_panel_card(&mut columns[1], "ACTIVE CONTROLS", "Global behavior and input bindings.", 156.0, |ui, this| this.render_controls(ui), self);
+        });
+    }
+
+    fn render_apex_page(&mut self, ui: &mut egui::Ui) {
+        ui.columns(2, |columns| {
+            render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), self);
+            render_panel_card(&mut columns[1], "APEX LIVE STATE", "The controller owns action state and reports transitions here.", 184.0, |ui, this| this.render_apex_live_state(ui), self);
+        });
+        ui.add_space(8.0);
+        render_fill_panel_card(ui, "APEX ACTIONS", "Context-specific actions and bindings stored on the controller.", 0.0, |ui, this| this.render_apex_actions(ui), self);
+    }
+
+    fn render_apex_live_state(&mut self, ui: &mut egui::Ui) {
+        let resolution = match self.apex_settings.resolution {
+            ApexResolution::R1920x1080 => "1920 × 1080",
+            ApexResolution::R2560x1440 => "2560 × 1440",
+        };
+        ui.label(RichText::new(format!("RESOLUTION  {resolution}")).size(12.0).strong().color(TEXT));
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("PHASE  {}", self.apex_phase)).size(12.0).color(TEXT));
+        ui.label(RichText::new(format!("JITTER  {}", if self.apex_jitter_active { "ON" } else { "OFF" })).size(12.0).color(if self.apex_jitter_active { ACCENT_BRIGHT } else { MUTED }));
+        ui.label(RichText::new(format!("ARMOR  {}", if self.apex_armor_armed { "ARMED" } else { "READY" })).size(12.0).color(if self.apex_armor_armed { ACCENT_BRIGHT } else { MUTED }));
+        ui.add_space(8.0);
+        ui.label(RichText::new("STATE IS REPORTED BY ESP32-S3").size(10.0).strong().color(MUTED));
+    }
+
+    fn render_apex_actions(&mut self, ui: &mut egui::Ui) {
+        let mut settings = self.apex_settings.clone();
+        let mut changed = Vec::<(u16, String)>::new();
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Resolution").size(13.5).strong().color(TEXT));
+            egui::ComboBox::from_id_source("apex_resolution")
+                .selected_text(match settings.resolution {
+                    ApexResolution::R1920x1080 => "1920 × 1080",
+                    ApexResolution::R2560x1440 => "2560 × 1440",
+                })
+                .show_ui(ui, |ui| {
+                    if ui.selectable_value(&mut settings.resolution, ApexResolution::R1920x1080, "1920 × 1080").changed() {
+                        changed.push((22, "1920x1080".to_string()));
+                    }
+                    if ui.selectable_value(&mut settings.resolution, ApexResolution::R2560x1440, "2560 × 1440").changed() {
+                        changed.push((22, "2560x1440".to_string()));
+                    }
+                });
+        });
+        ui.add_space(6.0);
+
+        for (field_id, label, value) in [
+            (6, "E action", &mut settings.e_action_enabled),
+            (7, "Jitter", &mut settings.jitter_enabled),
+            (8, "Armor change", &mut settings.armor_enabled),
+            (9, "Movement sequence", &mut settings.sequence_enabled),
+            (10, "Superglide", &mut settings.superglide_enabled),
+            (11, "Quick rope", &mut settings.quick_rope_enabled),
+        ] {
+            if ui.checkbox(value, RichText::new(label).size(13.5).strong().color(TEXT)).changed() {
+                changed.push((field_id, if *value { "1" } else { "0" }.to_string()));
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Armor idle window (ms)").size(13.5).strong().color(TEXT));
+            if ui.add(egui::DragValue::new(&mut settings.armor_idle_ms).range(1..=1_000).speed(1)).changed() {
+                changed.push((21, settings.armor_idle_ms.to_string()));
+            }
+        });
+
+        ui.separator();
+        ui.label(RichText::new("ACTION BINDS").size(10.0).strong().color(MUTED));
+        for (field_id, label, bind) in [
+            (12, "Aerial action", settings.x1_bind.clone()),
+            (13, "Quick pickup", settings.x2_bind.clone()),
+            (14, "Jitter toggle", settings.caps_bind.clone()),
+            (15, "Armor arm", settings.scroll_bind.clone()),
+            (16, "Left shift", settings.shift_bind.clone()),
+            (17, "Interact", settings.e_bind.clone()),
+            (18, "Jump", settings.space_bind.clone()),
+            (19, "Move", settings.w_bind.clone()),
+            (20, "Wheel action", settings.wheel_up_bind.clone()),
+        ] {
+            self.render_apex_bind_row(ui, label, field_id, &bind);
+        }
+
+        if !changed.is_empty() {
+            settings.sanitize();
+            self.apex_settings = settings;
+            for (field_id, value) in changed {
+                self.request_apex_parameter(field_id, value);
+            }
+            self.profile_status = "Apex settings queued on controller.".to_string();
+        }
+    }
+
+    fn render_apex_bind_row(&mut self, ui: &mut egui::Ui, label: &str, field_id: u16, bind: &str) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label).size(12.5).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let capturing = self.binding_capture == Some(BindCaptureTarget::Apex(field_id));
+                let button_label = if capturing { "PRESS KEY" } else { bind };
+                if render_bind_button(ui, button_label, Vec2::new(128.0, 28.0), capturing).clicked() {
+                    self.start_bind_capture(BindCaptureTarget::Apex(field_id));
+                }
+            });
         });
     }
 
@@ -1160,6 +1277,27 @@ impl TelebotDashboard {
                 self.persist_hot_control_state();
                 self.binding_message = format!("Aim bind: {bind}");
             },
+            BindCaptureTarget::Apex(field_id) => {
+                let bind = app_state::normalize_bind(&bind);
+                let target = match field_id {
+                    12 => Some(&mut self.apex_settings.x1_bind),
+                    13 => Some(&mut self.apex_settings.x2_bind),
+                    14 => Some(&mut self.apex_settings.caps_bind),
+                    15 => Some(&mut self.apex_settings.scroll_bind),
+                    16 => Some(&mut self.apex_settings.shift_bind),
+                    17 => Some(&mut self.apex_settings.e_bind),
+                    18 => Some(&mut self.apex_settings.space_bind),
+                    19 => Some(&mut self.apex_settings.w_bind),
+                    20 => Some(&mut self.apex_settings.wheel_up_bind),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    *target = bind.clone();
+                    self.apex_settings.sanitize();
+                    self.request_apex_parameter(field_id, bind.clone());
+                    self.binding_message = format!("{field_id}: {bind}");
+                }
+            },
         }
     }
 
@@ -1348,7 +1486,10 @@ impl TelebotDashboard {
             ads_sensitivity: self.saved_control.control.ads_sensitivity,
             fov: self.saved_control.control.fov,
             crouch: self.saved_control.control.crouch_enabled,
-            humanize: if self.saved_control.control.humanizer_enabled { HumanizeMode::Basic } else { HumanizeMode::Off },
+            // The controller executes the advanced Rust kinematic curve.  The
+            // desktop uses the same mode only for previews and never for
+            // autonomous input generation.
+            humanize: if self.saved_control.control.humanizer_enabled { HumanizeMode::Advanced } else { HumanizeMode::Off },
             humanize_strength: self.saved_control.control.humanizer_strength,
             sight: weapon.sight,
             muzzle_brake: weapon.muzzle == "Muzzle Brake",
@@ -1399,6 +1540,16 @@ impl TelebotDashboard {
                 self.connected,
             );
         }
+    }
+
+    fn request_apex_parameter(&mut self, field_id: u16, value: impl Into<String>) {
+        let key = format!("c{}.f{:02}", ProtocolContext::Secondary.wire_id(), field_id);
+        self.device_sync.queue_hot_parameter_for_key(
+            ProtocolContext::Secondary,
+            key,
+            value,
+            self.connected,
+        );
     }
 
     fn synchronize_control_runtime(&mut self) {
@@ -1474,7 +1625,15 @@ impl TelebotDashboard {
                 let mut interface = bus.lock();
                 match request {
                     ContextRequest::Game(game) => {
-                        match interface.set_active_game(game) {
+                        match interface.set_active_context(if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary }) {
+                            Ok(()) if game == GameId::Apex => {
+                                match interface.load_hot_parameters() {
+                                    Ok(parameters) => serde_json::to_vec(&parameters)
+                                        .map(Some)
+                                        .map_err(|error| format!("Apex settings cannot be decoded: {error}")),
+                                    Err(error) => Err(error),
+                                }
+                            }
                             Ok(()) => interface.load_profile_firmware(),
                             Err(error) => Err(error),
                         }
@@ -1503,7 +1662,19 @@ impl TelebotDashboard {
         match result {
             Ok((ContextRequest::Game(game), firmware)) => {
                 self.active_game = game;
-                if let Some(bytes) = firmware {
+                if game == GameId::Apex {
+                    self.profile_engine = ProfileEngine::new();
+                    self.selected_profile.clear();
+                    self.saved_control.selected_weapon = None;
+                    if let Some(bytes) = firmware {
+                        if let Ok(parameters) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
+                            for (key, value) in parameters {
+                                self.apply_controller_parameter(&key, &value);
+                            }
+                        }
+                    }
+                    self.profile_status = "APEX action context selected; Rust PMFW is inactive.".to_string();
+                } else if let Some(bytes) = firmware {
                     match ProfileEngine::from_bytes(&bytes) {
                         Ok(engine) => {
                             self.install_profile_engine(engine);
@@ -2310,6 +2481,9 @@ impl TelebotDashboard {
             }
             ControllerEvent::ApexRuntime(runtime) => {
                 self.active_game = GameId::Apex;
+                self.apex_phase = runtime.phase;
+                self.apex_jitter_active = runtime.jitter;
+                self.apex_armor_armed = runtime.armor_armed;
                 self.profile_status = format!(
                     "Apex controller phase {} · jitter {} · armor {}",
                     runtime.phase,
@@ -2354,6 +2528,40 @@ impl TelebotDashboard {
             }
         }
         let mut changed = false;
+        if let Some(field_id) = key.strip_prefix("c1.f").and_then(|value| value.parse::<u16>().ok()) {
+            match field_id {
+                6 => if let Some(v) = flag(value) { self.apex_settings.e_action_enabled = v; changed = true; },
+                7 => if let Some(v) = flag(value) { self.apex_settings.jitter_enabled = v; changed = true; },
+                8 => if let Some(v) = flag(value) { self.apex_settings.armor_enabled = v; changed = true; },
+                9 => if let Some(v) = flag(value) { self.apex_settings.sequence_enabled = v; changed = true; },
+                10 => if let Some(v) = flag(value) { self.apex_settings.superglide_enabled = v; changed = true; },
+                11 => if let Some(v) = flag(value) { self.apex_settings.quick_rope_enabled = v; changed = true; },
+                12 => { self.apex_settings.x1_bind = app_state::normalize_bind(value); changed = true; },
+                13 => { self.apex_settings.x2_bind = app_state::normalize_bind(value); changed = true; },
+                14 => { self.apex_settings.caps_bind = app_state::normalize_bind(value); changed = true; },
+                15 => { self.apex_settings.scroll_bind = app_state::normalize_bind(value); changed = true; },
+                16 => { self.apex_settings.shift_bind = app_state::normalize_bind(value); changed = true; },
+                17 => { self.apex_settings.e_bind = app_state::normalize_bind(value); changed = true; },
+                18 => { self.apex_settings.space_bind = app_state::normalize_bind(value); changed = true; },
+                19 => { self.apex_settings.w_bind = app_state::normalize_bind(value); changed = true; },
+                20 => { self.apex_settings.wheel_up_bind = app_state::normalize_bind(value); changed = true; },
+                21 => if let Ok(v) = value.parse::<u32>() { self.apex_settings.armor_idle_ms = v; changed = true; },
+                22 => {
+                    self.apex_settings.resolution = match value {
+                        "2560x1440" => ApexResolution::R2560x1440,
+                        "1920x1080" => ApexResolution::R1920x1080,
+                        _ => self.apex_settings.resolution,
+                    };
+                    changed = matches!(value, "1920x1080" | "2560x1440");
+                }
+                _ => {}
+            }
+            if changed {
+                self.apex_settings.sanitize();
+                self.profile_status = "Apex parameter synchronized.".to_string();
+            }
+            return;
+        }
         match key {
             "sensitivity" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.sensitivity = v; changed = true; }),
             "ads_sensitivity" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.ads_sensitivity = v; changed = true; }),
@@ -2490,6 +2698,10 @@ mod runtime_status_tests {
             console_scroll_drag_grab: None,
             active_game: GameId::Rust,
             input_mode: InputMode::Mouse,
+            apex_settings: ApexSettings::default(),
+            apex_phase: 0,
+            apex_jitter_active: false,
+            apex_armor_armed: false,
             pending_context_request: None,
             context_receiver: None,
         }

@@ -3,6 +3,13 @@ use std::f32::consts::PI;
 pub const TREMOR_FREQUENCY_HZ: f32 = 10.0;
 pub const MAX_TREMOR_UNITS: f32 = 2.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TremorMode {
+    Off,
+    RustBasic,
+    RustAdvanced,
+}
+
 pub fn smoothstep(progress: f32) -> f32 {
     let u = progress.clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
@@ -11,6 +18,24 @@ pub fn smoothstep(progress: f32) -> f32 {
 pub fn smoothstep_velocity(progress: f32) -> f32 {
     let u = progress.clamp(0.0, 1.0);
     6.0 * u * (1.0 - u)
+}
+
+/// Quintic ease-in/out used by the Rust advanced mode.  Its first and second
+/// derivatives are zero at both ends, so a shot segment joins the next one
+/// without an artificial pause or a velocity discontinuity.
+pub fn smootherstep(progress: f32) -> f32 {
+    let u = progress.clamp(0.0, 1.0);
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+pub fn smootherstep_velocity(progress: f32) -> f32 {
+    let u = progress.clamp(0.0, 1.0);
+    30.0 * u * u * (u - 1.0) * (u - 1.0)
+}
+
+pub fn smootherstep_acceleration(progress: f32) -> f32 {
+    let u = progress.clamp(0.0, 1.0);
+    60.0 * u * (u - 1.0) * (2.0 * u - 1.0)
 }
 
 /// Calculate one position on the deterministic kinematic trajectory.
@@ -26,8 +51,30 @@ pub fn kinematic_position(
     phase_seed: u32,
     elapsed_ms: f32,
 ) -> (f32, f32) {
+    kinematic_position_with_mode(
+        target_x,
+        target_y,
+        progress,
+        strength,
+        if enabled { TremorMode::RustBasic } else { TremorMode::Off },
+        phase_seed,
+        elapsed_ms,
+    )
+}
+
+/// Deterministic Rust-only trajectory model.  Apex never calls this path;
+/// its controller runtime owns a separate action state machine.
+pub fn kinematic_position_with_mode(
+    target_x: f32,
+    target_y: f32,
+    progress: f32,
+    strength: f32,
+    mode: TremorMode,
+    phase_seed: u32,
+    elapsed_ms: f32,
+) -> (f32, f32) {
     let u = progress.clamp(0.0, 1.0);
-    if !enabled {
+    if mode == TremorMode::Off {
         return (target_x * u, target_y * u);
     }
     if u <= 0.0 {
@@ -37,9 +84,19 @@ pub fn kinematic_position(
         return (target_x, target_y);
     }
 
-    let envelope = smoothstep(u);
-    let velocity = smoothstep_velocity(u);
-    let tremor_gate = (PI * u).sin().powi(2) * (0.75 + 0.25 * (velocity / 1.5));
+    let (envelope, velocity, acceleration) = match mode {
+        TremorMode::RustAdvanced => (
+            smootherstep(u),
+            smootherstep_velocity(u),
+            smootherstep_acceleration(u),
+        ),
+        TremorMode::RustBasic => (smoothstep(u), smoothstep_velocity(u), 0.0),
+        TremorMode::Off => (u, 1.0, 0.0),
+    };
+    let velocity_gate = (velocity / 1.875).clamp(0.0, 1.0);
+    let acceleration_gate = (acceleration.abs() / 5.8).clamp(0.0, 1.0);
+    let tremor_gate = (PI * u).sin().powi(2)
+        * (0.55 + 0.30 * velocity_gate + 0.15 * acceleration_gate);
     let amplitude = (MAX_TREMOR_UNITS * (strength.clamp(0.1, 2.0) / 2.0)).min(MAX_TREMOR_UNITS);
     let phase = elapsed_ms * (2.0 * PI * TREMOR_FREQUENCY_HZ / 1000.0)
         + phase_seed as f32 * 0.7548777;

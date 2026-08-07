@@ -237,6 +237,21 @@ float smoothstep_velocity(float progress) {
     return 6.0f * u * (1.0f - u);
 }
 
+float smootherstep(float progress) {
+    const float u = fminf(1.0f, fmaxf(0.0f, progress));
+    return u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
+}
+
+float smootherstep_velocity(float progress) {
+    const float u = fminf(1.0f, fmaxf(0.0f, progress));
+    return 30.0f * u * u * (u - 1.0f) * (u - 1.0f);
+}
+
+float smootherstep_acceleration(float progress) {
+    const float u = fminf(1.0f, fmaxf(0.0f, progress));
+    return 60.0f * u * (u - 1.0f) * (2.0f * u - 1.0f);
+}
+
 struct KinematicPosition {
     float x;
     float y;
@@ -249,10 +264,16 @@ KinematicPosition kinematic_position(float target_x, float target_y, float progr
     if (u <= 0.0f) return {0.0f, 0.0f};
     if (u >= 1.0f) return {target_x, target_y};
 
-    const float envelope = smoothstep(u);
-    const float velocity = smoothstep_velocity(u);
+    // Rust mode uses the quintic velocity/acceleration curve.  Apex does not
+    // enter profile_runtime; it has its own action state machine.
+    const float envelope = smootherstep(u);
+    const float velocity = smootherstep_velocity(u);
+    const float acceleration = smootherstep_acceleration(u);
     const float tremor_sine = sinf(KINEMATIC_PI * u);
-    const float tremor_gate = tremor_sine * tremor_sine * (0.75f + 0.25f * (velocity / 1.5f));
+    const float velocity_gate = fminf(1.0f, fmaxf(0.0f, velocity / 1.875f));
+    const float acceleration_gate = fminf(1.0f, fmaxf(0.0f, fabsf(acceleration) / 5.8f));
+    const float tremor_gate = tremor_sine * tremor_sine *
+        (0.55f + 0.30f * velocity_gate + 0.15f * acceleration_gate);
     const float bounded_strength = fminf(2.0f, fmaxf(0.1f, strength));
     const float amplitude = fminf(MAX_TREMOR_UNITS, MAX_TREMOR_UNITS * bounded_strength / 2.0f);
     const float phase = elapsed_ms * (2.0f * KINEMATIC_PI * TREMOR_FREQUENCY_HZ / 1000.0f)

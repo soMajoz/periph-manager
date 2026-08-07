@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
-use crate::kinematic::kinematic_position;
+use crate::kinematic::{kinematic_position_with_mode, TremorMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HumanizeMode {
@@ -141,6 +141,11 @@ impl ProfileEngine {
         let mut residual_x = 0.0;
         let mut residual_y = 0.0;
         let mut output = Vec::new();
+        let tremor_mode = match options.humanize {
+            HumanizeMode::Off => TremorMode::Off,
+            HumanizeMode::Basic => TremorMode::RustBasic,
+            HumanizeMode::Advanced => TremorMode::RustAdvanced,
+        };
         for bullet in 0..bullets {
             let point = profile.points[bullet];
             let target_x = point.x * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_x;
@@ -161,12 +166,12 @@ impl ProfileEngine {
                 // desktop preview may group those ticks into larger steps.
                 let elapsed_ms = bullet as f32 * segment_ms as f32
                     + part as f32 * segment_ms as f32 / parts as f32;
-                let (intended_x, intended_y) = kinematic_position(
+                let (intended_x, intended_y) = kinematic_position_with_mode(
                     total_x as f32,
                     total_y as f32,
                     progress,
                     options.humanize_strength,
-                    options.humanize != HumanizeMode::Off,
+                    tremor_mode,
                     bullet as u32,
                     elapsed_ms,
                 );

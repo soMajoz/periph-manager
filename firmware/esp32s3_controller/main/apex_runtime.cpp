@@ -28,6 +28,7 @@ struct ApexState {
     uint8_t phase = PHASE_IDLE;
     uint8_t phase_step = 0;
     bool jitter = false;
+    bool e_action_enabled = true;
     bool armor_enabled = true;
     bool sequence_enabled = true;
     bool superglide_enabled = true;
@@ -41,6 +42,7 @@ struct ApexState {
     bool w = false;
     uint16_t stationary_reports = 0;
     uint16_t armor_idle_reports = 20;
+    uint8_t resolution = 0;
     int16_t pending_x = 0;
     int16_t pending_y = 0;
     bool mouse_pending = false;
@@ -124,10 +126,13 @@ void advance_phase()
             ++state.phase_step;
             break;
         case PHASE_ARMOR:
-            set_keyboard_report(0, KEY_E);
-            clear_keyboard_report();
-            state.armor_armed = false;
-            begin_phase(PHASE_IDLE);
+            if (state.phase_step++ == 0) {
+                set_keyboard_report(0, KEY_E);
+            } else {
+                clear_keyboard_report();
+                state.armor_armed = false;
+                begin_phase(PHASE_IDLE);
+            }
             break;
         default:
             break;
@@ -146,6 +151,7 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
 {
     if (value == nullptr) return false;
     switch (field_id) {
+        case 6: state.e_action_enabled = parse_bool_value(value, state.e_action_enabled); break;
         case 7: state.jitter = parse_bool_value(value, state.jitter); break;
         case 8: state.armor_enabled = parse_bool_value(value, state.armor_enabled); break;
         case 9: state.sequence_enabled = parse_bool_value(value, state.sequence_enabled); break;
@@ -158,6 +164,18 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
             state.armor_idle_reports = static_cast<uint16_t>(idle);
             break;
         }
+        case 22:
+            if (strcmp(value, "1920x1080") == 0) state.resolution = 0;
+            else if (strcmp(value, "2560x1440") == 0) state.resolution = 1;
+            else return false;
+            break;
+        // Bind labels are persisted by the state protocol.  Physical mouse
+        // edges are still decoded as X1/X2 and keyboard edges arrive as the
+        // neutral numeric bind IDs, so accepting these fields must not reset
+        // the action state machine.
+        case 12: case 13: case 14: case 15: case 16:
+        case 17: case 18: case 19: case 20:
+            break;
         default:
             return false;
     }
@@ -182,7 +200,7 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_
         state.pending_y = static_cast<int16_t>(state.pending_y - overlay);
         state.mouse_pending = true;
     }
-    if ((pressed & BUTTON_X1) != 0) begin_phase(PHASE_E);
+    if ((pressed & BUTTON_X1) != 0 && state.e_action_enabled) begin_phase(PHASE_E);
     if ((released & BUTTON_X1) != 0 && state.phase == PHASE_E) {
         clear_keyboard_report();
         begin_phase(PHASE_IDLE);
@@ -198,18 +216,31 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_
 void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed)
 {
     switch (bind_id) {
-        case 1: if (pressed) begin_phase(PHASE_E); break;
+        case 1: if (pressed && state.e_action_enabled) begin_phase(PHASE_E); break;
         case 2: if (pressed && state.sequence_enabled) begin_phase(PHASE_SEQUENCE); break;
         case 3: if (pressed) { state.jitter = !state.jitter; mark_changed(); } break;
         case 4: if (pressed && state.armor_enabled) { state.armor_armed = true; mark_changed(); } break;
         case 5: state.shift = pressed; break;
-        case 6: state.e = pressed; if (!pressed && state.quick_rope_enabled && state.shift) begin_phase(PHASE_ROPE); break;
+        case 6:
+            state.e = pressed;
+            if (!pressed && state.armor_enabled && state.armor_armed &&
+                state.stationary_reports >= state.armor_idle_reports) {
+                begin_phase(PHASE_ARMOR);
+            } else if (!pressed && state.quick_rope_enabled && state.shift) {
+                begin_phase(PHASE_ROPE);
+            }
+            break;
         case 7: state.space = pressed; break;
         case 8: state.w = pressed; break;
         default: break;
     }
     if (!pressed && bind_id <= 4) clear_keyboard_report();
     mark_changed();
+}
+
+void apex_runtime_tick()
+{
+    if (state.phase != PHASE_IDLE) advance_phase();
 }
 
 bool apex_runtime_take_mouse_delta(int16_t *x, int16_t *y)
