@@ -147,6 +147,15 @@ fn desktop_keyboard_rawinput_uses_a_hidden_top_level_sink() {
 }
 
 #[test]
+fn bridge_prioritizes_command_fragments_over_event_stream() {
+    let source = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/main.cpp"))
+        .expect("ESP32 bridge source");
+    assert!(source.contains("active_stream == ResponseStream::Event"));
+    assert!(source.contains("uxQueueMessagesWaiting(rp_responses)"),
+        "a queued command response must preempt the unsolicited event stream");
+}
+
+#[test]
 fn hidden_reset_cancels_inflight_controller_responses_before_new_commands() {
     let protocol = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.cpp"))
         .expect("ESP32 state protocol source");

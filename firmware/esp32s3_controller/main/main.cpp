@@ -648,6 +648,16 @@ static void response_uart_task(void *)
         ResponseFragment fragment = {};
         bool received = false;
         if (active_stream == ResponseStream::Event) {
+            // A context switch or parameter transaction can enqueue a
+            // command response while an unsolicited event is being retried.
+            // Finish the current event fragment, then give the command
+            // stream the next slot; otherwise L/Q/S can sit behind a stale
+            // event long enough for the desktop's reply deadline to expire.
+            if (uxQueueMessagesWaiting(rp_responses) > 0) {
+                active_stream = ResponseStream::None;
+                prefer_event = false;
+                continue;
+            }
             received = xQueueReceive(rp_event_responses, &fragment, pdMS_TO_TICKS(20)) == pdPASS;
         } else if (active_stream == ResponseStream::Command) {
             received = xQueueReceive(rp_responses, &fragment, pdMS_TO_TICKS(20)) == pdPASS;
