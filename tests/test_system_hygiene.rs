@@ -125,6 +125,19 @@ fn desktop_uses_neutral_product_language_and_has_no_overlay_notifications() {
 }
 
 #[test]
+fn desktop_keyboard_actions_use_rawinput_with_capslock_only_suppression() {
+    let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
+        .expect("event dispatcher source");
+    assert!(source.contains("usUsage: 0x06"), "keyboard RAWINPUT collection must be registered");
+    assert!(source.contains("RIM_TYPEKEYBOARD"), "RAWINPUT keyboard records must be handled");
+    assert!(source.contains("process_raw_keyboard_input"));
+    assert!(source.contains("keyboard_suppression_callback"));
+    assert!(!source.contains("Some(keystroke_callback)"), "low-level hook must not dispatch duplicate keyboard edges");
+    assert!(!source.contains("WH_MOUSE_LL"), "mouse buttons must remain controller-owned; desktop must not install a mouse hook");
+    assert!(!source.contains("pointer_callback"), "mouse button dispatch must not be duplicated in the desktop process");
+}
+
+#[test]
 fn hidden_reset_cancels_inflight_controller_responses_before_new_commands() {
     let protocol = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.cpp"))
         .expect("ESP32 state protocol source");

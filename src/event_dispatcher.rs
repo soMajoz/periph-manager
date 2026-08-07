@@ -1,19 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use windows::core::w;
-use windows::Win32::Devices::HumanInterfaceDevice::{
-    HidP_GetUsagesEx, HidP_Input, HIDP_STATUS_SUCCESS, PHIDP_PREPARSED_DATA, USAGE_AND_PAGE,
-};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::{
-    GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
-    HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RID_DEVICE_INFO,
-    RIDI_DEVICEINFO, RIDI_PREPARSEDDATA, RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK,
-    RIM_TYPEHID, RIM_TYPEMOUSE,
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIM_TYPEKEYBOARD,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use once_cell::sync::Lazy;
@@ -31,9 +26,6 @@ static CAPTURED_BIND: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None
 static CAPTURING_BIND: AtomicBool = AtomicBool::new(false);
 static RUNTIME_CONTROLS: Lazy<Mutex<RuntimeControls>> = Lazy::new(|| Mutex::new(RuntimeControls::default()));
 static KEYBOARD_BIND_STATES: Lazy<Mutex<BTreeMap<String, bool>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
-static RAW_MOUSE_BUTTON_STATES: Lazy<Mutex<BTreeMap<usize, u32>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
-static HID_BUTTON_STATES: Lazy<Mutex<BTreeMap<usize, BTreeSet<String>>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
-static HID_PREPARSED_DATA: Lazy<Mutex<BTreeMap<usize, Vec<u8>>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 static KEYBOARD_FORWARDER: OnceLock<Arc<KeyboardForwarder>> = OnceLock::new();
 
@@ -156,29 +148,28 @@ impl EventDispatcher {
     }
 
     unsafe fn message_monitor() {
-        let mouse_listener = SetWindowsHookExW(WH_MOUSE_LL, Some(pointer_callback), None, 0);
-        let kbd_listener = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keystroke_callback), None, 0);
-        let raw_input_window = create_raw_mouse_input_window();
+        // Keyboard actions are sourced exclusively from RAWINPUT.  The
+        // desktop never installs a mouse hook: button and wheel state belongs
+        // to the ESP32 host path and must not be duplicated or suppressed by
+        // the PC application.
+        let kbd_listener = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_suppression_callback), None, 0);
+        let raw_input_window = create_raw_input_window();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_INPUT {
-                process_raw_mouse_input(HRAWINPUT(msg.lParam.0 as *mut _));
+                process_raw_input(HRAWINPUT(msg.lParam.0 as *mut _));
             }
             if msg.message == WM_INPUT_DEVICE_CHANGE {
                 if let Some(window) = raw_input_window {
                     let _ = register_raw_input_collections(window);
-                    HID_BUTTON_STATES.lock().clear();
-                    HID_PREPARSED_DATA.lock().clear();
+                    KEYBOARD_BIND_STATES.lock().clear();
                 }
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        if let Ok(h) = mouse_listener {
-            let _ = UnhookWindowsHookEx(h);
-        }
         if let Ok(h) = kbd_listener {
             let _ = UnhookWindowsHookEx(h);
         }
@@ -186,7 +177,7 @@ impl EventDispatcher {
 
 }
 
-unsafe fn create_raw_mouse_input_window() -> Option<HWND> {
+unsafe fn create_raw_input_window() -> Option<HWND> {
     let window = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         w!("STATIC"),
@@ -208,73 +199,18 @@ unsafe fn create_raw_mouse_input_window() -> Option<HWND> {
 }
 
 unsafe fn register_raw_input_collections(window: HWND) -> windows::core::Result<()> {
-    let mut collection_count = 0;
-    let result = GetRawInputDeviceList(
-        None,
-        &mut collection_count,
-        size_of::<RAWINPUTDEVICELIST>() as u32,
-    );
-    if result == u32::MAX {
-        return RegisterRawInputDevices(
-            &[RAWINPUTDEVICE {
-                usUsagePage: 0x01,
-                usUsage: 0x02,
-                dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
-                hwndTarget: window,
-            }],
-            size_of::<RAWINPUTDEVICE>() as u32,
-        );
-    }
-
-    let mut devices = vec![RAWINPUTDEVICELIST::default(); collection_count as usize];
-    let actual_count = GetRawInputDeviceList(
-        Some(devices.as_mut_ptr()),
-        &mut collection_count,
-        size_of::<RAWINPUTDEVICELIST>() as u32,
-    );
-    if actual_count == u32::MAX {
-        return Ok(());
-    }
-    devices.truncate(actual_count as usize);
-
-    let mut usage_collections = BTreeSet::from([(0x01_u16, 0x02_u16)]);
-    for device in devices {
-        if device.dwType != RIM_TYPEHID {
-            continue;
-        }
-        let mut info = RID_DEVICE_INFO {
-            cbSize: size_of::<RID_DEVICE_INFO>() as u32,
-            ..Default::default()
-        };
-        let mut info_size = info.cbSize;
-        if GetRawInputDeviceInfoW(
-            device.hDevice,
-            RIDI_DEVICEINFO,
-            Some((&mut info as *mut RID_DEVICE_INFO).cast()),
-            &mut info_size,
-        ) == u32::MAX
-        {
-            continue;
-        }
-        let hid = info.Anonymous.hid;
-        if hid.usUsagePage != 0 && hid.usUsage != 0 {
-            usage_collections.insert((hid.usUsagePage, hid.usUsage));
-        }
-    }
-
-    let registrations: Vec<RAWINPUTDEVICE> = usage_collections
-        .into_iter()
-        .map(|(usage_page, usage)| RAWINPUTDEVICE {
-            usUsagePage: usage_page,
-            usUsage: usage,
+    RegisterRawInputDevices(
+        &[RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
             dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
             hwndTarget: window,
-        })
-        .collect();
-    RegisterRawInputDevices(&registrations, size_of::<RAWINPUTDEVICE>() as u32)
+        }],
+        size_of::<RAWINPUTDEVICE>() as u32,
+    )
 }
 
-unsafe fn process_raw_mouse_input(handle: HRAWINPUT) {
+unsafe fn process_raw_input(handle: HRAWINPUT) {
     let mut byte_count = 0;
     if GetRawInputData(
         handle,
@@ -301,157 +237,17 @@ unsafe fn process_raw_mouse_input(handle: HRAWINPUT) {
     }
 
     let raw = &*(buffer.as_ptr().cast::<RAWINPUT>());
-    if raw.header.dwType == RIM_TYPEMOUSE.0 {
-        let mouse = raw.data.mouse;
-        let previous = RAW_MOUSE_BUTTON_STATES
-            .lock()
-            .insert(raw.header.hDevice.0 as usize, mouse.ulRawButtons)
-            .unwrap_or(mouse.ulRawButtons);
-
-        for (bind, pressed) in raw_mouse_button_transitions(previous, mouse.ulRawButtons) {
-            dispatch_pointer_binding(&bind, pressed);
-        }
-    } else if raw.header.dwType == RIM_TYPEHID.0 {
-        process_raw_hid_input(raw, buffer.len());
+    if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+        process_raw_keyboard_input(raw);
     }
 }
 
-unsafe fn process_raw_hid_input(raw: &RAWINPUT, raw_buffer_len: usize) {
-    let hid = &raw.data.hid;
-    let report_size = hid.dwSizeHid as usize;
-    let report_count = hid.dwCount as usize;
-    let reports_len = report_size.saturating_mul(report_count);
-    let reports_start = hid.bRawData.as_ptr();
-    let reports_start_address = reports_start as usize;
-    let raw_end_address = (raw as *const RAWINPUT as usize).saturating_add(raw_buffer_len);
-    if report_size == 0
-        || report_count == 0
-        || reports_start_address > raw_end_address
-        || reports_len > raw_end_address - reports_start_address
-    {
-        return;
-    }
-
-    let Some(preparsed_data) = hid_preparsed_data(raw.header.hDevice) else {
+unsafe fn process_raw_keyboard_input(raw: &RAWINPUT) {
+    let keyboard = raw.data.keyboard;
+    let Some((bind, pressed)) = raw_keyboard_transition(keyboard.VKey, keyboard.Flags) else {
         return;
     };
-    for report_index in 0..report_count {
-        let report = std::slice::from_raw_parts(
-            reports_start.add(report_index * report_size),
-            report_size,
-        );
-        let current = hid_pressed_bindings(&preparsed_data, report);
-        let previous = HID_BUTTON_STATES
-            .lock()
-            .insert(raw.header.hDevice.0 as usize, current.clone())
-            .unwrap_or_default();
-        for (bind, pressed) in hid_button_transitions(&previous, current) {
-            dispatch_pointer_binding(&bind, pressed);
-        }
-    }
-}
-
-unsafe fn hid_preparsed_data(device: HANDLE) -> Option<Vec<u8>> {
-    let device_id = device.0 as usize;
-    if let Some(cached) = HID_PREPARSED_DATA.lock().get(&device_id).cloned() {
-        return Some(cached);
-    }
-
-    let mut byte_count = 0;
-    if GetRawInputDeviceInfoW(device, RIDI_PREPARSEDDATA, None, &mut byte_count) == u32::MAX
-        || byte_count == 0
-    {
-        return None;
-    }
-    let mut data = vec![0_u8; byte_count as usize];
-    if GetRawInputDeviceInfoW(
-        device,
-        RIDI_PREPARSEDDATA,
-        Some(data.as_mut_ptr().cast()),
-        &mut byte_count,
-    ) == u32::MAX
-    {
-        return None;
-    }
-    data.truncate(byte_count as usize);
-    HID_PREPARSED_DATA.lock().insert(device_id, data.clone());
-    Some(data)
-}
-
-unsafe fn hid_pressed_bindings(preparsed_data: &[u8], report: &[u8]) -> BTreeSet<String> {
-    let mut usages = vec![USAGE_AND_PAGE::default(); 128];
-    let mut usage_count = usages.len() as u32;
-    let status = HidP_GetUsagesEx(
-        HidP_Input,
-        0,
-        usages.as_mut_ptr(),
-        &mut usage_count,
-        PHIDP_PREPARSED_DATA(preparsed_data.as_ptr() as isize),
-        report,
-    );
-    if status != HIDP_STATUS_SUCCESS {
-        return BTreeSet::new();
-    }
-    usages
-        .into_iter()
-        .take(usage_count as usize)
-        .filter_map(|usage| hid_button_label(usage.UsagePage, usage.Usage))
-        .collect()
-}
-
-unsafe extern "system" fn pointer_callback(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    if n_code >= 0 {
-        let event_type = w_param.0 as u32;
-        let p_struct = &*(l_param.0 as *const MSLLHOOKSTRUCT);
-
-        let pointer_bind = match event_type {
-            WM_LBUTTONDOWN => Some(("Mouse Left", true)),
-            WM_LBUTTONUP => Some(("Mouse Left", false)),
-            WM_RBUTTONDOWN => Some(("Mouse Right", true)),
-            WM_RBUTTONUP => Some(("Mouse Right", false)),
-            WM_MBUTTONDOWN => Some(("Mouse Middle", true)),
-            WM_MBUTTONUP => Some(("Mouse Middle", false)),
-            WM_XBUTTONDOWN => Some((if (p_struct.mouseData >> 16) == 1 { "Mouse 4" } else { "Mouse 5" }, true)),
-            WM_XBUTTONUP => Some((if (p_struct.mouseData >> 16) == 1 { "Mouse 4" } else { "Mouse 5" }, false)),
-            _ => None,
-        };
-
-        if let Some((bind, pressed)) = pointer_bind {
-            if dispatch_pointer_binding(bind, pressed) {
-                return LRESULT(1);
-            }
-        }
-
-        match event_type {
-            WM_MOUSEWHEEL => {
-                if MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) && CYCLE_HELD.load(Ordering::Relaxed) {
-                    // The ESP32 owns profile rotation.  The desktop only
-                    // suppresses the wheel while the cycle bind is held; the
-                    // physical wheel report is already visible to the chip.
-                    return LRESULT(1);
-                }
-            }
-            _ => {}
-        }
-    }
-    CallNextHookEx(None, n_code, w_param, l_param)
-}
-
-fn dispatch_pointer_binding(bind: &str, pressed: bool) -> bool {
-    if pressed && complete_bind_capture(bind) {
-        // The press chooses the bind, but must continue through the normal
-        // Windows input chain. Otherwise the next input message can be lost
-        // while the low-level hook unwinds.
-        return false;
-    }
-    if toggle_macro_execution(bind, pressed) {
-        return false;
-    }
-    if !MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) {
-        return false;
-    }
-    update_runtime_hold(bind, pressed);
-    false
+    process_keyboard_transition(&bind, pressed);
 }
 
 fn is_controller_keyboard_bind(bind: &str) -> bool {
@@ -484,7 +280,7 @@ fn controller_keyboard_payload(bind: &str, pressed: bool) -> Option<String> {
 
 /// Keyboard state is not visible to the ESP32 through the mouse HID report.
 /// Only forward keys that are actually assigned to controller actions. The
-/// low-level hook must never perform HID I/O: it appends transitions to a
+/// raw-input callback must never perform HID I/O: it appends transitions to a
 /// FIFO queue while the worker owns the bus mutex. Press and release must not
 /// be coalesced because the controller treats some bindings as edge-triggered.
 fn forward_keyboard_binding(bind: &str, pressed: bool) {
@@ -499,7 +295,7 @@ fn forward_keyboard_binding(bind: &str, pressed: bool) {
     }
 }
 
-/// Low-level keyboard hooks repeat `WM_KEYDOWN` while a key is held.  The
+/// RAWINPUT can report repeated make codes while a key is held. The
 /// controller consumes transitions, not repeats, so only forward an actual
 /// edge and always allow the matching release edge through.
 fn keyboard_binding_transition(bind: &str, pressed: bool) -> bool {
@@ -513,91 +309,44 @@ fn keyboard_binding_transition(bind: &str, pressed: bool) -> bool {
     }
 }
 
-unsafe extern "system" fn keystroke_callback(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
+/// Convert a RAWKEYBOARD virtual-key/flags pair to one logical transition.
+/// RAWINPUT delivers repeats as additional make codes; the shared edge map
+/// below removes those repeats before any controller packet is queued.
+fn raw_keyboard_transition(vkey: u16, flags: u16) -> Option<(String, bool)> {
+    let bind = bind_from_virtual_key(vkey as u32)?;
+    let pressed = (flags & RI_KEY_BREAK as u16) == 0;
+    Some((bind, pressed))
+}
+
+fn process_keyboard_transition(bind: &str, pressed: bool) {
+    if pressed && complete_bind_capture(bind) {
+        // The capture consumes this edge for binding selection; the physical
+        // key remains untouched because RAWINPUT is observational.
+        return;
+    }
+    forward_keyboard_binding(bind, pressed);
+    if toggle_macro_execution(bind, pressed) || !MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    update_runtime_hold(bind, pressed);
+}
+
+/// The low-level hook is deliberately not an input dispatcher.  It exists
+/// only to prevent Windows' Caps Lock toggle when that key is assigned to a
+/// controller action; RAWINPUT remains the sole source of controller edges.
+unsafe extern "system" fn keyboard_suppression_callback(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     if n_code >= 0 {
         let k_struct = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
-        let vk_val = k_struct.vkCode;
         let event_type = w_param.0 as u32;
-
-        if let Some(bind) = bind_from_virtual_key(vk_val) {
-            let pressed = event_type == WM_KEYDOWN || event_type == WM_SYSKEYDOWN;
-            let released = event_type == WM_KEYUP || event_type == WM_SYSKEYUP;
-            if pressed && complete_bind_capture(&bind) {
-                // Capture is complete, but do not swallow the Windows input
-                // message. The bound action is deliberately skipped here;
-                // it becomes available on the following physical press.
-                return CallNextHookEx(None, n_code, w_param, l_param);
-            }
-            if pressed || released {
-                forward_keyboard_binding(&bind, pressed);
-            }
-            if toggle_macro_execution(&bind, pressed) {
-                return CallNextHookEx(None, n_code, w_param, l_param);
-            }
-            if !MACRO_EXECUTION_ENABLED.load(Ordering::Relaxed) {
-                return CallNextHookEx(None, n_code, w_param, l_param);
-            }
-            if pressed || released {
-                update_runtime_hold(&bind, pressed);
-            }
+        let keyboard_edge = matches!(event_type, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP);
+        if keyboard_edge
+            && k_struct.vkCode == 0x14
+            && is_controller_keyboard_bind("Caps Lock")
+        {
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, n_code, w_param, l_param)
-}
-
-fn raw_mouse_button_transitions(previous: u32, current: u32) -> Vec<(String, bool)> {
-    let pressed = current & !previous;
-    let released = previous & !current;
-    let mut transitions = Vec::new();
-
-    // Windows' low-level mouse hook exposes only XBUTTON1 and XBUTTON2.
-    // Raw Input exposes the remaining state bits as Mouse 6 through Mouse 32.
-    for button_index in 5..32 {
-        let mask = 1_u32 << button_index;
-        let label = format!("Mouse {}", button_index + 1);
-        if pressed & mask != 0 {
-            transitions.push((label.clone(), true));
-        }
-        if released & mask != 0 {
-            transitions.push((label, false));
-        }
-    }
-
-    transitions
-}
-
-fn hid_button_label(usage_page: u16, usage: u16) -> Option<String> {
-    if usage == 0 {
-        return None;
-    }
-    if usage_page == 0x09 {
-        return Some(match usage {
-            1 => "Mouse Left".to_string(),
-            2 => "Mouse Right".to_string(),
-            3 => "Mouse Middle".to_string(),
-            4..=5 => format!("Mouse {usage}"),
-            _ => format!("Mouse {usage}"),
-        });
-    }
-    Some(format!("Mouse HID {usage_page:04X}:{usage:04X}"))
-}
-
-fn hid_button_transitions(
-    previous: &BTreeSet<String>,
-    current: BTreeSet<String>,
-) -> Vec<(String, bool)> {
-    let mut transitions = current
-        .difference(previous)
-        .cloned()
-        .map(|bind| (bind, true))
-        .collect::<Vec<_>>();
-    transitions.extend(
-        previous
-            .difference(&current)
-            .cloned()
-            .map(|bind| (bind, false)),
-    );
-    transitions
 }
 
 fn complete_bind_capture(bind: &str) -> bool {
@@ -687,13 +436,9 @@ mod tests {
 
     use crate::app_state::ControlSettings;
     use crate::port_bus::BusInterface;
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{KBDLLHOOKSTRUCT, WM_KEYDOWN};
-
     use super::{
-        bind_from_virtual_key, hid_button_label, hid_button_transitions, keystroke_callback,
-        keyboard_binding_transition, raw_mouse_button_transitions, controller_keyboard_payload,
-        EventDispatcher, KeyboardForwarder,
+        bind_from_virtual_key, keyboard_binding_transition, controller_keyboard_payload,
+        process_keyboard_transition, raw_keyboard_transition, EventDispatcher, KeyboardForwarder,
     };
 
     static GLOBAL_INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -718,20 +463,7 @@ mod tests {
         let _guard = GLOBAL_INPUT_TEST_LOCK.lock().expect("test lock is available");
         let _ = EventDispatcher::take_captured_bind();
         EventDispatcher::begin_bind_capture();
-        let mut event = KBDLLHOOKSTRUCT {
-            vkCode: 0x74, // F5
-            ..Default::default()
-        };
-
-        let hook_result = unsafe {
-            keystroke_callback(
-                0,
-                WPARAM(WM_KEYDOWN as usize),
-                LPARAM((&mut event as *mut KBDLLHOOKSTRUCT).cast::<()>() as isize),
-            )
-        };
-
-        assert_eq!(hook_result.0, 0, "capturing a bind must not swallow the input message");
+        process_keyboard_transition("F5", true);
         assert_eq!(EventDispatcher::take_captured_bind(), Some("F5".to_string()));
     }
 
@@ -740,20 +472,7 @@ mod tests {
         let _guard = GLOBAL_INPUT_TEST_LOCK.lock().expect("test lock is available");
         let _ = EventDispatcher::take_captured_bind();
         EventDispatcher::begin_bind_capture();
-        let mut event = KBDLLHOOKSTRUCT {
-            vkCode: 0x1b, // Escape
-            ..Default::default()
-        };
-
-        let hook_result = unsafe {
-            keystroke_callback(
-                0,
-                WPARAM(WM_KEYDOWN as usize),
-                LPARAM((&mut event as *mut KBDLLHOOKSTRUCT).cast::<()>() as isize),
-            )
-        };
-
-        assert_eq!(hook_result.0, 0);
+        process_keyboard_transition("Escape", true);
         assert_eq!(EventDispatcher::take_captured_bind(), Some("__clear__".to_string()));
     }
 
@@ -765,21 +484,21 @@ mod tests {
         EventDispatcher::synchronize_runtime_controls(&controls);
         EventDispatcher::set_macro_execution_enabled(true);
 
-        let mut event = KBDLLHOOKSTRUCT {
-            vkCode: 0x75, // F6
-            ..Default::default()
-        };
-        let hook_result = unsafe {
-            keystroke_callback(
-                0,
-                WPARAM(WM_KEYDOWN as usize),
-                LPARAM((&mut event as *mut KBDLLHOOKSTRUCT).cast::<()>() as isize),
-            )
-        };
-
-        assert_eq!(hook_result.0, 0, "a macro-toggle bind must never block normal keyboard input");
+        process_keyboard_transition("F6", true);
         assert!(EventDispatcher::macro_execution_enabled(), "pause state is updated from the controller T snapshot");
         EventDispatcher::set_macro_execution_enabled(true);
+    }
+
+    #[test]
+    fn raw_keyboard_edges_map_capslock_to_controller_transition() {
+        assert_eq!(
+            raw_keyboard_transition(0x14, 0),
+            Some(("Caps Lock".to_string(), true)),
+        );
+        assert_eq!(
+            raw_keyboard_transition(0x14, 1),
+            Some(("Caps Lock".to_string(), false)),
+        );
     }
 
     #[test]
@@ -822,32 +541,6 @@ mod tests {
         assert!(!keyboard_binding_transition(bind, true));
         assert!(keyboard_binding_transition(bind, false));
         assert!(!keyboard_binding_transition(bind, false));
-    }
-
-    #[test]
-    fn raw_mouse_state_exposes_buttons_six_and_higher() {
-        assert_eq!(
-            raw_mouse_button_transitions(0, 1 << 5),
-            vec![("Mouse 6".to_string(), true)]
-        );
-        assert_eq!(
-            raw_mouse_button_transitions(1 << 5, (1 << 5) | (1 << 7)),
-            vec![("Mouse 8".to_string(), true)]
-        );
-        assert_eq!(
-            raw_mouse_button_transitions(1 << 7, 0),
-            vec![("Mouse 8".to_string(), false)]
-        );
-    }
-
-    #[test]
-    fn hid_reports_support_standard_and_vendor_mouse_buttons() {
-        assert_eq!(hid_button_label(0x09, 6), Some("Mouse 6".to_string()));
-        assert_eq!(hid_button_label(0xff00, 0x0012), Some("Mouse HID FF00:0012".to_string()));
-        assert_eq!(
-            hid_button_transitions(&Default::default(), ["Mouse HID FF00:0012".to_string()].into()),
-            vec![("Mouse HID FF00:0012".to_string(), true)]
-        );
     }
 
 }

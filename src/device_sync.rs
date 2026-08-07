@@ -96,21 +96,39 @@ pub fn choose_connection_action(capabilities: DeviceCapabilities) -> ConnectionA
     }
 }
 
-fn synchronize_controller_profile_firmware(interface: &mut crate::port_bus::BusInterface) -> Result<Vec<u8>, String> {
+fn synchronize_controller_profile_firmware_with_progress<F: FnMut(usize, usize)>(
+    interface: &mut crate::port_bus::BusInterface,
+    mut progress: F,
+) -> Result<Vec<u8>, String> {
     let bundled = controller_profile_firmware(None)?;
-    match interface.load_profile_firmware()? {
+    match interface.load_profile_firmware_with_progress(|completed, total| progress(completed, total))? {
         Some(bytes) if profile_package_has_complete_profiles(&bytes) => Ok(bytes),
         Some(_) => {
             // Replace legacy incomplete packages with the complete 17-profile
             // checked-in PMFW package owned by the ESP32.
-            interface.save_profile_firmware(&bundled)?;
+            interface.save_profile_firmware_with_progress(&bundled, |completed, total| progress(completed, total))?;
             Ok(bundled)
         }
         None => {
-            interface.save_profile_firmware(&bundled)?;
+            interface.save_profile_firmware_with_progress(&bundled, |completed, total| progress(completed, total))?;
             Ok(bundled)
         }
     }
+}
+
+fn synchronize_controller_profile_firmware(interface: &mut crate::port_bus::BusInterface) -> Result<Vec<u8>, String> {
+    synchronize_controller_profile_firmware_with_progress(interface, |_, _| {})
+}
+
+/// Restore the complete Rust catalog while preserving the controller as the
+/// runtime authority. Missing or legacy-incomplete controller packages are
+/// replaced with the checked-in package; transport errors are still returned
+/// to the caller instead of being hidden by a local fallback.
+pub(crate) fn restore_controller_profile_firmware_with_progress<F: FnMut(usize, usize)>(
+    interface: &mut crate::port_bus::BusInterface,
+    progress: F,
+) -> Result<Vec<u8>, String> {
+    synchronize_controller_profile_firmware_with_progress(interface, progress)
 }
 
 fn profile_package_has_complete_profiles(bytes: &[u8]) -> bool {
@@ -409,6 +427,24 @@ impl DeviceSyncController {
         } else {
             "DEVICE STATE · CONNECT TO SAVE HOT SETTINGS".to_string()
         };
+    }
+
+    /// Queue one profile selection together with the complete module state
+    /// for that profile. The controller changes the active profile index
+    /// immediately, so the corresponding weapon options must travel in the
+    /// same coalesced hot-update batch instead of waiting for another profile
+    /// switch or archive restore.
+    pub fn queue_profile_activation(
+        &mut self,
+        context: ProtocolContext,
+        state: &SavedControlState,
+        profile: &str,
+        connected: bool,
+    ) {
+        self.queue_hot_parameter_for_key(context, "active_weapon", profile, connected);
+        for (key, value) in hot_parameters_for_weapon(state, profile) {
+            self.queue_hot_parameter_for_key(context, key, value, connected);
+        }
     }
 
     pub fn seed_hot_parameters(&mut self, parameters: &std::collections::BTreeMap<String, String>) {
@@ -1236,6 +1272,15 @@ mod tests {
     }
 
     #[test]
+    fn context_firmware_fallback_exposes_the_complete_profile_catalog() {
+        let bytes = super::bundled_profile_firmware();
+        let firmware = crate::profile_firmware::ProfileFirmware::parse(&bytes)
+            .expect("bundled context fallback must be valid PMFW");
+        assert_eq!(firmware.profiles.len(), 17);
+        assert!(firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"));
+    }
+
+    #[test]
     fn queued_profile_activation_blocks_archive_sync_until_it_is_confirmed() {
         let mut controller = super::DeviceSyncController::new();
         controller.mark_changed(true);
@@ -1570,6 +1615,25 @@ mod scoped_hot_parameter_tests {
             .expect("gas is a supported hot field");
         assert_eq!(change, ("w_SAR_gas".to_string(), "1".to_string()));
     }
+
+    #[test]
+    fn profile_activation_queues_active_profile_and_its_module_state() {
+        let mut controller = super::DeviceSyncController::new();
+        let mut state = SavedControlState::default();
+        state.weapons.insert("SAR".to_string(), WeaponSettings {
+            gas: true,
+            auto_clicker: true,
+            hipfire_multiplier: 1.25,
+            ..WeaponSettings::default()
+        });
+
+        controller.queue_profile_activation(ProtocolContext::Primary, &state, "SAR", true);
+        let queued = controller.pending_hot_parameters();
+        assert_eq!(queued.first().map(|change| change.key.as_str()), Some("active_weapon"));
+        assert!(queued.iter().any(|change| change.key == "w_SAR_gas" && change.value == "1"));
+        assert!(queued.iter().any(|change| change.key == "w_SAR_clicker" && change.value == "1"));
+        assert!(queued.iter().any(|change| change.key == "w_SAR_hipfire" && change.value == "1.25"));
+    }
 }
 
 fn controller_profile_firmware(current: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
@@ -1579,4 +1643,12 @@ fn controller_profile_firmware(current: Option<Vec<u8>>) -> Result<Vec<u8>, Stri
     ProfileFirmware::parse(DEFAULT_PROFILE_FIRMWARE)
         .map_err(|error| format!("Bundled PMFW package is invalid: {error}"))?;
     Ok(DEFAULT_PROFILE_FIRMWARE.to_vec())
+}
+
+/// Return the checked-in Rust catalog for a context restore when the
+/// controller has no usable PMFW archive. This is compile-time data, not a
+/// desktop-side settings store; the controller remains the runtime authority
+/// after the package is restored.
+pub(crate) fn bundled_profile_firmware() -> Vec<u8> {
+    controller_profile_firmware(None).expect("checked-in PMFW must remain valid")
 }

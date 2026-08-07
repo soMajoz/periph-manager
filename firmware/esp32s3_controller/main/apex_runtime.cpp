@@ -27,7 +27,12 @@ struct ApexState {
     uint8_t previous_buttons = 0;
     uint8_t phase = PHASE_IDLE;
     uint8_t phase_step = 0;
-    bool jitter = false;
+    // The persisted field (master) controls whether jitter is allowed at all.
+    // The runtime flag is toggled by the configured CapsLock edge.  Keeping
+    // these separate prevents a disabled feature from being re-enabled by a
+    // stale key event and lets the controller report the actual live state.
+    bool jitter_enabled = false;
+    bool jitter_active = false;
     bool e_action_enabled = true;
     bool armor_enabled = true;
     bool sequence_enabled = true;
@@ -152,7 +157,10 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
     if (value == nullptr) return false;
     switch (field_id) {
         case 6: state.e_action_enabled = parse_bool_value(value, state.e_action_enabled); break;
-        case 7: state.jitter = parse_bool_value(value, state.jitter); break;
+        case 7:
+            state.jitter_enabled = parse_bool_value(value, state.jitter_enabled);
+            state.jitter_active = state.jitter_enabled;
+            break;
         case 8: state.armor_enabled = parse_bool_value(value, state.armor_enabled); break;
         case 9: state.sequence_enabled = parse_bool_value(value, state.sequence_enabled); break;
         case 10: state.superglide_enabled = parse_bool_value(value, state.superglide_enabled); break;
@@ -194,7 +202,7 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_
     } else {
         state.stationary_reports = 0;
     }
-    if (state.jitter && state.lmb && state.rmb) {
+    if (state.jitter_enabled && state.jitter_active && state.lmb && state.rmb) {
         const int16_t overlay = (state.stationary_reports & 1u) == 0 ? 1 : -1;
         state.pending_x = static_cast<int16_t>(state.pending_x + overlay);
         state.pending_y = static_cast<int16_t>(state.pending_y - overlay);
@@ -218,7 +226,14 @@ void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed)
     switch (bind_id) {
         case 1: if (pressed && state.e_action_enabled) begin_phase(PHASE_E); break;
         case 2: if (pressed && state.sequence_enabled) begin_phase(PHASE_SEQUENCE); break;
-        case 3: if (pressed) { state.jitter = !state.jitter; mark_changed(); } break;
+        case 3:
+            // CapsLock is a runtime toggle, never a second master enable.
+            // Press edges only; key-up must not toggle or clear mouse state.
+            if (pressed && state.jitter_enabled) {
+                state.jitter_active = !state.jitter_active;
+                mark_changed();
+            }
+            break;
         case 4: if (pressed && state.armor_enabled) { state.armor_armed = true; mark_changed(); } break;
         case 5: state.shift = pressed; break;
         case 6:
@@ -234,7 +249,7 @@ void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed)
         case 8: state.w = pressed; break;
         default: break;
     }
-    if (!pressed && bind_id <= 4) clear_keyboard_report();
+    if (!pressed && (bind_id == 1 || bind_id == 2)) clear_keyboard_report();
     mark_changed();
 }
 
@@ -266,7 +281,7 @@ bool apex_runtime_take_runtime_change(ApexRuntimeSnapshot *snapshot)
 {
     if (snapshot == nullptr || !state.changed) return false;
     snapshot->phase = state.phase;
-    snapshot->jitter_active = state.jitter;
+    snapshot->jitter_active = state.jitter_enabled && state.jitter_active;
     snapshot->armor_armed = state.armor_armed;
     snapshot->lmb = state.lmb;
     snapshot->rmb = state.rmb;

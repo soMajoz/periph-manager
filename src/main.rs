@@ -130,6 +130,10 @@ fn main() -> Result<(), eframe::Error> {
                 preset_status: String::new(),
                 pending_preset_delete: None,
                 profile_engine,
+                // The catalog is immutable compile-time data; runtime
+                // values remain controller-owned. Seeding this cache avoids
+                // a full PMFW HID transfer on the first Apex -> Rust switch.
+                rust_profile_firmware_cache: Some(device_sync::bundled_profile_firmware()),
                 selected_profile,
                 pending_profile_selection: None,
                 profile_status,
@@ -223,6 +227,10 @@ struct TelebotDashboard {
     preset_status: String,
     pending_preset_delete: Option<String>,
     profile_engine: ProfileEngine,
+    /// In-memory copy of the controller-owned Rust PMFW package. It avoids
+    /// re-reading the full package on every Apex/Rust context switch while
+    /// keeping disk storage out of the desktop application.
+    rust_profile_firmware_cache: Option<Vec<u8>>,
     selected_profile: String,
     /// The most recent UI profile command awaiting the controller's event
     /// acknowledgement.  Older runtime snapshots must not roll it back.
@@ -292,9 +300,30 @@ struct ContextReadyPayload {
     hot_parameters: BTreeMap<String, String>,
 }
 
+fn rust_context_firmware_or_bundled(firmware: Option<Vec<u8>>) -> Vec<u8> {
+    let complete = firmware.as_deref().and_then(|bytes| {
+        let parsed = profile_firmware::ProfileFirmware::parse(bytes).ok()?;
+        (parsed.profiles.len() >= 17 && parsed.profiles.iter().any(|profile| profile.id == "T1_SMG"))
+            .then_some(bytes)
+    });
+    complete
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(device_sync::bundled_profile_firmware)
+}
+
+fn cached_rust_profile_firmware(cached: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    cached.filter(|bytes| {
+        profile_firmware::ProfileFirmware::parse(bytes)
+            .map(|firmware| firmware.profiles.len() >= 17 && firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"))
+            .unwrap_or(false)
+    })
+}
+
 #[cfg(test)]
 mod context_payload_tests {
-    use super::ContextReadyPayload;
+    use super::{cached_rust_profile_firmware, rust_context_firmware_or_bundled, ContextReadyPayload};
+    use crate::profile_firmware::ProfileFirmware;
+    use crate::device_sync;
     use std::collections::BTreeMap;
 
     #[test]
@@ -305,6 +334,20 @@ mod context_payload_tests {
         };
         assert_eq!(payload.firmware.as_deref(), Some(&[1, 2, 3][..]));
         assert_eq!(payload.hot_parameters.get("c0.f04").map(String::as_str), Some("Left Ctrl"));
+    }
+
+    #[test]
+    fn rust_context_without_controller_firmware_uses_complete_bundled_catalog() {
+        let bytes = rust_context_firmware_or_bundled(None);
+        let firmware = ProfileFirmware::parse(&bytes).expect("bundled context catalog must parse");
+        assert_eq!(firmware.profiles.len(), 17);
+        assert!(firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"));
+    }
+
+    #[test]
+    fn valid_rust_firmware_cache_can_be_reused_for_context_switch() {
+        let bytes = device_sync::bundled_profile_firmware();
+        assert!(cached_rust_profile_firmware(Some(bytes)).is_some());
     }
 }
 
@@ -395,7 +438,10 @@ impl eframe::App for TelebotDashboard {
 
 impl TelebotDashboard {
     fn render_navigation(&mut self, ui: &mut egui::Ui) {
-        ui.columns(6, |columns| {
+        let gap = ui.spacing().item_spacing.x;
+        let slot_width = ((ui.available_width() - gap * 5.0).max(0.0)) / 6.0;
+        ui.horizontal(|row| {
+            row.spacing_mut().item_spacing.x = gap;
             for (index, (page, label)) in [
                 (DashboardPage::Control, "RUST"),
                 (DashboardPage::MacroPacks, "METHOD PACKS"),
@@ -406,14 +452,13 @@ impl TelebotDashboard {
             ].into_iter().enumerate() {
                 if index == 0 {
                     let selected = self.page == DashboardPage::Control;
-                    let cell_width = columns[index].available_width();
-                    columns[index].allocate_ui_with_layout(
-                        Vec2::new(cell_width, 28.0),
+                    row.allocate_ui_with_layout(
+                        Vec2::new(slot_width, 28.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let arrow_width = 28.0;
-                            let body_width = (cell_width - arrow_width).max(44.0);
+                            let body_width = (slot_width - arrow_width).max(44.0);
                             let fill = if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE };
                             let body = ui.add_sized(
                                 [body_width, 28.0],
@@ -434,26 +479,39 @@ impl TelebotDashboard {
                                 let arrow_response = ui.allocate_ui_with_layout(
                                     Vec2::new(arrow_width, 28.0),
                                     egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                    |ui| ui.menu_button(
-                                        RichText::new("▼").size(10.0).strong().color(if selected { TEXT } else { MUTED }),
-                                        |ui| {
-                                            ui.set_min_width(92.0);
-                                            for game in supported_games() {
-                                                if ui
-                                                    .selectable_label(self.active_game == *game, game.as_wire())
-                                                    .clicked()
-                                                {
-                                                    self.page = DashboardPage::Control;
-                                                    if self.active_game != *game {
-                                                        self.request_context_change(ContextRequest::Game(*game));
+                                    |ui| {
+                                        ui.scope(|ui| {
+                                            let style = ui.style_mut();
+                                            style.spacing.button_padding = Vec2::ZERO;
+                                            let rounding = Rounding { nw: 0.0, sw: 0.0, ne: 5.0, se: 5.0 };
+                                            style.visuals.widgets.inactive.bg_fill = fill;
+                                            style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+                                            style.visuals.widgets.inactive.rounding = rounding;
+                                            style.visuals.widgets.hovered.bg_fill = if selected { Color32::from_rgb(32, 74, 133) } else { SURFACE_RAISED };
+                                            style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+                                            style.visuals.widgets.hovered.rounding = rounding;
+                                            ui.menu_button(
+                                                RichText::new("\u{25BE}").size(11.0).strong().color(if selected { TEXT } else { MUTED }),
+                                                |ui| {
+                                                    ui.set_min_width(92.0);
+                                                    for game in supported_games() {
+                                                        if ui
+                                                            .selectable_label(self.active_game == *game, game.as_wire())
+                                                            .clicked()
+                                                        {
+                                                            self.page = DashboardPage::Control;
+                                                            if self.active_game != *game {
+                                                                self.request_context_change(ContextRequest::Game(*game));
+                                                            }
+                                                            ui.close_menu();
+                                                        }
                                                     }
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        },
-                                    ).response,
+                                                },
+                                            ).response
+                                        })
+                                    },
                                 ).inner;
-                                arrow_response.on_hover_text("Choose the active controller context");
+                                arrow_response.inner.on_hover_text("Choose the active controller context");
                             });
                         },
                     );
@@ -462,8 +520,8 @@ impl TelebotDashboard {
                 let selected = self.page == page;
                 let button = egui::Button::new(RichText::new(label).size(10.0).strong().color(if selected { TEXT } else { MUTED }))
                     .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
-                    .min_size(Vec2::new(columns[index].available_width(), 28.0));
-                if columns[index].add(button).clicked() { self.page = page; }
+                    .min_size(Vec2::new(slot_width, 28.0));
+                if row.add(button).clicked() { self.page = page; }
             }
         });
     }
@@ -473,24 +531,27 @@ impl TelebotDashboard {
             self.render_apex_page(ui);
             return;
         }
-        ui.columns(2, |columns| {
-            render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), self);
-            render_panel_card(&mut columns[1], "BASE SETTINGS", "Global sensitivity values for the active PMFW profile.", 184.0, |ui, this| this.render_macro_settings(ui), self);
-        });
+        render_two_column_row(ui, false,
+            |ui, this| render_panel_card(ui, "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), this),
+            |ui, this| render_panel_card(ui, "BASE SETTINGS", "Global sensitivity values for the active PMFW profile.", 184.0, |ui, this| this.render_macro_settings(ui), this),
+            self,
+        );
         ui.add_space(8.0);
         render_panel_card(ui, "PROFILE LIBRARY", "Choose the active controller profile.", 156.0, |ui, this| this.render_profiles(ui), self);
         ui.add_space(8.0);
-        ui.columns(2, |columns| {
-            render_fill_panel_card(&mut columns[0], "ACTIVE PROFILE MODULES", "Modules are saved independently for each weapon.", 156.0, |ui, this| this.render_weapon_modules(ui), self);
-            render_fill_panel_card(&mut columns[1], "ACTIVE CONTROLS", "Global behavior and input bindings.", 156.0, |ui, this| this.render_controls(ui), self);
-        });
+        render_two_column_row(ui, true,
+            |ui, this| render_fill_panel_card(ui, "ACTIVE PROFILE MODULES", "Modules are saved independently for each weapon.", 156.0, |ui, this| this.render_weapon_modules(ui), this),
+            |ui, this| render_fill_panel_card(ui, "ACTIVE CONTROLS", "Global behavior and input bindings.", 156.0, |ui, this| this.render_controls(ui), this),
+            self,
+        );
     }
 
     fn render_apex_page(&mut self, ui: &mut egui::Ui) {
-        ui.columns(2, |columns| {
-            render_panel_card(&mut columns[0], "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), self);
-            render_panel_card(&mut columns[1], "APEX LIVE STATE", "The controller owns action state and reports transitions here.", 184.0, |ui, this| this.render_apex_live_state(ui), self);
-        });
+        render_two_column_row(ui, false,
+            |ui, this| render_panel_card(ui, "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), this),
+            |ui, this| render_panel_card(ui, "APEX LIVE STATE", "The controller owns action state and reports transitions here.", 184.0, |ui, this| this.render_apex_live_state(ui), this),
+            self,
+        );
         ui.add_space(8.0);
         render_fill_panel_card(ui, "APEX ACTIONS", "Context-specific actions and bindings stored on the controller.", 0.0, |ui, this| this.render_apex_actions(ui), self);
     }
@@ -829,11 +890,12 @@ impl TelebotDashboard {
                         if this.connected {
                             this.bus.lock().save_profile_firmware(&bytes)?;
                         }
-                        Ok((engine, bytes.len()))
+                        Ok((engine, bytes))
                     }) {
                         Ok((engine, bytes)) => {
+                            this.rust_profile_firmware_cache = Some(bytes.clone());
                             this.install_profile_engine(engine);
-                            this.profile_status = format!("Validated and uploaded PMFW ({bytes} bytes).");
+                            this.profile_status = format!("Validated and uploaded PMFW ({} bytes).", bytes.len());
                         }
                         Err(error) => this.profile_status = format!("PMFW import failed: {error}"),
                     }
@@ -1678,15 +1740,14 @@ impl TelebotDashboard {
         self.pending_profile_selection = Some(self.selected_profile.clone());
         self.active_modules_scroll_offset = 0.0;
         self.saved_control.selected_weapon = Some(self.selected_profile.clone());
-        // A profile click is a single controller mutation.  Do not enqueue
-        // the complete Rust parameter table here: that used to create a
-        // burst of writes, stall mouse input, and let an old runtime snapshot
-        // win over the newly selected profile.  The controller applies the
-        // coalesced active_weapon command and confirms it with a runtime event.
-        self.device_sync.queue_hot_parameter_for_key(
+        // A profile click is one coalesced controller update: select the
+        // profile and immediately apply its weapon-specific module state.
+        // Sending only active_weapon leaves the ESP32 using stale/default
+        // options until another restore or profile switch.
+        self.device_sync.queue_profile_activation(
             if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
-            "active_weapon",
-            self.selected_profile.clone(),
+            &self.saved_control,
+            &self.selected_profile,
             self.connected,
         );
         self.console_log.push(ConsoleSource::Profile, ConsoleKind::Info, format!("profile selected: {weapon}"));
@@ -1775,6 +1836,7 @@ impl TelebotDashboard {
             self.pending_profile_selection = None;
             self.pending_context_request = None;
             self.context_receiver = None;
+            self.rust_profile_firmware_cache = Some(device_sync::bundled_profile_firmware());
             self.install_profile_engine(ProfileEngine::new());
             self.disconnect_requested = true;
             self.log_status = "Device link disconnected; releasing the controller handle…".to_string();
@@ -1812,6 +1874,7 @@ impl TelebotDashboard {
         }
         let bus = self.bus.clone();
         let context_progress = self.context_progress.clone();
+        let cached_rust_firmware = cached_rust_profile_firmware(self.rust_profile_firmware_cache.clone());
         *context_progress.lock() = SyncProgress::phase(SyncStage::Checking, "Switching controller context");
         let (sender, receiver) = mpsc::channel();
         self.pending_context_request = Some(request);
@@ -1828,11 +1891,20 @@ impl TelebotDashboard {
                                 *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 2);
                                 let firmware = if game == GameId::Apex {
                                     None
+                                } else if let Some(cached) = cached_rust_firmware.clone() {
+                                    // PMFW is immutable during a context
+                                    // switch and already came from the
+                                    // controller. Reuse the in-memory copy
+                                    // instead of replaying the full archive
+                                    // over HID and blocking input.
+                                    *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 2, 2);
+                                    Some(cached)
                                 } else {
                                     let progress = context_progress.clone();
-                                    interface.load_profile_firmware_with_progress(move |completed, total| {
+                                    let restored = device_sync::restore_controller_profile_firmware_with_progress(&mut interface, move |completed, total| {
                                         *progress.lock() = SyncProgress::transfer(SyncStage::Restoring, total.saturating_add(completed), total.saturating_mul(2).max(1));
-                                    })?
+                                    })?;
+                                    Some(restored)
                                 };
                                 *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 2, 2);
                                 Ok(ContextReadyPayload { firmware, hot_parameters })
@@ -1929,7 +2001,9 @@ impl TelebotDashboard {
                     }
                     self.synchronize_apex_bindings();
                     self.profile_status = "APEX action context selected; Rust PMFW is inactive.".to_string();
-                } else if let Some(bytes) = payload.firmware {
+                } else {
+                    let bytes = rust_context_firmware_or_bundled(payload.firmware);
+                    self.rust_profile_firmware_cache = Some(bytes.clone());
                     match ProfileEngine::from_bytes(&bytes) {
                         Ok(engine) => {
                             self.install_profile_engine(engine);
@@ -1940,14 +2014,6 @@ impl TelebotDashboard {
                         }
                         Err(error) => self.profile_status = format!("{} PMFW package rejected: {error}", game.as_wire()),
                     }
-                } else {
-                    self.profile_engine = ProfileEngine::new();
-                    self.selected_profile.clear();
-                    self.saved_control.selected_weapon = None;
-                    for (key, value) in payload.hot_parameters {
-                        self.apply_controller_parameter(&key, &value);
-                    }
-                    self.profile_status = format!("{} has no PMFW package on the controller.", game.as_wire());
                 }
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info, format!("active game synchronized: {}", game.as_wire()));
                 *self.context_progress.lock() = SyncProgress::idle();
@@ -2019,6 +2085,7 @@ impl TelebotDashboard {
                 DeviceSyncResult::Restored { restored, firmware } => {
                     self.apply_device_restore(restored);
                     if let Some(bytes) = firmware {
+                        self.rust_profile_firmware_cache = Some(bytes.clone());
                         match ProfileEngine::from_bytes(&bytes) {
                             Ok(engine) => {
                                 self.install_profile_engine(engine);
@@ -2030,6 +2097,7 @@ impl TelebotDashboard {
                 }
                 DeviceSyncResult::Uploaded { firmware, .. } => {
                     if let Some(bytes) = firmware {
+                        self.rust_profile_firmware_cache = Some(bytes.clone());
                         match ProfileEngine::from_bytes(&bytes) {
                             Ok(engine) => {
                                 self.install_profile_engine(engine);
@@ -2090,6 +2158,14 @@ impl TelebotDashboard {
                 self.selected_profile = status.active_profile.clone();
                 self.active_modules_scroll_offset = 0.0;
                 self.saved_control.selected_weapon = Some(status.active_profile.clone());
+                if self.active_game == GameId::Rust && self.connected {
+                    self.device_sync.queue_profile_activation(
+                        ProtocolContext::Primary,
+                        &self.saved_control,
+                        &status.active_profile,
+                        true,
+                    );
+                }
             }
         }
         self.runtime_status = Some(status);
@@ -2900,6 +2976,19 @@ impl TelebotDashboard {
                         self.pending_profile_selection = None;
                     }
                     self.active_modules_scroll_offset = 0.0;
+                    // A physical profile bind or wheel event can select a
+                    // profile without passing through `select_profile`.
+                    // Mirror that same controller-owned transition by
+                    // applying the saved module state for the newly active
+                    // profile; the hot shadow coalesces UI acknowledgements.
+                    if self.active_game == GameId::Rust && self.connected {
+                        self.device_sync.queue_profile_activation(
+                            ProtocolContext::Primary,
+                            &self.saved_control,
+                            value,
+                            true,
+                        );
+                    }
                     changed = true;
                 }
                 Some(())
@@ -2975,6 +3064,7 @@ mod runtime_status_tests {
             preset_status: String::new(),
             pending_preset_delete: None,
             profile_engine,
+            rust_profile_firmware_cache: Some(device_sync::bundled_profile_firmware()),
             selected_profile,
             pending_profile_selection: None,
             profile_status: String::new(),
@@ -3188,6 +3278,38 @@ where
     F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
 {
     render_panel_card_impl(ui, title, description, min_content_height, false, content, app);
+}
+
+/// Render two cards inside the exact width of their parent. `Ui::columns`
+/// adds item spacing after each column, which makes the final card overflow
+/// the centered shell by one gap. Allocating the gap-aware widths explicitly
+/// keeps the header, profile library, and lower cards on the same edges.
+fn render_two_column_row<L, R>(
+    ui: &mut egui::Ui,
+    fill_height: bool,
+    left: L,
+    right: R,
+    app: &mut TelebotDashboard,
+)
+where
+    L: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+    R: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+{
+    let gap = ui.spacing().item_spacing.x;
+    let column_width = ((ui.available_width() - gap).max(0.0)) / 2.0;
+    let row_height = if fill_height { ui.available_height().max(0.0) } else { 0.0 };
+    ui.horizontal(|row| {
+        row.allocate_ui_with_layout(
+            Vec2::new(column_width, row_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |column| left(column, app),
+        );
+        row.allocate_ui_with_layout(
+            Vec2::new(column_width, row_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |column| right(column, app),
+        );
+    });
 }
 
 fn render_fill_panel_card<F>(ui: &mut egui::Ui, title: &str, description: &str, min_content_height: f32, content: F, app: &mut TelebotDashboard)
