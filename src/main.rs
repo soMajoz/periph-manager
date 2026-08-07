@@ -113,6 +113,7 @@ fn main() -> Result<(), eframe::Error> {
                 saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
             );
             EventDispatcher::synchronize_runtime_controls(&saved_control.control);
+            EventDispatcher::set_protocol_context(ProtocolContext::Primary);
             Ok(Box::new(TelebotDashboard {
                 state,
                 bus,
@@ -512,6 +513,7 @@ impl TelebotDashboard {
         if !changed.is_empty() {
             settings.sanitize();
             self.apex_settings = settings;
+            self.synchronize_apex_bindings();
             for (field_id, value) in changed {
                 self.request_apex_parameter(field_id, value);
             }
@@ -1294,6 +1296,7 @@ impl TelebotDashboard {
                 if let Some(target) = target {
                     *target = bind.clone();
                     self.apex_settings.sanitize();
+                    self.synchronize_apex_bindings();
                     self.request_apex_parameter(field_id, bind.clone());
                     self.binding_message = format!("{field_id}: {bind}");
                 }
@@ -1552,6 +1555,23 @@ impl TelebotDashboard {
         );
     }
 
+    fn synchronize_apex_bindings(&self) {
+        let mut bindings = BTreeMap::new();
+        for (bind, id) in [
+            (self.apex_settings.caps_bind.clone(), 3),
+            (self.apex_settings.scroll_bind.clone(), 4),
+            (self.apex_settings.shift_bind.clone(), 5),
+            (self.apex_settings.e_bind.clone(), 6),
+            (self.apex_settings.space_bind.clone(), 7),
+            (self.apex_settings.w_bind.clone(), 8),
+        ] {
+            if bind != "Unbound" {
+                bindings.insert(bind, id);
+            }
+        }
+        EventDispatcher::synchronize_apex_bindings(bindings);
+    }
+
     fn synchronize_control_runtime(&mut self) {
         EventDispatcher::synchronize_profile_bindings(
             self.saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
@@ -1662,6 +1682,7 @@ impl TelebotDashboard {
         match result {
             Ok((ContextRequest::Game(game), firmware)) => {
                 self.active_game = game;
+                EventDispatcher::set_protocol_context(if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary });
                 if game == GameId::Apex {
                     self.profile_engine = ProfileEngine::new();
                     self.selected_profile.clear();
@@ -1673,6 +1694,7 @@ impl TelebotDashboard {
                             }
                         }
                     }
+                    self.synchronize_apex_bindings();
                     self.profile_status = "APEX action context selected; Rust PMFW is inactive.".to_string();
                 } else if let Some(bytes) = firmware {
                     match ProfileEngine::from_bytes(&bytes) {
@@ -2558,6 +2580,7 @@ impl TelebotDashboard {
             }
             if changed {
                 self.apex_settings.sanitize();
+                self.synchronize_apex_bindings();
                 self.profile_status = "Apex parameter synchronized.".to_string();
             }
             return;

@@ -24,7 +24,9 @@ use crate::port_bus::SharedBus;
 
 static CYCLE_HELD: AtomicBool = AtomicBool::new(false);
 static MACRO_EXECUTION_ENABLED: AtomicBool = AtomicBool::new(true);
+static CONTROLLER_CONTEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static PROFILE_BINDINGS: Lazy<Mutex<BTreeMap<String, String>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
+static APEX_BINDINGS: Lazy<Mutex<BTreeMap<String, u16>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 static CAPTURED_BIND: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 static CAPTURING_BIND: AtomicBool = AtomicBool::new(false);
 static RUNTIME_CONTROLS: Lazy<Mutex<RuntimeControls>> = Lazy::new(|| Mutex::new(RuntimeControls::default()));
@@ -85,7 +87,7 @@ impl KeyboardForwarder {
             };
 
             for (bind, pressed) in pending {
-                let payload = format!("K {bind} {}", if pressed { 1 } else { 0 });
+                let Some(payload) = controller_keyboard_payload(&bind, pressed) else { continue; };
                 let _ = self.bus.lock().transmit_packet(&payload);
             }
         }
@@ -121,6 +123,16 @@ impl EventDispatcher {
             cycle_bind: control.profile_cycle_bind.clone(),
             macro_toggle_bind: control.macro_toggle_bind.clone(),
         };
+    }
+
+    pub fn set_protocol_context(context: crate::game_context::ProtocolContext) {
+        CONTROLLER_CONTEXT.store(context.wire_id(), Ordering::Release);
+        KEYBOARD_BIND_STATES.lock().clear();
+    }
+
+    pub fn synchronize_apex_bindings(bindings: BTreeMap<String, u16>) {
+        *APEX_BINDINGS.lock() = bindings;
+        KEYBOARD_BIND_STATES.lock().clear();
     }
 
     pub fn begin_bind_capture() {
@@ -443,6 +455,9 @@ fn dispatch_pointer_binding(bind: &str, pressed: bool) -> bool {
 }
 
 fn is_controller_keyboard_bind(bind: &str) -> bool {
+    if CONTROLLER_CONTEXT.load(Ordering::Acquire) == 1 {
+        return APEX_BINDINGS.lock().contains_key(bind);
+    }
     let controls = RUNTIME_CONTROLS.lock().clone();
     if [
         controls.crouch_bind.as_str(),
@@ -455,6 +470,16 @@ fn is_controller_keyboard_bind(bind: &str) -> bool {
         return true;
     }
     PROFILE_BINDINGS.lock().values().any(|candidate| candidate == bind)
+}
+
+fn controller_keyboard_payload(bind: &str, pressed: bool) -> Option<String> {
+    let state = if pressed { 1 } else { 0 };
+    if CONTROLLER_CONTEXT.load(Ordering::Acquire) == 1 {
+        let bind_id = APEX_BINDINGS.lock().get(bind).copied()?;
+        Some(format!("K {bind_id} {state}"))
+    } else {
+        Some(format!("K {bind} {state}"))
+    }
 }
 
 /// Keyboard state is not visible to the ESP32 through the mouse HID report.
@@ -658,6 +683,7 @@ fn bind_from_virtual_key(vk: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+    use std::collections::BTreeMap;
 
     use crate::app_state::ControlSettings;
     use crate::port_bus::BusInterface;
@@ -666,7 +692,8 @@ mod tests {
 
     use super::{
         bind_from_virtual_key, hid_button_label, hid_button_transitions, keystroke_callback,
-        keyboard_binding_transition, raw_mouse_button_transitions, EventDispatcher, KeyboardForwarder,
+        keyboard_binding_transition, raw_mouse_button_transitions, controller_keyboard_payload,
+        EventDispatcher, KeyboardForwarder,
     };
 
     static GLOBAL_INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -753,6 +780,17 @@ mod tests {
         assert_eq!(hook_result.0, 0, "a macro-toggle bind must never block normal keyboard input");
         assert!(EventDispatcher::macro_execution_enabled(), "pause state is updated from the controller T snapshot");
         EventDispatcher::set_macro_execution_enabled(true);
+    }
+
+    #[test]
+    fn apex_keyboard_edges_use_neutral_numeric_bind_ids() {
+        let _guard = GLOBAL_INPUT_TEST_LOCK.lock().unwrap();
+        EventDispatcher::set_protocol_context(crate::game_context::ProtocolContext::Secondary);
+        EventDispatcher::synchronize_apex_bindings(BTreeMap::from([("E".to_string(), 6)]));
+        assert_eq!(controller_keyboard_payload("E", true).as_deref(), Some("K 6 1"));
+        assert_eq!(controller_keyboard_payload("E", false).as_deref(), Some("K 6 0"));
+        assert!(controller_keyboard_payload("F", true).is_none());
+        EventDispatcher::set_protocol_context(crate::game_context::ProtocolContext::Primary);
     }
 
     #[test]
