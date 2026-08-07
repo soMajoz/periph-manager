@@ -57,6 +57,7 @@ enum {
     HID_FLAG_START = 1u << 7,
     HID_FLAG_END = 1u << 6,
     HID_RESET_FLAG = 1u << 7,
+    MOUSE_FLAG_JOYSTICK = 1u << 3,
 };
 
 typedef struct {
@@ -65,6 +66,7 @@ typedef struct {
     int16_t y;
     int8_t wheel;
     int8_t pan;
+    bool joystick;
     bool send_even_if_idle;
 } mouse_event_t;
 
@@ -348,6 +350,7 @@ static void process_mouse_packet(const uint8_t *packet)
             .y = decode_i16_le(&packet[7]),
             .wheel = (int8_t)packet[9],
             .pan = (int8_t)packet[10],
+            .joystick = (packet[11] & MOUSE_FLAG_JOYSTICK) != 0,
             .send_even_if_idle = true,
         });
         break;
@@ -496,6 +499,29 @@ static void flush_hid_output(void)
         return;
     }
     has_pending_event = true;
+    if (pending_event.joystick) {
+        if (!tud_hid_n_ready(ITF_NUM_GAMEPAD)) {
+            return;
+        }
+        uint8_t gamepad[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD] = {0};
+        gamepad[0] = (uint8_t)(pending_event.buttons & 0xFFu);
+        gamepad[1] = (uint8_t)((pending_event.buttons >> 8u) & 0xFFu);
+        const int16_t x = pending_event.x;
+        const int16_t y = pending_event.y;
+        gamepad[2] = (uint8_t)(x & 0xFF);
+        gamepad[3] = (uint8_t)((uint16_t)x >> 8u);
+        gamepad[4] = (uint8_t)(y & 0xFF);
+        gamepad[5] = (uint8_t)((uint16_t)y >> 8u);
+        if (!tud_hid_n_report(ITF_NUM_GAMEPAD, 0, gamepad, sizeof(gamepad))) {
+            return;
+        }
+        pending_event.x = 0;
+        pending_event.y = 0;
+        pending_event.wheel = 0;
+        pending_event.pan = 0;
+        has_pending_event = false;
+        return;
+    }
     if (!tud_hid_n_ready(ITF_NUM_MOUSE)) {
         return;
     }

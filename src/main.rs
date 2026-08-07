@@ -6,6 +6,7 @@ mod console_log;
 mod device_state;
 mod device_sync;
 mod event_dispatcher;
+mod game_context;
 mod kinematic;
 mod macro_vault;
 mod port_bus;

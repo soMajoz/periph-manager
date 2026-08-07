@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::game_context::{GameId, InputMode};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventCursor {
     pub boot_id: u32,
@@ -16,6 +18,8 @@ pub struct RuntimeEvent {
     pub crouching: bool,
     pub keyboard_crouch: bool,
     pub keyboard_ads: bool,
+    pub game: Option<GameId>,
+    pub input_mode: Option<InputMode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +45,12 @@ pub enum ControllerEvent {
     Runtime(RuntimeEvent),
     Parameter(ParameterEvent),
     Host(HostEvent),
-    Metadata { cursor: EventCursor, changed: String },
+    Metadata {
+        cursor: EventCursor,
+        changed: String,
+        game: Option<GameId>,
+        input_mode: Option<InputMode>,
+    },
     Raw { cursor: EventCursor, kind: String, fields: BTreeMap<String, String> },
 }
 
@@ -83,6 +92,8 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
                 crouching: parse_bool(values.get("crouch"), "crouch")?,
                 keyboard_crouch: parse_bool(values.get("k_crouch"), "k_crouch")?,
                 keyboard_ads: parse_bool(values.get("k_ads"), "k_ads")?,
+                game: parse_optional_game(values.get("game"))?,
+                input_mode: parse_optional_input_mode(values.get("input"))?,
             }))
         }
         "param" => Ok(ControllerEvent::Parameter(ParameterEvent {
@@ -103,6 +114,8 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
         "metadata" => Ok(ControllerEvent::Metadata {
             cursor,
             changed: values.get("changed").copied().unwrap_or_default().to_string(),
+            game: parse_optional_game(values.get("game"))?,
+            input_mode: parse_optional_input_mode(values.get("input"))?,
         }),
         other => Ok(ControllerEvent::Raw {
             cursor,
@@ -172,6 +185,20 @@ fn parse_bool(value: Option<&&str>, key: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_optional_game(value: Option<&&str>) -> Result<Option<GameId>, String> {
+    let Some(value) = value.copied() else { return Ok(None); };
+    GameId::parse(value)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid game in controller event: {value}"))
+}
+
+fn parse_optional_input_mode(value: Option<&&str>) -> Result<Option<InputMode>, String> {
+    let Some(value) = value.copied() else { return Ok(None); };
+    InputMode::parse(value)
+        .map(Some)
+        .ok_or_else(|| format!("Invalid input mode in controller event: {value}"))
+}
+
 fn parse_u8_value(value: Option<&&str>, key: &str) -> Result<u8, String> {
     value.ok_or_else(|| format!("Missing {key} in controller event"))?
         .parse::<u8>().map_err(|_| format!("Invalid {key} in controller event"))
@@ -200,6 +227,8 @@ mod tests {
             crouching: false,
             keyboard_crouch: true,
             keyboard_ads: false,
+            game: None,
+            input_mode: None,
         }));
     }
 

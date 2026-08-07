@@ -44,6 +44,7 @@ static constexpr uint8_t MOUSE_EVENT_DISCONNECTED = 0x03;
 static constexpr uint8_t MOUSE_EVENT_ERROR = 0x04;
 static constexpr uint8_t MOUSE_EVENT_HEARTBEAT = 0x05;
 static constexpr uint8_t MOUSE_FLAG_REPORT_PROTOCOL = 1u << 1;
+static constexpr uint8_t MOUSE_FLAG_JOYSTICK = 1u << 3;
 static constexpr size_t MOUSE_EVENT_QUEUE_LENGTH = 64;
 static constexpr uint32_t MOUSE_HEARTBEAT_MS = 2000;
 
@@ -515,6 +516,11 @@ static int8_t clamp_int8(int32_t value, uint8_t *flags)
 static void send_mouse_packet(const MouseEvent &event)
 {
     uint8_t flags = event.flags;
+    if (state_protocol_input_mode_is_joystick()) {
+        flags |= MOUSE_FLAG_JOYSTICK;
+    } else {
+        flags &= static_cast<uint8_t>(~MOUSE_FLAG_JOYSTICK);
+    }
     const int16_t x = clamp_int16(event.x, &flags);
     const int16_t y = clamp_int16(event.y, &flags);
     const int8_t wheel = clamp_int8(event.wheel, &flags);

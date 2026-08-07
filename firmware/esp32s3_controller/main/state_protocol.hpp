@@ -50,5 +50,9 @@ void state_protocol_store_active_profile(const char *profile);
 // switching and pause binds never wait on an NVS flash commit.
 void state_protocol_flush_runtime_persistence();
 
+// Controller-owned context used by the composite output router.
+const char *state_protocol_active_game();
+bool state_protocol_input_mode_is_joystick();
+
 // Implemented by the USB Host bridge and used for the PM1 H command.
 HostBridgeStatus host_bridge_status();

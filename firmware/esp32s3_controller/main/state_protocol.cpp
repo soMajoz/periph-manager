@@ -114,6 +114,10 @@ bool last_runtime_crouching = false;
 bool last_runtime_keyboard_crouch = false;
 bool last_runtime_keyboard_ads = false;
 char last_runtime_profile[64] = {};
+char active_game[8] = "RUST";
+bool input_mode_joystick = false;
+char last_runtime_game[8] = {};
+bool last_runtime_input_mode_joystick = false;
 
 // These values are deliberately coalesced.  A profile bind can generate a
 // burst of HID reports while the user is testing it; committing each report
@@ -269,16 +273,18 @@ void emit_runtime_event(bool snapshot)
     const char *active_profile = profile_runtime_active_profile();
     if (!snapshot && last_runtime_valid && enabled == last_runtime_enabled && streaming == last_runtime_streaming &&
         crouching == last_runtime_crouching && keyboard_crouch == last_runtime_keyboard_crouch &&
-        keyboard_ads == last_runtime_keyboard_ads && strcmp(active_profile, last_runtime_profile) == 0) {
+        keyboard_ads == last_runtime_keyboard_ads && strcmp(active_profile, last_runtime_profile) == 0 &&
+        strcmp(active_game, last_runtime_game) == 0 && input_mode_joystick == last_runtime_input_mode_joystick) {
         return;
     }
     char active_b64[128] = {};
     encode_event_field(active_profile, active_b64, sizeof(active_b64));
     char line[EVENT_LINE_MAX] = {};
     const int written = snprintf(line, sizeof(line),
-        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s enabled=%u streaming=%u active_b64=%s crouch=%u k_crouch=%u k_ads=%u\n",
-        event_boot_id, event_sequence + 1, snapshot ? "snapshot" : "change", enabled ? 1u : 0u,
-        streaming ? 1u : 0u, active_b64, crouching ? 1u : 0u, keyboard_crouch ? 1u : 0u,
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s game=%s input=%s enabled=%u streaming=%u active_b64=%s crouch=%u k_crouch=%u k_ads=%u\n",
+        event_boot_id, event_sequence + 1, snapshot ? "snapshot" : "change",
+        active_game[0] == 'A' ? "apex" : "rust", input_mode_joystick ? "joystick" : "mouse",
+        enabled ? 1u : 0u, streaming ? 1u : 0u, active_b64, crouching ? 1u : 0u, keyboard_crouch ? 1u : 0u,
         keyboard_ads ? 1u : 0u);
     if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
     last_runtime_valid = true;
@@ -289,6 +295,9 @@ void emit_runtime_event(bool snapshot)
     last_runtime_keyboard_ads = keyboard_ads;
     strncpy(last_runtime_profile, active_profile, sizeof(last_runtime_profile) - 1);
     last_runtime_profile[sizeof(last_runtime_profile) - 1] = '\0';
+    strncpy(last_runtime_game, active_game, sizeof(last_runtime_game) - 1);
+    last_runtime_game[sizeof(last_runtime_game) - 1] = '\0';
+    last_runtime_input_mode_joystick = input_mode_joystick;
 }
 
 void emit_parameter_event(const char *key, const char *value)
@@ -308,8 +317,9 @@ void emit_metadata_event(const char *changed)
 {
     char line[EVENT_LINE_MAX] = {};
     const int written = snprintf(line, sizeof(line),
-        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=metadata changed=%s\n",
-        event_boot_id, event_sequence + 1, changed == nullptr ? "unknown" : changed);
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=metadata changed=%s game=%s input=%s\n",
+        event_boot_id, event_sequence + 1, changed == nullptr ? "unknown" : changed,
+        active_game[0] == 'A' ? "apex" : "rust", input_mode_joystick ? "joystick" : "mouse");
     if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
 }
 
@@ -1043,7 +1053,8 @@ void send_host_status()
 
 void send_runtime_status()
 {
-    protocol_print("PM1 RUNTIME enabled=%u streaming=%u active=%s crouch=%u k_crouch=%u k_ads=%u kin_last_us=%" PRIu32 " kin_max_us=%" PRIu32 " kin_late=%" PRIu32 " kin_ticks=%" PRIu32 "\n",
+    protocol_print("PM1 RUNTIME game=%s input=%s enabled=%u streaming=%u active=%s crouch=%u k_crouch=%u k_ads=%u kin_last_us=%" PRIu32 " kin_max_us=%" PRIu32 " kin_late=%" PRIu32 " kin_ticks=%" PRIu32 "\n",
+                   active_game[0] == 'A' ? "APEX" : "RUST", input_mode_joystick ? "JOYSTICK" : "MOUSE",
                    profile_runtime_macro_enabled() ? 1u : 0u,
                    profile_runtime_is_streaming() ? 1u : 0u,
                    profile_runtime_active_profile(),
@@ -1052,6 +1063,71 @@ void send_runtime_status()
                    profile_runtime_keyboard_ads() ? 1u : 0u,
                    profile_runtime_kinematic_last_us(), profile_runtime_kinematic_max_us(),
                    profile_runtime_kinematic_late_ticks(), profile_runtime_kinematic_total_ticks());
+}
+
+bool apply_context_value(const char *key, char *value)
+{
+    if (key == nullptr || value == nullptr || *value == '\0' || strchr(value, ' ') != nullptr || strchr(value, '\t') != nullptr) {
+        send_error("ARGUMENT", "SET requires a supported value");
+        return false;
+    }
+    if (strcmp(key, "ACTIVE_GAME") == 0) {
+        if (strcmp(value, "RUST") != 0 && strcmp(value, "APEX") != 0) {
+            send_error("ARGUMENT", "ACTIVE_GAME must be RUST or APEX");
+            return false;
+        }
+        if (strcmp(active_game, value) == 0) {
+            protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
+            return true;
+        }
+        if (nvs_set_str(preferences, "active_game", value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+            send_error("WRITE", "cannot store active game");
+            return false;
+        }
+        strncpy(active_game, value, sizeof(active_game) - 1);
+        active_game[sizeof(active_game) - 1] = '\0';
+        state_protocol_mark_metadata_changed("game");
+        state_protocol_mark_runtime_changed();
+        protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
+        return true;
+    }
+    if (strcmp(key, "INPUT_MODE") == 0) {
+        bool joystick = false;
+        if (strcmp(value, "JOYSTICK") == 0) joystick = true;
+        else if (strcmp(value, "MOUSE") != 0) {
+            send_error("ARGUMENT", "INPUT_MODE must be MOUSE or JOYSTICK");
+            return false;
+        }
+        if (input_mode_joystick == joystick) {
+            protocol_print("PM1 PARAM_OK input_mode %s\n", joystick ? "JOYSTICK" : "MOUSE");
+            return true;
+        }
+        if (nvs_set_str(preferences, "input_mode", joystick ? "JOYSTICK" : "MOUSE") != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+            send_error("WRITE", "cannot store input mode");
+            return false;
+        }
+        input_mode_joystick = joystick;
+        state_protocol_mark_metadata_changed("input");
+        state_protocol_mark_runtime_changed();
+        protocol_print("PM1 PARAM_OK input_mode %s\n", joystick ? "JOYSTICK" : "MOUSE");
+        return true;
+    }
+    send_error("ARGUMENT", "unsupported SET key");
+    return false;
+}
+
+void process_set_command(char *payload)
+{
+    skip_spaces(payload);
+    char *key = payload;
+    while (*payload != '\0' && *payload != ' ' && *payload != '\t') ++payload;
+    if (*payload == '\0') {
+        send_error("ARGUMENT", "SET requires key and value");
+        return;
+    }
+    *payload++ = '\0';
+    skip_spaces(payload);
+    apply_context_value(key, payload);
 }
 
 void apply_keyboard_event(char *payload)
@@ -1111,6 +1187,8 @@ void process_command(char *command)
         subscriber.in_flight = 0;
     } else if (strncmp(command, "EVENT ACK", 9) == 0) {
         acknowledge_event(&command[9]);
+    } else if (strncmp(command, "SET ", 4) == 0) {
+        process_set_command(&command[4]);
     } else if (command[0] == 'M' || command[0] == 'm') {
         char *value = &command[1];
         skip_spaces(value);
@@ -1217,6 +1295,16 @@ bool state_protocol_init()
         return false;
     }
     storage_ready = true;
+    char configured_game[sizeof(active_game)] = {};
+    if (nvs_string("active_game", configured_game, sizeof(configured_game)) &&
+        (strcmp(configured_game, "RUST") == 0 || strcmp(configured_game, "APEX") == 0)) {
+        strncpy(active_game, configured_game, sizeof(active_game) - 1);
+        active_game[sizeof(active_game) - 1] = '\0';
+    }
+    char configured_input[12] = {};
+    if (nvs_string("input_mode", configured_input, sizeof(configured_input))) {
+        input_mode_joystick = strcmp(configured_input, "JOYSTICK") == 0;
+    }
     size_t total = 0;
     size_t used = 0;
     esp_littlefs_info(PARTITION_LABEL, &total, &used);
@@ -1364,6 +1452,16 @@ void state_protocol_flush_events()
     if (snapshot_needed) emit_runtime_event(true);
     pump_subscriber(StateProtocolRoute::Rp2040);
     pump_subscriber(StateProtocolRoute::DirectUart);
+}
+
+const char *state_protocol_active_game()
+{
+    return active_game;
+}
+
+bool state_protocol_input_mode_is_joystick()
+{
+    return input_mode_joystick;
 }
 
 void state_protocol_process_line(const uint8_t *bytes, size_t length,
