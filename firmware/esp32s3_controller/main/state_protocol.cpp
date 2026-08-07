@@ -22,6 +22,7 @@ extern "C" {
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 }
 
 namespace {
@@ -38,6 +39,9 @@ constexpr const char *FIRMWARE_SLOT_B_PATH = "/littlefs/profile-fw-b.pmfw";
 constexpr const char *NVS_NAMESPACE = "periphmgr";
 constexpr size_t PARAM_KEY_MAX_LEN = 48;
 constexpr size_t PARAM_VALUE_MAX_LEN = 512;
+constexpr size_t EVENT_RING_DEPTH = 32;
+constexpr size_t EVENT_LINE_MAX = 1024;
+constexpr uint32_t EVENT_RETRY_MS = 200;
 
 const char *const PARAM_KEYS[] = {
     "sensitivity", "ads_sensitivity", "fov", "crouch_enabled", "crouch_bind",
@@ -71,6 +75,45 @@ uint32_t firmware_upload_expected_crc = 0;
 uint32_t firmware_upload_received = 0;
 LegacyMotionCallback legacy_motion = nullptr;
 ProtocolOutputCallback protocol_output = nullptr;
+StateProtocolRoute current_route = StateProtocolRoute::DirectUart;
+
+struct EventRecord {
+    uint32_t sequence = 0;
+    size_t length = 0;
+    char line[EVENT_LINE_MAX] = {};
+};
+
+struct EventSubscriber {
+    bool active = false;
+    ProtocolOutputCallback output = nullptr;
+    uint32_t acknowledged = 0;
+    uint32_t in_flight = 0;
+    uint32_t last_sent_ms = 0;
+    bool needs_snapshot = false;
+};
+
+EventSubscriber event_subscribers[2] = {};
+ProtocolOutputCallback event_outputs[2] = {};
+EventRecord event_ring[EVENT_RING_DEPTH] = {};
+size_t event_ring_head = 0;
+size_t event_ring_count = 0;
+uint32_t event_sequence = 0;
+uint32_t event_boot_id = 0;
+portMUX_TYPE event_mux = portMUX_INITIALIZER_UNLOCKED;
+bool runtime_event_dirty = false;
+bool parameter_event_dirty = false;
+bool metadata_event_dirty = false;
+bool host_event_dirty = false;
+char pending_metadata_changed[32] = {};
+char pending_parameter_key[PARAM_KEY_MAX_LEN + 1] = {};
+char pending_parameter_value[PARAM_VALUE_MAX_LEN + 1] = {};
+bool last_runtime_valid = false;
+bool last_runtime_enabled = true;
+bool last_runtime_streaming = false;
+bool last_runtime_crouching = false;
+bool last_runtime_keyboard_crouch = false;
+bool last_runtime_keyboard_ads = false;
+char last_runtime_profile[64] = {};
 
 // These values are deliberately coalesced.  A profile bind can generate a
 // burst of HID reports while the user is testing it; committing each report
@@ -99,6 +142,186 @@ void protocol_print(const char *format, ...)
     } else {
         ESP_LOGW(TAG, "PM1 response dropped: no RP2040 transport");
     }
+}
+
+size_t route_index(StateProtocolRoute route) {
+    return route == StateProtocolRoute::DirectUart ? 1u : 0u;
+}
+
+void encode_event_field(const char *value, char *output, size_t output_size)
+{
+    if (value == nullptr || output == nullptr || output_size == 0) return;
+    size_t written = 0;
+    const size_t input_length = strlen(value);
+    if (mbedtls_base64_encode(reinterpret_cast<unsigned char *>(output), output_size - 1, &written,
+                              reinterpret_cast<const unsigned char *>(value), input_length) != 0) {
+        output[0] = '\0';
+        return;
+    }
+    output[written] = '\0';
+}
+
+EventSubscriber &subscriber_for(StateProtocolRoute route) {
+    return event_subscribers[route_index(route)];
+}
+
+const EventRecord *find_event(uint32_t sequence) {
+    for (size_t offset = 0; offset < event_ring_count; ++offset) {
+        const size_t index = (event_ring_head + offset) % EVENT_RING_DEPTH;
+        if (event_ring[index].sequence == sequence) return &event_ring[index];
+    }
+    return nullptr;
+}
+
+void pump_subscriber(StateProtocolRoute route)
+{
+    EventSubscriber &subscriber = subscriber_for(route);
+    if (!subscriber.active || subscriber.output == nullptr) return;
+
+    EventRecord record = {};
+    bool should_send = false;
+    portENTER_CRITICAL(&event_mux);
+    const uint32_t now = esp_log_timestamp();
+    if (subscriber.in_flight != 0) {
+        const EventRecord *pending = find_event(subscriber.in_flight);
+        if (pending == nullptr) {
+            subscriber.in_flight = 0;
+            subscriber.needs_snapshot = true;
+        } else if (now - subscriber.last_sent_ms >= EVENT_RETRY_MS) {
+            record = *pending;
+            subscriber.last_sent_ms = now;
+            should_send = true;
+        }
+    } else if (subscriber.needs_snapshot) {
+        // The normal history is no longer complete for this route.  Prefer
+        // the newest explicit runtime snapshot and do not replay a partial
+        // archive of stale fragments first.
+        for (size_t offset = event_ring_count; offset > 0; --offset) {
+            const size_t index = (event_ring_head + offset - 1) % EVENT_RING_DEPTH;
+            if (strstr(event_ring[index].line, " mode=snapshot ") != nullptr) {
+                record = event_ring[index];
+                subscriber.in_flight = record.sequence;
+                subscriber.last_sent_ms = now;
+                subscriber.needs_snapshot = false;
+                should_send = true;
+                break;
+            }
+        }
+        if (!should_send) {
+            // state_protocol_flush_events() will create the snapshot on its
+            // next pass.  Mark the cursor at the current tail so old events
+            // cannot be emitted once the snapshot is appended.
+            subscriber.acknowledged = event_sequence;
+        }
+    } else {
+        for (size_t offset = 0; offset < event_ring_count; ++offset) {
+            const size_t index = (event_ring_head + offset) % EVENT_RING_DEPTH;
+            if (event_ring[index].sequence > subscriber.acknowledged) {
+                record = event_ring[index];
+                subscriber.in_flight = record.sequence;
+                subscriber.last_sent_ms = now;
+                should_send = true;
+                break;
+            }
+        }
+    }
+    portEXIT_CRITICAL(&event_mux);
+
+    if (should_send) {
+        subscriber.output(reinterpret_cast<const uint8_t *>(record.line), record.length);
+    }
+}
+
+void append_event_line(const char *line, size_t length)
+{
+    if (line == nullptr || length == 0 || length >= EVENT_LINE_MAX) return;
+    portENTER_CRITICAL(&event_mux);
+    if (event_ring_count == EVENT_RING_DEPTH) {
+        event_ring_head = (event_ring_head + 1) % EVENT_RING_DEPTH;
+        --event_ring_count;
+        for (auto &subscriber : event_subscribers) {
+            if (subscriber.active && subscriber.acknowledged + 1 < event_ring[event_ring_head].sequence) {
+                subscriber.needs_snapshot = true;
+                subscriber.in_flight = 0;
+            }
+        }
+    }
+    const size_t index = (event_ring_head + event_ring_count) % EVENT_RING_DEPTH;
+    EventRecord &record = event_ring[index];
+    record.sequence = ++event_sequence;
+    record.length = length;
+    memcpy(record.line, line, length);
+    record.line[length] = '\0';
+    ++event_ring_count;
+    portEXIT_CRITICAL(&event_mux);
+
+    pump_subscriber(StateProtocolRoute::Rp2040);
+    pump_subscriber(StateProtocolRoute::DirectUart);
+}
+
+void emit_runtime_event(bool snapshot)
+{
+    const bool enabled = profile_runtime_macro_enabled();
+    const bool streaming = profile_runtime_is_streaming();
+    const bool crouching = profile_runtime_is_crouching();
+    const bool keyboard_crouch = profile_runtime_keyboard_crouch();
+    const bool keyboard_ads = profile_runtime_keyboard_ads();
+    const char *active_profile = profile_runtime_active_profile();
+    if (!snapshot && last_runtime_valid && enabled == last_runtime_enabled && streaming == last_runtime_streaming &&
+        crouching == last_runtime_crouching && keyboard_crouch == last_runtime_keyboard_crouch &&
+        keyboard_ads == last_runtime_keyboard_ads && strcmp(active_profile, last_runtime_profile) == 0) {
+        return;
+    }
+    char active_b64[128] = {};
+    encode_event_field(active_profile, active_b64, sizeof(active_b64));
+    char line[EVENT_LINE_MAX] = {};
+    const int written = snprintf(line, sizeof(line),
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=runtime mode=%s enabled=%u streaming=%u active_b64=%s crouch=%u k_crouch=%u k_ads=%u\n",
+        event_boot_id, event_sequence + 1, snapshot ? "snapshot" : "change", enabled ? 1u : 0u,
+        streaming ? 1u : 0u, active_b64, crouching ? 1u : 0u, keyboard_crouch ? 1u : 0u,
+        keyboard_ads ? 1u : 0u);
+    if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
+    last_runtime_valid = true;
+    last_runtime_enabled = enabled;
+    last_runtime_streaming = streaming;
+    last_runtime_crouching = crouching;
+    last_runtime_keyboard_crouch = keyboard_crouch;
+    last_runtime_keyboard_ads = keyboard_ads;
+    strncpy(last_runtime_profile, active_profile, sizeof(last_runtime_profile) - 1);
+    last_runtime_profile[sizeof(last_runtime_profile) - 1] = '\0';
+}
+
+void emit_parameter_event(const char *key, const char *value)
+{
+    char key_b64[128] = {};
+    char value_b64[768] = {};
+    encode_event_field(key, key_b64, sizeof(key_b64));
+    encode_event_field(value, value_b64, sizeof(value_b64));
+    char line[EVENT_LINE_MAX] = {};
+    const int written = snprintf(line, sizeof(line),
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=param key_b64=%s value_b64=%s\n",
+        event_boot_id, event_sequence + 1, key_b64, value_b64);
+    if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
+}
+
+void emit_metadata_event(const char *changed)
+{
+    char line[EVENT_LINE_MAX] = {};
+    const int written = snprintf(line, sizeof(line),
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=metadata changed=%s\n",
+        event_boot_id, event_sequence + 1, changed == nullptr ? "unknown" : changed);
+    if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
+}
+
+void emit_host_event()
+{
+    const HostBridgeStatus status = host_bridge_status();
+    char line[EVENT_LINE_MAX] = {};
+    const int written = snprintf(line, sizeof(line),
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=host ready=%u active=%u addr=%u iface=%u buttons=%u events=%" PRIu32 "\n",
+        event_boot_id, event_sequence + 1, status.ready ? 1u : 0u, status.mouse_active ? 1u : 0u,
+        status.address, status.interface_number, status.button_count, status.event_count);
+    if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
 }
 
 void send_error(const char *code, const char *detail)
@@ -538,6 +761,8 @@ bool load_active_profile_firmware()
         return false;
     }
     apply_runtime_parameters();
+    state_protocol_mark_metadata_changed("profiles");
+    state_protocol_mark_runtime_changed();
     return true;
 }
 
@@ -681,6 +906,8 @@ void finalize_firmware_upload()
         return;
     }
     apply_runtime_parameters();
+    state_protocol_mark_metadata_changed("profiles");
+    state_protocol_mark_runtime_changed();
     const uint32_t length = firmware_upload_expected_length;
     const uint32_t crc = firmware_upload_expected_crc;
     reset_firmware_upload(false);
@@ -749,6 +976,13 @@ void set_hot_param(char *payload)
         send_error("ARGUMENT", "key or value too long");
         return;
     }
+    char previous[PARAM_VALUE_MAX_LEN + 1] = {};
+    if (nvs_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
+        // A reconnect or a coalesced UI update may repeat the current value.
+        // Acknowledge it without another flash commit or duplicate event.
+        protocol_print("PM1 PARAM_OK %s\n", key);
+        return;
+    }
     char mkey[16] = {};
     map_nvs_key(key, mkey, sizeof(mkey));
     if (nvs_set_str(preferences, mkey, value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
@@ -756,6 +990,8 @@ void set_hot_param(char *payload)
         return;
     }
     profile_runtime_apply_parameter(key, value);
+    state_protocol_mark_parameter_changed(key, value);
+    state_protocol_mark_runtime_changed();
     protocol_print("PM1 PARAM_OK %s\n", key);
 }
 
@@ -826,6 +1062,37 @@ void apply_keyboard_event(char *payload)
     skip_spaces(payload);
     if (*payload == '\0' || (*state != '0' && *state != '1')) return;
     profile_runtime_on_keyboard_binding(payload, *state == '1');
+    state_protocol_mark_runtime_changed();
+}
+
+void subscribe_events()
+{
+    EventSubscriber &subscriber = subscriber_for(current_route);
+    subscriber.active = true;
+    subscriber.output = event_outputs[route_index(current_route)] != nullptr
+        ? event_outputs[route_index(current_route)] : protocol_output;
+    subscriber.acknowledged = event_sequence;
+    subscriber.in_flight = 0;
+    subscriber.needs_snapshot = false;
+    protocol_print("PM1 EVENTS READY boot=%" PRIu32 " seq=%" PRIu32 "\n", event_boot_id, event_sequence);
+    emit_runtime_event(true);
+}
+
+void acknowledge_event(char *payload)
+{
+    skip_spaces(payload);
+    char *end = nullptr;
+    const uint32_t boot = static_cast<uint32_t>(strtoul(payload, &end, 10));
+    if (end == payload) return;
+    skip_spaces(end);
+    const uint32_t sequence = static_cast<uint32_t>(strtoul(end, &end, 10));
+    EventSubscriber &subscriber = subscriber_for(current_route);
+    if (boot != event_boot_id || !subscriber.active) return;
+    if (sequence >= subscriber.acknowledged) {
+        subscriber.acknowledged = sequence;
+        if (subscriber.in_flight <= sequence) subscriber.in_flight = 0;
+        pump_subscriber(current_route);
+    }
 }
 
 void process_command(char *command)
@@ -833,7 +1100,16 @@ void process_command(char *command)
     if (command[0] == '\0') {
         return;
     }
-    if (command[0] == 'M' || command[0] == 'm') {
+    if (strncmp(command, "SUBSCRIBE EVENTS", 16) == 0) {
+        subscribe_events();
+    } else if (strncmp(command, "UNSUBSCRIBE EVENTS", 18) == 0) {
+        EventSubscriber &subscriber = subscriber_for(current_route);
+        subscriber.active = false;
+        subscriber.output = nullptr;
+        subscriber.in_flight = 0;
+    } else if (strncmp(command, "EVENT ACK", 9) == 0) {
+        acknowledge_event(&command[9]);
+    } else if (command[0] == 'M' || command[0] == 'm') {
         char *value = &command[1];
         skip_spaces(value);
         char *end = nullptr;
@@ -897,6 +1173,8 @@ void process_command(char *command)
 
 bool state_protocol_init()
 {
+    event_boot_id = static_cast<uint32_t>(esp_timer_get_time());
+    if (event_boot_id == 0) event_boot_id = 1;
     esp_err_t result = nvs_flash_init();
     if (result == ESP_ERR_NVS_NO_FREE_PAGES || result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         // Never erase NVS here: it holds the user's saved controller state.
@@ -990,9 +1268,93 @@ void state_protocol_start(LegacyMotionCallback callback)
     legacy_motion = callback;
 }
 
-void state_protocol_process_line(const uint8_t *bytes, size_t length, ProtocolOutputCallback output_callback)
+void state_protocol_mark_runtime_changed()
+{
+    portENTER_CRITICAL(&event_mux);
+    runtime_event_dirty = true;
+    portEXIT_CRITICAL(&event_mux);
+}
+
+void state_protocol_set_event_output(StateProtocolRoute route,
+                                      ProtocolOutputCallback output_callback)
+{
+    event_outputs[route_index(route)] = output_callback;
+    EventSubscriber &subscriber = subscriber_for(route);
+    if (subscriber.active) subscriber.output = output_callback;
+}
+
+void state_protocol_mark_parameter_changed(const char *key, const char *value)
+{
+    if (key == nullptr || value == nullptr) return;
+    portENTER_CRITICAL(&event_mux);
+    strncpy(pending_parameter_key, key, sizeof(pending_parameter_key) - 1);
+    pending_parameter_key[sizeof(pending_parameter_key) - 1] = '\0';
+    strncpy(pending_parameter_value, value, sizeof(pending_parameter_value) - 1);
+    pending_parameter_value[sizeof(pending_parameter_value) - 1] = '\0';
+    parameter_event_dirty = true;
+    portEXIT_CRITICAL(&event_mux);
+}
+
+void state_protocol_mark_metadata_changed(const char *changed)
+{
+    portENTER_CRITICAL(&event_mux);
+    strncpy(pending_metadata_changed, changed == nullptr ? "unknown" : changed, sizeof(pending_metadata_changed) - 1);
+    pending_metadata_changed[sizeof(pending_metadata_changed) - 1] = '\0';
+    metadata_event_dirty = true;
+    portEXIT_CRITICAL(&event_mux);
+}
+
+void state_protocol_mark_host_changed()
+{
+    portENTER_CRITICAL(&event_mux);
+    host_event_dirty = true;
+    portEXIT_CRITICAL(&event_mux);
+}
+
+void state_protocol_flush_events()
+{
+    bool runtime_dirty = false;
+    bool parameter_dirty = false;
+    bool metadata_dirty = false;
+    bool host_dirty = false;
+    bool snapshot_needed = false;
+    char key[sizeof(pending_parameter_key)] = {};
+    char value[sizeof(pending_parameter_value)] = {};
+    char metadata[sizeof(pending_metadata_changed)] = {};
+    portENTER_CRITICAL(&event_mux);
+    runtime_dirty = runtime_event_dirty;
+    runtime_event_dirty = false;
+    parameter_dirty = parameter_event_dirty;
+    parameter_event_dirty = false;
+    if (parameter_dirty) {
+        strncpy(key, pending_parameter_key, sizeof(key) - 1);
+        strncpy(value, pending_parameter_value, sizeof(value) - 1);
+    }
+    metadata_dirty = metadata_event_dirty;
+    metadata_event_dirty = false;
+    if (metadata_dirty) strncpy(metadata, pending_metadata_changed, sizeof(metadata) - 1);
+    host_dirty = host_event_dirty;
+    host_event_dirty = false;
+    for (const auto &subscriber : event_subscribers) {
+        snapshot_needed = snapshot_needed || (subscriber.active && subscriber.needs_snapshot);
+    }
+    portEXIT_CRITICAL(&event_mux);
+
+    if (parameter_dirty) emit_parameter_event(key, value);
+    if (metadata_dirty) emit_metadata_event(metadata);
+    if (host_dirty) emit_host_event();
+    if (runtime_dirty) emit_runtime_event(false);
+    if (snapshot_needed) emit_runtime_event(true);
+    pump_subscriber(StateProtocolRoute::Rp2040);
+    pump_subscriber(StateProtocolRoute::DirectUart);
+}
+
+void state_protocol_process_line(const uint8_t *bytes, size_t length,
+                                 StateProtocolRoute route,
+                                 ProtocolOutputCallback output_callback)
 {
     protocol_output = output_callback;
+    current_route = route;
     if (bytes == nullptr || length == 0) {
         return;
     }
@@ -1006,4 +1368,5 @@ void state_protocol_process_line(const uint8_t *bytes, size_t length, ProtocolOu
         command[--length] = '\0';
     }
     process_command(command);
+    state_protocol_flush_events();
 }

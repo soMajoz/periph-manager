@@ -1,5 +1,9 @@
 use std::io::{ErrorKind, Read, Write};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -8,12 +12,16 @@ use parking_lot::Mutex;
 use serialport::{SerialPort, SerialPortType};
 
 use crate::profile_firmware::ProfileFirmware;
+use crate::controller_events::{
+    event_ack_command, parse_event_line, subscribe_command, ControllerEvent, EventCursor,
+    EventSequenceTracker, SequenceObservation,
+};
+use crate::console_log::{ConsoleKind, ConsoleLog, ConsoleSource};
 
 const PM1_CHUNK_RAW_BYTES: usize = 180;
 const PM1_MAX_LINE_BYTES: usize = 512;
 const PM1_MAX_TRANSFER_BYTES: usize = 3_500_000;
 const PM1_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
-const PM1_HID_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 // MI_01's long vendor collection is Report ID 0x11: one report-ID byte plus
 // the 19-byte interrupt payload declared by the RP2040 descriptor. Opening
 // the short 0x10 collection or sending a 64-byte buffer makes Win32 reject
@@ -39,6 +47,16 @@ fn is_rp2040_hidden_bridge(device: &hidapi::DeviceInfo) -> bool {
 enum ControllerTransport {
     Rp2040Hid(HidDevice),
     DirectEsp32(Box<dyn SerialPort>),
+}
+
+enum ReaderTransport {
+    Rp2040Hid(HidDevice),
+    DirectEsp32(Box<dyn SerialPort>),
+}
+
+enum TransportLine {
+    Line(String),
+    Error(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +104,26 @@ fn clamp_transfer_progress(completed: usize, total: usize) -> (usize, usize) {
 pub struct BusInterface {
     active_stream: Option<ControllerTransport>,
     device_path: String,
+    abort: Arc<AtomicBool>,
+    console_log: Option<ConsoleLog>,
+    event_receiver: Option<Receiver<TransportLine>>,
+    event_stop: Option<Arc<AtomicBool>>,
+    event_thread: Option<JoinHandle<()>>,
+    event_queue: VecDeque<ControllerEvent>,
+    event_sequence: EventSequenceTracker,
+    event_error: Option<String>,
+    event_resync_required: bool,
+    events_enabled: bool,
+}
+
+#[derive(Clone)]
+pub struct BusAbortHandle(Arc<AtomicBool>);
+
+impl BusAbortHandle {
+    pub fn request(&self) { self.0.store(true, Ordering::Release); }
+    pub fn clear(&self) { self.0.store(false, Ordering::Release); }
+    #[cfg(test)]
+    pub fn is_requested(&self) -> bool { self.0.load(Ordering::Acquire) }
 }
 
 impl BusInterface {
@@ -93,8 +131,35 @@ impl BusInterface {
         Self {
             active_stream: None,
             device_path: String::new(),
+            abort: Arc::new(AtomicBool::new(false)),
+            console_log: None,
+            event_receiver: None,
+            event_stop: None,
+            event_thread: None,
+            event_queue: VecDeque::new(),
+            event_sequence: EventSequenceTracker::default(),
+            event_error: None,
+            event_resync_required: false,
+            events_enabled: false,
         }
     }
+
+    pub fn set_console_log(&mut self, log: ConsoleLog) {
+        self.console_log = Some(log);
+    }
+
+    fn console(&self, kind: ConsoleKind, text: impl Into<String>) {
+        if let Some(log) = &self.console_log {
+            let source = if matches!(self.active_stream, Some(ControllerTransport::Rp2040Hid(_))) {
+                ConsoleSource::Hid
+            } else {
+                ConsoleSource::Serial
+            };
+            log.push(source, kind, text);
+        }
+    }
+
+    pub fn abort_handle(&self) -> BusAbortHandle { BusAbortHandle(self.abort.clone()) }
 
     pub fn scan_controllers() -> Vec<String> {
         let mut usb_devices = Vec::new();
@@ -122,9 +187,10 @@ impl BusInterface {
                 }
                 match &p.port_type {
                     SerialPortType::UsbPort(info) => {
-                        // Prioritize high-speed controllers (CH343 / CP2102 / ESP32-S3 / Logitech HID)
+                        // Keep the hidden RP2040 bridge ahead of direct serial
+                        // ports; COM11 remains available as a manual fallback.
                         if info.vid == 0x1A86 || info.vid == 0x303A || info.vid == 0x046D || info.vid == 0x2341 {
-                            usb_devices.insert(0, p.port_name.clone());
+                            usb_devices.push(p.port_name.clone());
                         } else {
                             usb_devices.push(p.port_name.clone());
                         }
@@ -144,13 +210,20 @@ impl BusInterface {
     }
 
     pub fn attach(&mut self, port: &str) -> Result<String, String> {
+        self.console(ConsoleKind::Info, format!("attach requested: {port}"));
+        // A new explicit attach starts a fresh transport generation.  Do this
+        // before opening the port so an external disconnect request received
+        // during the handshake is not accidentally cleared afterwards.
+        self.abort.store(false, Ordering::Release);
         self.detach();
         if port.starts_with("HID:") || port.to_uppercase() == "RP2040_HID" {
             let api = HidApi::new().map_err(|error| format!("HID error: {error}"))?;
             for info in api.device_list() {
                 if is_rp2040_hidden_bridge(info) {
-                    let device = info.open_device(&api)
+                    let reader = info.open_device(&api)
                         .map_err(|error| format!("Could not open bridge: {error}"))?;
+                    let device = api.open_path(info.path())
+                        .map_err(|error| format!("Could not open bridge writer: {error}"))?;
                     // Start every HID session with the explicit MI_01 reset
                     // handshake. A zero-length probe is not a protocol
                     // frame and leaves stale RP2040/ESP32 UART fragments in
@@ -158,10 +231,17 @@ impl BusInterface {
                     Self::hid_reset_link(&device)?;
                     self.active_stream = Some(ControllerTransport::Rp2040Hid(device));
                     self.device_path = port.to_string();
+                    self.start_reader(ReaderTransport::Rp2040Hid(reader));
+                    if let Err(error) = self.subscribe_events(None) {
+                        self.console(ConsoleKind::Warn, format!("event mode unavailable: {error}"));
+                    }
+                    self.console(ConsoleKind::Info, format!("HID bridge synchronized: {port}"));
                     return Ok(format!("Controller synchronized on {port}"));
                 }
             }
-            return Err("Bridge device disconnected.".to_string());
+            let error = "Bridge device disconnected.".to_string();
+            self.console(ConsoleKind::Error, error.clone());
+            return Err(error);
         }
         match serialport::new(port, 115200)
             .timeout(Duration::from_millis(50))
@@ -172,17 +252,34 @@ impl BusInterface {
                 let _ = p.write_request_to_send(false);
                 std::thread::sleep(Duration::from_millis(1000));
                 let _ = p.clear(serialport::ClearBuffer::Input);
+                let reader = p.try_clone().map_err(|error| format!("Could not clone serial reader: {error}"))?;
                 self.active_stream = Some(ControllerTransport::DirectEsp32(p));
                 self.device_path = port.to_string();
+                self.start_reader(ReaderTransport::DirectEsp32(reader));
+                if let Err(error) = self.subscribe_events(None) {
+                    self.console(ConsoleKind::Warn, format!("event mode unavailable: {error}"));
+                }
+                self.console(ConsoleKind::Info, format!("serial synchronized: {port}"));
                 Ok(format!("Controller synchronized on {}", port))
             }
-            Err(e) => Err(format!("Interface failure on {}: {}", port, e)),
+            Err(e) => {
+                let error = format!("Interface failure on {}: {}", port, e);
+                self.console(ConsoleKind::Error, error.clone());
+                Err(error)
+            }
         }
     }
 
     pub fn detach(&mut self) {
+        self.console(ConsoleKind::Info, "transport detached");
+        self.stop_reader();
         self.active_stream = None;
         self.device_path.clear();
+        self.event_queue.clear();
+        self.event_error = None;
+        self.event_sequence = EventSequenceTracker::default();
+        self.event_resync_required = false;
+        self.events_enabled = false;
     }
 
     /// Releases persistent operating system handles to eliminate open-handle traces in kernel monitoring tables
@@ -190,6 +287,7 @@ impl BusInterface {
     /// Note: COM port (DirectEsp32) handles remain open to avoid DTR/RTS assertions from triggering ESP32 hardware resets.
     pub fn release_os_handle(&mut self) {
         if matches!(self.active_stream, Some(ControllerTransport::Rp2040Hid(_))) {
+            self.stop_reader();
             self.active_stream = None;
         }
     }
@@ -215,21 +313,24 @@ impl BusInterface {
         if !buf.ends_with('\n') && !buf.ends_with('\r') {
             buf.push('\n');
         }
+        self.ensure_not_aborted()?;
         self.ensure_attached()?;
+        self.console(ConsoleKind::Tx, buf.trim_end().to_string());
         match self.active_stream.as_mut() {
             Some(ControllerTransport::Rp2040Hid(device)) => {
                 if let Err(error) = Self::hid_send_line(device, buf.as_bytes()) {
-                    self.active_stream = None;
-                    self.device_path.clear();
+                    self.fail_transport(error.clone());
+                    self.console(ConsoleKind::Error, error.clone());
                     return Err(error);
                 }
                 Ok(())
             }
             Some(ControllerTransport::DirectEsp32(stream)) => {
                 if let Err(e) = stream.write_all(buf.as_bytes()) {
-                    self.active_stream = None;
-                    self.device_path.clear();
-                    return Err(format!("Stream fault: {}", e));
+                    let error = format!("Stream fault: {}", e);
+                    self.fail_transport(error.clone());
+                    self.console(ConsoleKind::Error, error.clone());
+                    return Err(error);
                 }
                 let _ = stream.flush();
                 Ok(())
@@ -238,20 +339,78 @@ impl BusInterface {
         }
     }
 
-    pub fn device_capabilities(&mut self) -> Result<DeviceCapabilities, String> {
-        parse_pm1_caps(&self.request_line("Q")?)
+    pub fn subscribe_events(&mut self, cursor: Option<EventCursor>) -> Result<(), String> {
+        let response = self.request_line_matching(&subscribe_command(cursor), |line| {
+            line.starts_with("PM1 EVENTS READY") || line.starts_with("PM1 ERROR")
+        })?;
+        if response.starts_with("PM1 EVENTS READY") {
+            if let Some(cursor) = parse_event_ready_cursor(&response) {
+                self.event_sequence.seed(cursor);
+            }
+            self.event_resync_required = false;
+            self.events_enabled = true;
+            self.console(ConsoleKind::Info, response);
+            Ok(())
+        } else {
+            Err(format!("Controller rejected event subscription: {response}"))
+        }
     }
 
+    pub fn drain_events(&mut self) -> Vec<ControllerEvent> {
+        self.drain_transport_lines();
+        self.event_queue.drain(..).collect()
+    }
+
+    pub fn event_resync_required(&self) -> bool { self.event_resync_required }
+
+    fn start_reader(&mut self, transport: ReaderTransport) {
+        self.stop_reader();
+        let (sender, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || reader_loop(transport, stop_thread, sender));
+        self.event_receiver = Some(receiver);
+        self.event_stop = Some(stop);
+        self.event_thread = Some(handle);
+    }
+
+    fn stop_reader(&mut self) {
+        if let Some(stop) = self.event_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.event_thread.take() {
+            let _ = handle.join();
+        }
+        self.event_receiver = None;
+    }
+
+    fn fail_transport(&mut self, error: String) {
+        self.stop_reader();
+        self.active_stream = None;
+        self.device_path.clear();
+        self.event_error = Some(error);
+        self.events_enabled = false;
+    }
+
+    pub fn device_capabilities(&mut self) -> Result<DeviceCapabilities, String> {
+        parse_pm1_caps(&self.request_line_matching("Q", |line| line.starts_with("PM1 CAPS"))?)
+    }
+
+    /// Legacy/manual recovery command. Normal UI state arrives through the
+    /// subscribed event stream and never calls this from its frame loop.
+    #[allow(dead_code)]
     pub fn runtime_status(&mut self) -> Result<ControllerRuntimeStatus, String> {
-        parse_runtime_status(&self.request_line("T")?)
+        parse_runtime_status(&self.request_line_matching("T", |line| line.starts_with("PM1 RUNTIME"))?)
     }
 
     pub fn set_hot_parameter(&mut self, key: &str, value: &str) -> Result<(), String> {
         if key.is_empty() || key.len() > 48 || value.len() > 512 || value.contains(['\r', '\n']) {
             return Err("Controller parameter is unsafe.".to_string());
         }
-        let response = self.request_line(&format!("S {key} {value}"))?;
         let expected = format!("PM1 PARAM_OK {key}");
+        let response = self.request_line_matching(&format!("S {key} {value}"), |line| {
+            line == expected || line.starts_with("PM1 ERROR")
+        })?;
         if response == expected {
             Ok(())
         } else {
@@ -343,22 +502,49 @@ impl BusInterface {
     pub fn save_device_archive_with_progress<F: FnMut(usize, usize)>(
         &mut self,
         bytes: &[u8],
-        mut progress: F,
+        progress: F,
     ) -> Result<DeviceCapabilities, String> {
+        self.save_device_archive_with_progress_and_cancel(bytes, progress, || false)
+    }
+
+    pub fn save_device_archive_with_progress_and_cancel<F: FnMut(usize, usize), C: Fn() -> bool>(
+        &mut self,
+        bytes: &[u8],
+        mut progress: F,
+        cancelled: C,
+    ) -> Result<DeviceCapabilities, String> {
+        if cancelled() {
+            return Err("Controller operation cancelled.".to_string());
+        }
         let capabilities = self.device_capabilities()?;
+        if cancelled() {
+            return Err("Controller operation cancelled.".to_string());
+        }
         check_capacity(bytes.len() as u64, capabilities)?;
         let checksum = crate::device_state::crc32(bytes);
-        let ready = self.request_line(&format!("W {} {checksum}", bytes.len()))?;
+        let ready = self.request_line_matching(&format!("W {} {checksum}", bytes.len()), |line| {
+            line.starts_with("PM1 READY") || line.starts_with("PM1 ERROR")
+        })?;
         self.expect_prefix(&ready, "PM1 READY")?;
         progress(0, bytes.len());
         let mut completed_bytes = 0;
         for chunk in bytes.chunks(PM1_CHUNK_RAW_BYTES) {
-            let accepted = self.request_line(&format!("D {}", BASE64_STANDARD.encode(chunk)))?;
+            if cancelled() {
+                return Err("Controller operation cancelled.".to_string());
+            }
+            let accepted = self.request_line_matching(&format!("D {}", BASE64_STANDARD.encode(chunk)), |line| {
+                line.starts_with("PM1 NEXT") || line.starts_with("PM1 ERROR")
+            })?;
             self.expect_prefix(&accepted, "PM1 NEXT")?;
             completed_bytes += chunk.len();
             progress(clamp_transfer_progress(completed_bytes, bytes.len()).0, bytes.len());
         }
-        let completed = self.request_line("E")?;
+        if cancelled() {
+            return Err("Controller operation cancelled.".to_string());
+        }
+        let completed = self.request_line_matching("E", |line| {
+            line.starts_with("PM1 SAVED") || line.starts_with("PM1 ERROR")
+        })?;
         let expected = format!("PM1 SAVED {} {checksum}", bytes.len());
         if completed != expected {
             return Err(format!("Controller did not confirm archive save: {completed}"));
@@ -373,9 +559,22 @@ impl BusInterface {
 
     pub fn load_device_archive_with_progress<F: FnMut(usize, usize)>(
         &mut self,
-        mut progress: F,
+        progress: F,
     ) -> Result<Option<Vec<u8>>, String> {
-        let header = self.request_line("G")?;
+        self.load_device_archive_with_progress_and_cancel(progress, || false)
+    }
+
+    pub fn load_device_archive_with_progress_and_cancel<F: FnMut(usize, usize), C: Fn() -> bool>(
+        &mut self,
+        mut progress: F,
+        cancelled: C,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if cancelled() {
+            return Err("Controller operation cancelled.".to_string());
+        }
+        let header = self.request_line_matching("G", |line| {
+            line == "PM1 EMPTY" || line.starts_with("PM1 DATA") || line.starts_with("PM1 ERROR")
+        })?;
         if header == "PM1 EMPTY" {
             return Ok(None);
         }
@@ -388,6 +587,9 @@ impl BusInterface {
         let mut bytes = Vec::with_capacity(expected_length);
         progress(0, expected_length);
         loop {
+            if cancelled() {
+                return Err("Controller operation cancelled.".to_string());
+            }
             let line = self.read_response_line()?;
             if line == "PM1 END" { break; }
             let encoded = line.strip_prefix("D ").ok_or_else(|| format!("Unexpected archive data line: {line}"))?;
@@ -408,8 +610,65 @@ impl BusInterface {
     }
 
     fn request_line(&mut self, request: &str) -> Result<String, String> {
+        self.ensure_not_aborted()?;
         self.transmit_packet(request)?;
         self.read_response_line()
+    }
+
+    fn request_line_matching<F: Fn(&str) -> bool>(
+        &mut self,
+        request: &str,
+        matches: F,
+    ) -> Result<String, String> {
+        self.ensure_not_aborted()?;
+        self.transmit_packet(request)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.ensure_not_aborted()?;
+            let line = self.read_response_line()?;
+            if matches(&line) {
+                return Ok(line);
+            }
+            if line.starts_with("PM1 ERROR") || Instant::now() >= deadline {
+                return Ok(line);
+            }
+        }
+    }
+
+    pub fn load_hot_parameters(&mut self) -> Result<BTreeMap<String, String>, String> {
+        let header = self.request_line_matching("L", |line| {
+            line.starts_with("PM1 PARAMS") || line.starts_with("PM1 ERROR")
+        })?;
+        let expected = parse_hot_parameters_header(&header)?;
+        let mut lines = Vec::with_capacity(expected);
+        loop {
+            let line = self.read_response_line()?;
+            if line == "PM1 PARAMS END" {
+                break;
+            }
+            if line.starts_with("PM1 PARAMS") || line.starts_with("PM1 ERROR") {
+                return Err(format!("Unexpected controller hot-parameter response: {line}"));
+            }
+            lines.push(line);
+            if lines.len() > expected {
+                return Err("Controller returned more hot parameters than announced.".to_string());
+            }
+        }
+        if lines.len() != expected {
+            return Err(format!(
+                "Controller hot-parameter count mismatch: expected {expected}, received {}.",
+                lines.len()
+            ));
+        }
+        parse_hot_parameters_lines(&lines)
+    }
+
+    fn ensure_not_aborted(&self) -> Result<(), String> {
+        if self.abort.load(Ordering::Acquire) {
+            Err("Controller operation cancelled.".to_string())
+        } else {
+            Ok(())
+        }
     }
 
     fn expect_prefix(&self, line: &str, prefix: &str) -> Result<(), String> {
@@ -421,14 +680,23 @@ impl BusInterface {
     }
 
     fn read_response_line(&mut self) -> Result<String, String> {
+        self.ensure_not_aborted()?;
         self.ensure_attached()?;
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
-            let line = match self.active_stream.as_mut() {
-                Some(ControllerTransport::Rp2040Hid(device)) => Self::hid_read_line_with_timeout(device, PM1_HID_REPLY_TIMEOUT),
-                Some(ControllerTransport::DirectEsp32(stream)) => Self::serial_read_line_with_timeout(stream, PM1_REPLY_TIMEOUT),
-                None => return Err("Controller disconnected".to_string()),
-            }?;
+            self.ensure_not_aborted()?;
+            if let Some(error) = self.event_error.take() {
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Controller did not answer in time.".to_string());
+            }
+            let line = self.receive_transport_line(remaining.min(PM1_REPLY_TIMEOUT))?;
+            if line.starts_with("PM1 EVENT ") {
+                self.accept_event_line(&line);
+                continue;
+            }
             let trimmed = line.trim_start();
             if trimmed.is_empty()
                 || trimmed.starts_with('\x1b')
@@ -436,18 +704,71 @@ impl BusInterface {
                 || (!trimmed.starts_with("PM1") && !trimmed.starts_with("F ") && !trimmed.starts_with("D "))
             {
                 if Instant::now() >= deadline {
+                    self.console(ConsoleKind::Rx, line.clone());
                     return Ok(line);
                 }
                 continue;
             }
+            self.console(ConsoleKind::Rx, line.clone());
             return Ok(line);
         }
     }
 
-    fn serial_read_line_with_timeout(stream: &mut Box<dyn SerialPort>, timeout: Duration) -> Result<String, String> {
+    fn receive_transport_line(&mut self, timeout: Duration) -> Result<String, String> {
+        let receiver = self.event_receiver.as_ref().ok_or_else(|| "Controller reader is not running".to_string())?;
+        match receiver.recv_timeout(timeout) {
+            Ok(TransportLine::Line(line)) => Ok(line),
+            Ok(TransportLine::Error(error)) => Err(error),
+            Err(RecvTimeoutError::Timeout) => Err("Controller did not answer in time.".to_string()),
+            Err(RecvTimeoutError::Disconnected) => Err("Controller reader disconnected".to_string()),
+        }
+    }
+
+    fn drain_transport_lines(&mut self) {
+        loop {
+            let item = self.event_receiver.as_ref().and_then(|receiver| receiver.try_recv().ok());
+            let Some(item) = item else { break };
+            match item {
+                TransportLine::Line(line) if line.starts_with("PM1 EVENT ") => self.accept_event_line(&line),
+                TransportLine::Line(line) => self.console(ConsoleKind::Rx, line),
+                TransportLine::Error(error) => self.event_error = Some(error),
+            }
+        }
+    }
+
+    fn accept_event_line(&mut self, line: &str) {
+        match parse_event_line(line) {
+            Ok(event) => {
+                let cursor = event.cursor();
+                let observation = self.event_sequence.observe(cursor);
+                match observation {
+                    SequenceObservation::Gap | SequenceObservation::BootChanged => {
+                        self.event_resync_required = true;
+                        self.console(ConsoleKind::Error, format!("event sequence gap at {}:{}", cursor.boot_id, cursor.sequence));
+                    }
+                    SequenceObservation::Duplicate => {}
+                    SequenceObservation::First | SequenceObservation::Contiguous => {}
+                }
+                if !matches!(observation, SequenceObservation::Duplicate) {
+                    self.event_queue.push_back(event);
+                }
+                let _ = self.transmit_packet(&event_ack_command(cursor));
+            }
+            Err(error) => {
+                let detailed = format!("{error}: {line}");
+                self.event_error = Some(detailed.clone());
+                self.console(ConsoleKind::Error, detailed);
+            }
+        }
+    }
+
+    fn serial_read_line_with_timeout(stream: &mut Box<dyn SerialPort>, timeout: Duration, abort: &AtomicBool) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
         let mut output = Vec::with_capacity(96);
         while Instant::now() < deadline {
+            if abort.load(Ordering::Acquire) {
+                return Err("Controller operation cancelled.".to_string());
+            }
             let mut byte = [0_u8; 1];
             match stream.read(&mut byte) {
                 Ok(1) if byte[0] == b'\n' || byte[0] == b'\r' => {
@@ -481,10 +802,13 @@ impl BusInterface {
                 | (if (index + 1) * HID_FRAGMENT_BYTES >= bytes.len() { HID_FLAG_END } else { 0 });
             report[2] = part.len() as u8;
             report[3..3 + part.len()].copy_from_slice(part);
-            // hidapi expects the report ID in byte zero; the remaining 19
-            // bytes are the descriptor's interrupt OUT payload.
-            device.write(&report)
-                .map_err(|error| format!("RP2040 HID write failed: {error}"))?;
+            // Use HIDAPI's control SET_REPORT path. On Windows, WriteFile
+            // can report success for this RP2040 interrupt OUT endpoint while
+            // TinyUSB never delivers the packet to the callback. The bridge
+            // exposes an equal-sized feature report so hidapi can use this
+            // reliable control path instead.
+            device.send_output_report(&report)
+                .map_err(|error| format!("RP2040 HID output report failed: {error}"))?;
         }
         Ok(())
     }
@@ -495,8 +819,8 @@ impl BusInterface {
         report[0] = HID_REPORT_ID;
         report[1] = HID_RESET_FLAG;
         report[2] = 0;
-        device.write(&report)
-            .map_err(|error| format!("RP2040 HID reset failed: {error}"))?;
+        device.send_output_report(&report)
+            .map_err(|error| format!("RP2040 HID reset output report failed: {error}"))?;
         let deadline = Instant::now() + Duration::from_millis(600);
         while Instant::now() < deadline {
             let mut read_buf = [0_u8; HID_REPORT_BYTES + 1];
@@ -517,11 +841,14 @@ impl BusInterface {
         Ok(())
     }
 
-    fn hid_read_line_with_timeout(device: &HidDevice, timeout: Duration) -> Result<String, String> {
+    fn hid_read_line_with_timeout(device: &HidDevice, timeout: Duration, abort: &AtomicBool) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
         let mut output = Vec::with_capacity(96);
         let mut started = false;
         while Instant::now() < deadline {
+            if abort.load(Ordering::Acquire) {
+                return Err("Controller operation cancelled.".to_string());
+            }
             let remaining_ms = (deadline.saturating_duration_since(Instant::now()).as_millis() as i32).max(1);
             let mut read_buf = [0_u8; HID_REPORT_BYTES + 1];
             let received = device.read_timeout(&mut read_buf, remaining_ms)
@@ -559,10 +886,60 @@ impl BusInterface {
                 while matches!(output.last(), Some(b'\n' | b'\r')) {
                     output.pop();
                 }
-                return String::from_utf8(output).map_err(|_| "Controller sent a non-text response.".to_string());
+                match String::from_utf8(output) {
+                    Ok(line) => return Ok(line),
+                    Err(_) => {
+                        // A reset can leave one stale binary MI_01 fragment
+                        // in the Windows HID read queue.  It is not a PM1
+                        // response and must not terminate the long-lived
+                        // reader; discard this frame and wait for the next
+                        // START fragment.  Sequence tracking will request a
+                        // fresh snapshot if the discarded frame was an event.
+                        output = Vec::with_capacity(96);
+                        started = false;
+                    }
+                }
             }
         }
         Err("Controller did not answer in time.".to_string())
+    }
+}
+
+fn parse_event_ready_cursor(line: &str) -> Option<EventCursor> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    if fields.len() < 5 || fields[0] != "PM1" || fields[1] != "EVENTS" || fields[2] != "READY" {
+        return None;
+    }
+    let boot_id = fields.iter().find_map(|field| field.strip_prefix("boot=")?.parse().ok())?;
+    let sequence = fields.iter().find_map(|field| field.strip_prefix("seq=")?.parse().ok())?;
+    Some(EventCursor { boot_id, sequence })
+}
+
+fn reader_loop(transport: ReaderTransport, stop: Arc<AtomicBool>, sender: Sender<TransportLine>) {
+    let mut transport = transport;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let result = match &mut transport {
+            ReaderTransport::Rp2040Hid(device) => BusInterface::hid_read_line_with_timeout(device, Duration::from_millis(100), &stop),
+            ReaderTransport::DirectEsp32(stream) => {
+                BusInterface::serial_read_line_with_timeout(stream, Duration::from_millis(100), &stop)
+            }
+        };
+        match result {
+            Ok(line) => {
+                if sender.send(TransportLine::Line(line)).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error == "Controller did not answer in time." => continue,
+            Err(_error) if stop.load(Ordering::Acquire) => break,
+            Err(error) => {
+                let _ = sender.send(TransportLine::Error(error));
+                break;
+            }
+        }
     }
 }
 
@@ -572,7 +949,7 @@ pub type SharedBus = Arc<Mutex<BusInterface>>;
 mod tests {
     use super::{
         check_capacity, clamp_transfer_progress, parse_pm1_caps, parse_pmfw_data_header,
-        parse_runtime_status,
+        parse_hot_parameters_header, parse_hot_parameters_lines, parse_runtime_status,
         DeviceCapabilities,
     };
 
@@ -618,6 +995,16 @@ mod tests {
     }
 
     #[test]
+    fn abort_handle_is_safe_to_use_while_the_bus_mutex_is_busy() {
+        let bus = super::BusInterface::create_instance();
+        let abort = bus.abort_handle();
+        abort.request();
+        assert!(abort.is_requested());
+        abort.clear();
+        assert!(!abort.is_requested());
+    }
+
+    #[test]
     fn parses_profile_firmware_header_and_empty_reply() {
         assert_eq!(parse_pmfw_data_header("PM1 FW_EMPTY").unwrap(), None);
         assert_eq!(
@@ -641,6 +1028,195 @@ mod tests {
         assert!(status.keyboard_crouch);
         assert!(!status.keyboard_ads);
     }
+
+    #[test]
+    fn runtime_status_keeps_spaces_in_pmfw_profile_identifiers() {
+        let status = parse_runtime_status(
+            "PM1 RUNTIME enabled=1 streaming=0 active=Custom SMG crouch=0 k_crouch=0 k_ads=0",
+        )
+        .expect("runtime status with a spaced profile id");
+        assert_eq!(status.active_profile, "Custom SMG");
+    }
+
+    #[test]
+    fn parse_hot_parameters_preserves_spaces_and_last_duplicate_value() {
+        let lines = vec![
+            "sensitivity 1.25".to_string(),
+            "crouch_bind Left Ctrl".to_string(),
+            "active_weapon Custom SMG".to_string(),
+            "sensitivity 1.50".to_string(),
+        ];
+        let parameters = parse_hot_parameters_lines(&lines).expect("hot parameters");
+        assert_eq!(parameters.get("sensitivity").map(String::as_str), Some("1.50"));
+        assert_eq!(parameters.get("crouch_bind").map(String::as_str), Some("Left Ctrl"));
+        assert_eq!(parameters.get("active_weapon").map(String::as_str), Some("Custom SMG"));
+    }
+
+    #[test]
+    fn parse_hot_parameters_rejects_malformed_lines_and_headers() {
+        assert_eq!(parse_hot_parameters_header("PM1 PARAMS 3").unwrap(), 3);
+        assert!(parse_hot_parameters_header("PM1 PARAMS nope").is_err());
+        assert!(parse_hot_parameters_header("PM1 CAPS 1 1 0 0").is_err());
+        assert!(parse_hot_parameters_lines(&["missing-value".to_string()]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ESP32 controller on COM11"]
+    fn direct_com_session_subscribes_to_events_without_runtime_polling() -> Result<(), String> {
+        let diagnostics = crate::console_log::ConsoleLog::new();
+        let mut bus = super::BusInterface::create_instance();
+        bus.set_console_log(diagnostics.clone());
+        bus.attach("COM11")?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let entries = diagnostics.snapshot(crate::console_log::ConsoleFilter::All);
+        assert!(entries.iter().any(|entry| entry.kind == crate::console_log::ConsoleKind::Tx
+            && entry.text == "SUBSCRIBE EVENTS"));
+        assert!(!entries.iter().any(|entry| entry.kind == crate::console_log::ConsoleKind::Tx
+            && entry.text == "T"));
+        bus.detach();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge"]
+    fn hidden_bridge_answers_caps_after_runtime_event() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        let diagnostics = crate::console_log::ConsoleLog::new();
+        bus.set_console_log(diagnostics.clone());
+        bus.attach(&bridge)?;
+        let original = bus.runtime_status()?.active_profile;
+        let result = (|| -> Result<(), String> {
+            for index in 0..10 {
+                bus.set_hot_parameter("active_weapon", "THOMPSON")
+                    .map_err(|error| format!("set {index}: {error}"))?;
+                let capabilities = bus.device_capabilities()
+                    .map_err(|error| format!("Q {index}: {error}"))?;
+                assert!(capabilities.total_bytes > 0);
+            }
+            Ok(())
+        })();
+        let restore = bus.set_hot_parameter("active_weapon", &original);
+        if let Err(error) = &result {
+            for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+            }
+            eprintln!("sequence failure: {error}");
+        }
+        bus.detach();
+        result?;
+        restore
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge"]
+    fn hidden_bridge_switches_and_reports_active_profiles() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        bus.attach(&bridge)?;
+        let firmware = bus
+            .load_profile_firmware()
+            .map_err(|error| format!("load PMFW: {error}"))?
+            .ok_or_else(|| "The hidden bridge has no PMFW package.".to_string())?;
+        let parsed = crate::profile_firmware::ProfileFirmware::parse(&firmware)?;
+        let ak47 = parsed.profile("AK47").ok_or_else(|| "AK47 is missing from controller PMFW.".to_string())?;
+        let sar = parsed.profile("SAR").ok_or_else(|| "SAR is missing from controller PMFW.".to_string())?;
+        if ak47.points == sar.points {
+            return Err("AK47 and SAR contain the same trajectory on the controller.".to_string());
+        }
+        let original = bus.runtime_status()?.active_profile;
+
+        let outcome = (|| -> Result<(), String> {
+            for profile in ["SAR", "AK47"] {
+                bus.set_hot_parameter("active_weapon", profile)?;
+                let reported = bus.runtime_status()?.active_profile;
+                if reported != profile {
+                    return Err(format!("Expected {profile} after activation, controller reports {reported}."));
+                }
+            }
+            Ok(())
+        })();
+        let restore = bus.set_hot_parameter("active_weapon", &original);
+        bus.detach();
+        outcome?;
+        restore
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge"]
+    fn hidden_bridge_accepts_every_pmfw_profile_identifier() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        let diagnostics = crate::console_log::ConsoleLog::new();
+        bus.set_console_log(diagnostics.clone());
+        let dump_diagnostics = || {
+            for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+            }
+        };
+        if let Err(error) = bus.attach(&bridge) {
+            dump_diagnostics();
+            return Err(format!("attach: {error}"));
+        }
+        let firmware = match bus.load_profile_firmware() {
+            Ok(firmware) => firmware,
+            Err(error) => {
+                dump_diagnostics();
+                return Err(format!("load PMFW: {error}"));
+            }
+        }
+        .ok_or_else(|| "The hidden bridge has no PMFW package.".to_string())?;
+        let parsed = crate::profile_firmware::ProfileFirmware::parse(&firmware)?;
+        let original = bus.runtime_status()?.active_profile;
+        let outcome = (|| -> Result<(), String> {
+            for profile in &parsed.profiles {
+                bus.set_hot_parameter("active_weapon", &profile.id)
+                    .map_err(|error| format!("set {}: {error}", profile.id))?;
+                let reported = bus
+                    .runtime_status()
+                    .map_err(|error| format!("read {}: {error}", profile.id))?
+                    .active_profile;
+                if reported != profile.id {
+                    return Err(format!(
+                        "Expected {} after activation, controller reports {}.",
+                        profile.id, reported
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        let restore = bus.set_hot_parameter("active_weapon", &original);
+        bus.detach();
+        outcome?;
+        restore
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge"]
+    fn hidden_bridge_can_complete_an_archive_round_trip() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        bus.attach(&bridge)?;
+        let archive = bus
+            .load_device_archive()?
+            .ok_or_else(|| "The controller has no archive to round-trip.".to_string())?;
+        bus.save_device_archive(&archive)?;
+        bus.detach();
+        Ok(())
+    }
+
 }
 
 fn parse_pmfw_data_header(line: &str) -> Result<Option<(usize, u32)>, String> {
@@ -663,34 +1239,70 @@ fn parse_pmfw_data_header(line: &str) -> Result<Option<(usize, u32)>, String> {
     Ok(Some((length, checksum)))
 }
 
+fn parse_hot_parameters_header(line: &str) -> Result<usize, String> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    if fields.len() != 3 || fields[0] != "PM1" || fields[1] != "PARAMS" {
+        return Err(format!("Unexpected controller hot-parameter response: {line}"));
+    }
+    fields[2]
+        .parse::<usize>()
+        .map_err(|_| "Invalid controller hot-parameter count.".to_string())
+}
+
+fn parse_hot_parameters_lines(lines: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut parameters = BTreeMap::new();
+    for line in lines {
+        let Some((key, value)) = line.split_once(char::is_whitespace) else {
+            return Err(format!("Malformed controller hot parameter: {line}"));
+        };
+        let key = key.trim();
+        let value = value.trim_start();
+        if key.is_empty() || value.is_empty() {
+            return Err(format!("Malformed controller hot parameter: {line}"));
+        }
+        parameters.insert(key.to_string(), value.to_string());
+    }
+    Ok(parameters)
+}
+
+#[allow(dead_code)]
 fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
     let payload = line
         .strip_prefix("PM1 RUNTIME ")
         .ok_or_else(|| format!("Unexpected runtime response: {line}"))?;
-    let mut values = std::collections::BTreeMap::new();
-    for field in payload.split_whitespace() {
-        let (key, value) = field
-            .split_once('=')
-            .ok_or_else(|| format!("Malformed runtime field: {field}"))?;
-        values.insert(key, value);
-    }
-    let bool_field = |key: &str| match values.get(key).copied() {
-        Some("0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(value) => Err(format!("Invalid runtime flag {key}={value}")),
-        None => Err(format!("Missing runtime field {key}")),
+    // Profile identifiers are PMFW data, not tokens: `Custom SMG` and
+    // `PROTOTYPE 17` legitimately contain spaces.  Parse the fixed status
+    // fields by their separators and keep the complete active identifier
+    // between `active=` and ` crouch=` instead of splitting the whole line.
+    let token_field = |key: &str| {
+        payload
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(key))
+            .ok_or_else(|| format!("Missing runtime field {key}"))
     };
-    let active_profile = values
-        .get("active")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "Missing runtime field active".to_string())?
-        .to_string();
+    let bool_field = |key: &str| match token_field(key)? {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        value => Err(format!("Invalid runtime flag {key}{value}")),
+    };
+    let active_start = payload
+        .find("active=")
+        .map(|index| index + "active=".len())
+        .ok_or_else(|| "Missing runtime field active".to_string())?;
+    let active_end = payload[active_start..]
+        .find(" crouch=")
+        .map(|index| active_start + index)
+        .ok_or_else(|| "Missing runtime field crouch".to_string())?;
+    let active_profile = payload[active_start..active_end].trim();
+    if active_profile.is_empty() {
+        return Err("Missing runtime field active".to_string());
+    }
     Ok(ControllerRuntimeStatus {
-        macro_enabled: bool_field("enabled")?,
-        streaming: bool_field("streaming")?,
-        active_profile,
-        crouching: bool_field("crouch")?,
-        keyboard_crouch: bool_field("k_crouch")?,
-        keyboard_ads: bool_field("k_ads")?,
+        macro_enabled: bool_field("enabled=")?,
+        streaming: bool_field("streaming=")?,
+        active_profile: active_profile.to_string(),
+        crouching: bool_field("crouch=")?,
+        keyboard_crouch: bool_field("k_crouch=")?,
+        keyboard_ads: bool_field("k_ads=")?,
     })
 }
