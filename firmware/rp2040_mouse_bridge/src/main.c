@@ -555,8 +555,10 @@ static void flush_hid_output(void)
         const int8_t x = joystick_axis_from_delta(pending_event.x);
         const int8_t y = joystick_axis_from_delta(pending_event.y);
         // TUD_HID_REPORT_DESC_GAMEPAD(): X/Y/Z/Rz/Rx/Ry, hat, 32 buttons.
-        gamepad[0] = (uint8_t)x;
-        gamepad[1] = (uint8_t)y;
+        // The reference host maps mouse motion to Z/Rz (the right stick),
+        // which is the camera/cursor stick used by the target games.
+        gamepad[2] = (uint8_t)x;
+        gamepad[3] = (uint8_t)y;
         gamepad[6] = 0;
         gamepad[7] = (uint8_t)(pending_event.buttons & 0xFFu);
         gamepad[8] = (uint8_t)((pending_event.buttons >> 8u) & 0xFFu);

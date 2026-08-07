@@ -72,5 +72,7 @@ fn joystick_mode_uses_standard_gamepad_report_and_maps_mouse_direction() {
     assert!(descriptor_header.contains("CFG_TUD_HID_EP_BUFSIZE_GAMEPAD  11"));
     assert!(bridge.contains("joystick_axis_from_delta"));
     assert!(bridge.contains("delta > 0 ? 127 : (delta < 0 ? -127 : 0)"));
+    assert!(bridge.contains("gamepad[2] = (uint8_t)x"));
+    assert!(bridge.contains("gamepad[3] = (uint8_t)y"));
     assert!(bridge.contains("JOYSTICK_IDLE_TIMEOUT_MS"));
 }
