@@ -1,9 +1,38 @@
 //! Controller-owned context values shared by the desktop transport and UI.
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GameId {
     Rust,
     Apex,
+}
+
+/// Numeric context identifiers used on the neutral PM1 wire protocol.
+///
+/// The UI keeps the friendly `GameId` names, while transport frames use only
+/// these stable IDs so protocol logs do not carry game-specific labels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProtocolContext {
+    Primary,
+    Secondary,
+}
+
+impl ProtocolContext {
+    pub const fn wire_id(self) -> u8 {
+        match self {
+            Self::Primary => 0,
+            Self::Secondary => 1,
+        }
+    }
+
+    pub fn parse_wire_id(value: &str) -> Option<Self> {
+        match value.trim() {
+            "0" => Some(Self::Primary),
+            "1" => Some(Self::Secondary),
+            _ => None,
+        }
+    }
 }
 
 impl GameId {

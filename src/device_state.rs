@@ -6,10 +6,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::SavedControlState;
+use crate::apex_state::ApexSettings;
+use crate::game_context::ProtocolContext;
 use crate::macro_vault::MacroVault;
 use crate::presets::{MacroPreset, PresetStore};
 
 pub const DEVICE_ARCHIVE_VERSION: u32 = 1;
+pub const DEVICE_ARCHIVE_VERSION_V2: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultFile {
@@ -105,6 +108,85 @@ impl DeviceArchive {
 
 pub fn crc32(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
+}
+
+/// Game-scoped archive envelope used by the neutral context protocol.
+/// Version 1 archives are converted to this shape as `Primary` by `decode`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceArchiveV2 {
+    pub format_version: u32,
+    pub created_at_utc: String,
+    pub context: ProtocolContext,
+    #[serde(default)]
+    pub control_state: Option<SavedControlState>,
+    #[serde(default)]
+    pub apex_settings: Option<ApexSettings>,
+    pub macro_vault: VaultArchive,
+    #[serde(default)]
+    pub presets: BTreeMap<String, MacroPreset>,
+}
+
+impl DeviceArchiveV2 {
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| format!("Invalid device archive: {error}"))?;
+        let version = value
+            .get("format_version")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "Device archive has no format version".to_string())? as u32;
+        if version == DEVICE_ARCHIVE_VERSION {
+            let legacy: DeviceArchive = serde_json::from_value(value)
+                .map_err(|error| format!("Invalid device archive: {error}"))?;
+            legacy.macro_vault.validate()?;
+            return Ok(Self {
+                format_version: DEVICE_ARCHIVE_VERSION_V2,
+                created_at_utc: legacy.created_at_utc,
+                context: ProtocolContext::Primary,
+                control_state: Some(legacy.control_state),
+                apex_settings: None,
+                macro_vault: legacy.macro_vault,
+                presets: legacy.presets,
+            });
+        }
+        if version != DEVICE_ARCHIVE_VERSION_V2 {
+            return Err(format!("Unsupported device archive format {version}."));
+        }
+        let archive: Self = serde_json::from_value(value)
+            .map_err(|error| format!("Invalid device archive: {error}"))?;
+        archive.macro_vault.validate()?;
+        match archive.context {
+            ProtocolContext::Primary if archive.control_state.is_some() && archive.apex_settings.is_none() => Ok(archive),
+            ProtocolContext::Secondary if archive.control_state.is_none() && archive.apex_settings.is_some() => Ok(archive),
+            ProtocolContext::Primary => Err("Primary archive must contain only control_state".to_string()),
+            ProtocolContext::Secondary => Err("Secondary archive must contain only apex_settings".to_string()),
+        }
+    }
+
+    pub fn from_apex(settings: ApexSettings, vault: VaultArchive, presets: BTreeMap<String, MacroPreset>) -> Result<Vec<u8>, String> {
+        vault.validate()?;
+        serde_json::to_vec(&Self {
+            format_version: DEVICE_ARCHIVE_VERSION_V2,
+            created_at_utc: Utc::now().to_rfc3339(),
+            context: ProtocolContext::Secondary,
+            control_state: None,
+            apex_settings: Some(settings),
+            macro_vault: vault,
+            presets,
+        }).map_err(|error| format!("Cannot serialize Apex device archive: {error}"))
+    }
+
+    pub fn from_rust(state: SavedControlState, vault: VaultArchive, presets: BTreeMap<String, MacroPreset>) -> Result<Vec<u8>, String> {
+        vault.validate()?;
+        serde_json::to_vec(&Self {
+            format_version: DEVICE_ARCHIVE_VERSION_V2,
+            created_at_utc: Utc::now().to_rfc3339(),
+            context: ProtocolContext::Primary,
+            control_state: Some(state),
+            apex_settings: None,
+            macro_vault: vault,
+            presets,
+        }).map_err(|error| format!("Cannot serialize Rust device archive: {error}"))
+    }
 }
 
 pub fn archive_identity(bytes: &[u8]) -> Result<u32, String> {

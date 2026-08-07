@@ -1,6 +1,11 @@
 pub mod buffer_norm;
+pub mod apex_state;
+pub mod app_state;
 pub mod controller_events;
+pub mod device_state;
 pub mod game_context;
 pub mod kinematic;
+pub mod macro_vault;
 pub mod profile_firmware;
+pub mod presets;
 pub mod vector_profiles;

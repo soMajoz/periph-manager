@@ -1,4 +1,5 @@
 mod cli_console;
+mod apex_state;
 mod controller_events;
 mod bot_service;
 mod app_state;
