@@ -839,6 +839,14 @@ static void pm_command_task(void *)
     }
 }
 
+static void profile_reload_task(void *)
+{
+    while (true) {
+        state_protocol_process_pending_profile_reload();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
 static void mouse_uart_task(void *)
 {
     uint32_t last_heartbeat = esp_log_timestamp();
@@ -1108,6 +1116,9 @@ extern "C" void app_main(void)
     // stack.  4 KiB was enough for short status lines but overflowed during
     // long F/G streams and reset the ESP32 mid-transfer.
     xTaskCreatePinnedToCore(pm_command_task, "pm1_commands", 8192, nullptr, 3, nullptr, 0);
+    // Game-context changes schedule this low-priority worker instead of
+    // blocking the PM1 command task while LittleFS parses the package.
+    xTaskCreatePinnedToCore(profile_reload_task, "profile_reload", 8192, nullptr, 1, nullptr, 0);
     xTaskCreatePinnedToCore(response_uart_task, "rp_responses", 4096, nullptr, 3, nullptr, 0);
     if (direct_uart_result == ESP_OK || direct_uart_result == ESP_ERR_INVALID_STATE) {
         xTaskCreatePinnedToCore(direct_uart_protocol_task, "direct_uart_pm1", 4096, nullptr, 3, nullptr, 0);

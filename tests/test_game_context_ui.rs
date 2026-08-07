@@ -17,5 +17,6 @@ fn game_selector_lives_in_rust_navigation_instead_of_the_header() {
     let source = std::fs::read_to_string("src/main.rs")
         .expect("desktop source should be readable");
     assert!(source.contains("from_id_source(\"game_navigation_dropdown\")"));
+    assert!(source.contains(".width(ui.available_width())"));
     assert!(!source.contains("from_id_source(\"active_game_dropdown\")"));
 }

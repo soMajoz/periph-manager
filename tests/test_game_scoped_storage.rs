@@ -42,3 +42,17 @@ fn hot_parameter_bulk_reads_reuse_a_bounded_runtime_cache() {
     assert!(source.contains("hot_parameter_cache_lookup"));
     assert!(source.contains("hot_parameter_cache_store"));
 }
+
+#[test]
+fn active_game_switch_acks_before_profile_reload() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
+        .expect("ESP32 state protocol should be readable");
+    let context = source
+        .split("bool apply_context_value")
+        .nth(1)
+        .and_then(|rest| rest.split("void apply_keyboard_event").next())
+        .expect("active game context handler should be present");
+    assert!(context.contains("schedule_profile_reload"));
+    assert!(!context.contains("load_active_profile_firmware()"));
+    assert!(source.contains("state_protocol_process_pending_profile_reload"));
+}

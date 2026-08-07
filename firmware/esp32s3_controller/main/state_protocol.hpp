@@ -41,6 +41,10 @@ void state_protocol_mark_parameter_changed(const char *key, const char *value);
 void state_protocol_mark_metadata_changed(const char *changed);
 void state_protocol_mark_host_changed();
 void state_protocol_flush_events();
+// Profile files and their hot parameters can take seconds to parse on
+// LittleFS. Context commands only schedule the reload; a low-priority
+// firmware task performs it without blocking PM1 command replies.
+void state_protocol_process_pending_profile_reload();
 // Persists an execution-state change raised by the physical mouse callback.
 // This path has no desktop dependency.
 void state_protocol_store_macro_enabled(bool enabled);

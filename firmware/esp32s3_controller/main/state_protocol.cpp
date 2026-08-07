@@ -150,6 +150,25 @@ bool pending_active_profile_valid = false;
 char pending_active_profile[64] = {};
 HotParameterCacheEntry hot_parameter_cache[HOT_PARAMETER_CACHE_CAPACITY] = {};
 char hot_parameter_cache_game[8] = {};
+portMUX_TYPE profile_reload_mux = portMUX_INITIALIZER_UNLOCKED;
+bool profile_reload_pending = false;
+
+void schedule_profile_reload()
+{
+    portENTER_CRITICAL(&profile_reload_mux);
+    profile_reload_pending = true;
+    portEXIT_CRITICAL(&profile_reload_mux);
+}
+
+bool take_profile_reload_request()
+{
+    bool pending = false;
+    portENTER_CRITICAL(&profile_reload_mux);
+    pending = profile_reload_pending;
+    profile_reload_pending = false;
+    portEXIT_CRITICAL(&profile_reload_mux);
+    return pending;
+}
 
 void protocol_print(const char *format, ...)
 {
@@ -1448,9 +1467,8 @@ bool apply_context_value(const char *key, char *value)
         }
         strncpy(active_game, value, sizeof(active_game) - 1);
         active_game[sizeof(active_game) - 1] = '\0';
-        (void)load_active_profile_firmware();
+        schedule_profile_reload();
         state_protocol_mark_metadata_changed("game");
-        state_protocol_mark_runtime_changed();
         protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
         return true;
     }
@@ -1814,6 +1832,14 @@ void state_protocol_flush_events()
     if (snapshot_needed) emit_runtime_event(true);
     pump_subscriber(StateProtocolRoute::Rp2040);
     pump_subscriber(StateProtocolRoute::DirectUart);
+}
+
+void state_protocol_process_pending_profile_reload()
+{
+    if (!take_profile_reload_request()) return;
+    if (!load_active_profile_firmware()) {
+        ESP_LOGE(TAG, "deferred profile reload failed for active game %s", active_game);
+    }
 }
 
 const char *state_protocol_active_game()

@@ -375,7 +375,7 @@ impl TelebotDashboard {
                                         .strong()
                                         .color(if selected { TEXT } else { MUTED }),
                                 )
-                                .width((ui.available_width() - 22.0).max(0.0))
+                                .width(ui.available_width())
                                 .show_ui(ui, |ui| {
                                     for game in supported_games() {
                                         if ui
