@@ -49,3 +49,11 @@ impl InputMode {
         }
     }
 }
+
+pub const fn supported_games() -> &'static [GameId] {
+    &[GameId::Rust, GameId::Apex]
+}
+
+pub const fn navigation_labels() -> &'static [&'static str] {
+    &["RUST", "METHOD PACKS", "PRESETS", "PROFILE FIRMWARE", "CONSOLE", "SETTINGS"]
+}

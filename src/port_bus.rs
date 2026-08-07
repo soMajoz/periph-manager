@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use serialport::{SerialPort, SerialPortType};
 
 use crate::profile_firmware::ProfileFirmware;
+use crate::game_context::{GameId, InputMode};
 use crate::controller_events::{
     event_ack_command, parse_event_line, subscribe_command, ControllerEvent, EventCursor,
     EventSequenceTracker, SequenceObservation,
@@ -69,6 +70,8 @@ pub struct DeviceCapabilities {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerRuntimeStatus {
+    pub game: Option<GameId>,
+    pub input_mode: Option<InputMode>,
     pub macro_enabled: bool,
     pub streaming: bool,
     pub active_profile: String,
@@ -79,6 +82,12 @@ pub struct ControllerRuntimeStatus {
     pub kinematic_max_us: Option<u32>,
     pub kinematic_late_ticks: Option<u32>,
     pub kinematic_total_ticks: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSnapshot {
+    pub game: Option<GameId>,
+    pub input_mode: Option<InputMode>,
 }
 
 #[allow(dead_code)]
@@ -128,6 +137,8 @@ pub struct BusInterface {
     event_error: Option<String>,
     event_resync_required: bool,
     events_enabled: bool,
+    authoritative_game: Option<GameId>,
+    authoritative_input_mode: Option<InputMode>,
 }
 
 #[derive(Clone)]
@@ -155,6 +166,8 @@ impl BusInterface {
             event_error: None,
             event_resync_required: false,
             events_enabled: false,
+            authoritative_game: None,
+            authoritative_input_mode: None,
         }
     }
 
@@ -294,6 +307,8 @@ impl BusInterface {
         self.event_sequence = EventSequenceTracker::default();
         self.event_resync_required = false;
         self.events_enabled = false;
+        self.authoritative_game = None;
+        self.authoritative_input_mode = None;
     }
 
     /// Releases persistent operating system handles to eliminate open-handle traces in kernel monitoring tables
@@ -376,6 +391,17 @@ impl BusInterface {
     }
 
     pub fn event_resync_required(&self) -> bool { self.event_resync_required }
+
+    pub fn authoritative_snapshot(&mut self) -> Result<DeviceSnapshot, String> {
+        self.drain_transport_lines();
+        if self.authoritative_game.is_none() || self.authoritative_input_mode.is_none() {
+            return Err("Controller has not emitted a complete context snapshot.".to_string());
+        }
+        Ok(DeviceSnapshot {
+            game: self.authoritative_game,
+            input_mode: self.authoritative_input_mode,
+        })
+    }
 
     fn start_reader(&mut self, transport: ReaderTransport) {
         self.stop_reader();
@@ -522,6 +548,57 @@ impl BusInterface {
     #[allow(dead_code)]
     pub fn save_device_archive(&mut self, bytes: &[u8]) -> Result<DeviceCapabilities, String> {
         self.save_device_archive_with_progress(bytes, |_, _| {})
+    }
+
+    pub fn set_active_game(&mut self, game: GameId) -> Result<(), String> {
+        let expected = format!("PM1 PARAM_OK active_game {}", game.as_wire());
+        let response = self.request_line_matching(&format!("SET ACTIVE_GAME {}", game.as_wire()), |line| {
+            line == expected || line.starts_with("PM1 ERROR")
+        })?;
+        if response != expected {
+            return Err(format!("Controller rejected active game: {response}"));
+        }
+        self.wait_for_context_event(Some(game), None)
+    }
+
+    pub fn set_input_mode(&mut self, mode: InputMode) -> Result<(), String> {
+        let expected = format!("PM1 PARAM_OK input_mode {}", mode.as_wire());
+        let response = self.request_line_matching(&format!("SET INPUT_MODE {}", mode.as_wire()), |line| {
+            line == expected || line.starts_with("PM1 ERROR")
+        })?;
+        if response != expected {
+            return Err(format!("Controller rejected input mode: {response}"));
+        }
+        self.wait_for_context_event(None, Some(mode))
+    }
+
+    fn wait_for_context_event(&mut self, game: Option<GameId>, mode: Option<InputMode>) -> Result<(), String> {
+        let deadline = Instant::now() + PM1_REPLY_TIMEOUT;
+        loop {
+            if self.event_queue.iter().any(|event| match event {
+                ControllerEvent::Runtime(runtime) => {
+                    game.map_or(true, |expected| runtime.game == Some(expected)) &&
+                        mode.map_or(true, |expected| runtime.input_mode == Some(expected))
+                }
+                ControllerEvent::Metadata { game: event_game, input_mode, .. } => {
+                    game.map_or(true, |expected| *event_game == Some(expected)) &&
+                        mode.map_or(true, |expected| *input_mode == Some(expected))
+                }
+                _ => false,
+            }) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Controller did not confirm the requested context.".to_string());
+            }
+            let line = self.receive_transport_line(remaining.min(PM1_REPLY_TIMEOUT))?;
+            if line.starts_with("PM1 EVENT ") {
+                self.accept_event_line(&line);
+            } else if line.starts_with("PM1 ERROR") {
+                return Err(format!("Controller rejected context: {line}"));
+            }
+        }
     }
 
     pub fn save_device_archive_with_progress<F: FnMut(usize, usize)>(
@@ -787,6 +864,25 @@ impl BusInterface {
     fn accept_event_line(&mut self, line: &str) {
         match parse_event_line(line) {
             Ok(event) => {
+                match &event {
+                    ControllerEvent::Runtime(runtime) => {
+                        if runtime.game.is_some() {
+                            self.authoritative_game = runtime.game;
+                        }
+                        if runtime.input_mode.is_some() {
+                            self.authoritative_input_mode = runtime.input_mode;
+                        }
+                    }
+                    ControllerEvent::Metadata { game, input_mode, .. } => {
+                        if game.is_some() {
+                            self.authoritative_game = *game;
+                        }
+                        if input_mode.is_some() {
+                            self.authoritative_input_mode = *input_mode;
+                        }
+                    }
+                    _ => {}
+                }
                 let cursor = event.cursor();
                 let observation = self.event_sequence.observe(cursor);
                 match observation {
@@ -1394,6 +1490,16 @@ fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
             .map(Some)
             .map_err(|_| format!("Invalid runtime metric {key}{value}"))
     };
+    let optional_game = payload
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("game="))
+        .map(|value| GameId::parse(value).ok_or_else(|| format!("Invalid runtime game {value}")))
+        .transpose()?;
+    let optional_input_mode = payload
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("input="))
+        .map(|value| InputMode::parse(value).ok_or_else(|| format!("Invalid runtime input mode {value}")))
+        .transpose()?;
     let active_start = payload
         .find("active=")
         .map(|index| index + "active=".len())
@@ -1407,6 +1513,8 @@ fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
         return Err("Missing runtime field active".to_string());
     }
     Ok(ControllerRuntimeStatus {
+        game: optional_game,
+        input_mode: optional_input_mode,
         macro_enabled: bool_field("enabled=")?,
         streaming: bool_field("streaming=")?,
         active_profile: active_profile.to_string(),

@@ -18,6 +18,7 @@ mod vector_profiles;
 
 use std::collections::BTreeMap;
 use std::env;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use event_dispatcher::EventDispatcher;
 use controller_events::ControllerEvent;
+use game_context::{supported_games, GameId, InputMode};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
 use device_state::RestoredState;
@@ -150,6 +152,10 @@ fn main() -> Result<(), eframe::Error> {
                 console_auto_scroll: true,
                 console_scroll_offset: 0.0,
                 console_scroll_drag_grab: None,
+                active_game: GameId::Rust,
+                input_mode: InputMode::Mouse,
+                pending_context_request: None,
+                context_receiver: None,
             }))
         }),
     )
@@ -233,6 +239,10 @@ struct TelebotDashboard {
     console_auto_scroll: bool,
     console_scroll_offset: f32,
     console_scroll_drag_grab: Option<f32>,
+    active_game: GameId,
+    input_mode: InputMode,
+    pending_context_request: Option<ContextRequest>,
+    context_receiver: Option<Receiver<Result<(ContextRequest, Option<Vec<u8>>), String>>>,
 }
 
 impl Drop for TelebotDashboard {
@@ -247,6 +257,13 @@ enum DashboardPage {
     Presets,
     Firmware,
     Console,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContextRequest {
+    Game(GameId),
+    InputMode(InputMode),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -308,6 +325,7 @@ impl eframe::App for TelebotDashboard {
                                 DashboardPage::MacroPacks => self.render_macro_packs_page(ui),
                                 DashboardPage::Presets => self.render_presets_page(ui),
                                 DashboardPage::Firmware => self.render_firmware_page(ui),
+                                DashboardPage::Settings => self.render_settings_page(ui),
                                 DashboardPage::Console => unreachable!(),
                                 DashboardPage::Control => unreachable!(),
                             });
@@ -333,13 +351,14 @@ impl eframe::App for TelebotDashboard {
 
 impl TelebotDashboard {
     fn render_navigation(&mut self, ui: &mut egui::Ui) {
-        ui.columns(5, |columns| {
+        ui.columns(6, |columns| {
             for (index, (page, label)) in [
-                (DashboardPage::Control, "CONTROL"),
+                (DashboardPage::Control, "RUST"),
                 (DashboardPage::MacroPacks, "METHOD PACKS"),
                 (DashboardPage::Presets, "PRESETS"),
                 (DashboardPage::Firmware, "PROFILE FIRMWARE"),
                 (DashboardPage::Console, "CONSOLE"),
+                (DashboardPage::Settings, "SETTINGS"),
             ].into_iter().enumerate() {
                 let selected = self.page == page;
                 let button = egui::Button::new(RichText::new(label).size(10.0).strong().color(if selected { TEXT } else { MUTED }))
@@ -362,6 +381,32 @@ impl TelebotDashboard {
             render_fill_panel_card(&mut columns[0], "ACTIVE PROFILE MODULES", "Modules are saved independently for each weapon.", 156.0, |ui, this| this.render_weapon_modules(ui), self);
             render_fill_panel_card(&mut columns[1], "ACTIVE CONTROLS", "Global behavior and input bindings.", 156.0, |ui, this| this.render_controls(ui), self);
         });
+    }
+
+    fn render_settings_page(&mut self, ui: &mut egui::Ui) {
+        render_panel_card(ui, "INPUT SETTINGS", "Output mode is stored and confirmed by ESP32-S3.", 0.0, |ui, this| {
+            ui.label(RichText::new("MOUSE OUTPUT MODE").size(10.0).strong().color(MUTED));
+            ui.horizontal(|ui| {
+                let mouse_selected = this.input_mode == InputMode::Mouse;
+                if ui.selectable_label(mouse_selected, RichText::new("MOUSE").color(if mouse_selected { TEXT } else { MUTED })).clicked() {
+                    this.request_context_change(ContextRequest::InputMode(InputMode::Mouse));
+                }
+                let joystick_selected = this.input_mode == InputMode::Joystick;
+                if ui.selectable_label(joystick_selected, RichText::new("JOYSTICK").color(if joystick_selected { TEXT } else { MUTED })).clicked() {
+                    this.request_context_change(ContextRequest::InputMode(InputMode::Joystick));
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("KEYBOARD INTERFACE").size(10.0).strong().color(MUTED));
+            ui.label(RichText::new("ENUMERATED / IDLE (reserved for future keyboard input)").size(11.0).color(TEXT));
+            if let Some(request) = this.pending_context_request {
+                ui.add_space(8.0);
+                ui.label(RichText::new(match request {
+                    ContextRequest::Game(game) => format!("Switching game to {}…", game.as_wire()),
+                    ContextRequest::InputMode(mode) => format!("Switching input to {}…", mode.as_wire()),
+                }).size(11.0).color(MUTED));
+            }
+        }, self);
     }
 
     fn render_console_page(&mut self, ui: &mut egui::Ui) {
@@ -571,7 +616,7 @@ impl TelebotDashboard {
         }, self);
     }
 
-    fn render_header(&self, ui: &mut egui::Ui) {
+    fn render_header(&mut self, ui: &mut egui::Ui) {
         Frame::default()
             .fill(SURFACE)
             .stroke(Stroke::new(1.0, BORDER))
@@ -595,6 +640,17 @@ impl TelebotDashboard {
                             if self.connected { "LINK ACTIVE" } else { "LINK OFFLINE" },
                             self.connected,
                         );
+                        ui.add_space(12.0);
+                        egui::ComboBox::from_id_source("active_game_dropdown")
+                            .selected_text(RichText::new(self.active_game.as_wire()).color(TEXT))
+                            .width(92.0)
+                            .show_ui(ui, |ui| {
+                                for game in supported_games() {
+                                    if ui.selectable_label(self.active_game == *game, game.as_wire()).clicked() {
+                                        self.request_context_change(ContextRequest::Game(*game));
+                                    }
+                                }
+                            });
                     });
                 });
             });
@@ -1352,6 +1408,8 @@ impl TelebotDashboard {
             self.device_sync.on_disconnected();
             self.runtime_status = None;
             self.pending_profile_selection = None;
+            self.pending_context_request = None;
+            self.context_receiver = None;
             self.install_profile_engine(ProfileEngine::new());
             self.disconnect_requested = true;
             self.log_status = "Device link disconnected; releasing the controller handle…".to_string();
@@ -1377,11 +1435,81 @@ impl TelebotDashboard {
         self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, "disconnected");
     }
 
+    fn request_context_change(&mut self, request: ContextRequest) {
+        if !self.connected || self.pending_context_request.is_some() {
+            return;
+        }
+        let bus = self.bus.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.pending_context_request = Some(request);
+        self.context_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result: Result<Option<Vec<u8>>, String> = {
+                let mut interface = bus.lock();
+                match request {
+                    ContextRequest::Game(game) => {
+                        match interface.set_active_game(game) {
+                            Ok(()) => interface.load_profile_firmware(),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    ContextRequest::InputMode(mode) => {
+                        match interface.set_input_mode(mode) {
+                            Ok(()) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+            };
+            let _ = sender.send(result.map(|firmware| (request, firmware)));
+        });
+    }
+
+    fn poll_context_request(&mut self) {
+        let Some(receiver) = self.context_receiver.as_ref() else { return; };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Context request worker stopped unexpectedly.".to_string()),
+        };
+        self.context_receiver = None;
+        self.pending_context_request = None;
+        match result {
+            Ok((ContextRequest::Game(game), firmware)) => {
+                self.active_game = game;
+                if let Some(bytes) = firmware {
+                    match ProfileEngine::from_bytes(&bytes) {
+                        Ok(engine) => {
+                            self.install_profile_engine(engine);
+                            self.profile_status = format!("{} PMFW package loaded from controller.", game.as_wire());
+                        }
+                        Err(error) => self.profile_status = format!("{} PMFW package rejected: {error}", game.as_wire()),
+                    }
+                } else {
+                    self.profile_engine = ProfileEngine::new();
+                    self.selected_profile.clear();
+                    self.saved_control.selected_weapon = None;
+                    self.profile_status = format!("{} has no PMFW package on the controller.", game.as_wire());
+                }
+                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info, format!("active game synchronized: {}", game.as_wire()));
+            }
+            Ok((ContextRequest::InputMode(mode), _)) => {
+                self.input_mode = mode;
+                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info, format!("input mode synchronized: {}", mode.as_wire()));
+            }
+            Err(error) => {
+                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
+                self.log_status = format!("Controller context change failed: {error}");
+            }
+        }
+    }
+
     fn poll_device_sync(&mut self) {
         if self.disconnect_requested {
             self.process_pending_disconnect();
             return;
         }
+        self.poll_context_request();
         for event in self.device_sync.drain_controller_events(self.bus.clone(), self.connected) {
             self.apply_controller_event(event);
         }
@@ -1458,6 +1586,12 @@ impl TelebotDashboard {
     }
 
     fn apply_runtime_status(&mut self, status: ControllerRuntimeStatus, allow_profile_sync: bool) {
+        if let Some(game) = status.game {
+            self.active_game = game;
+        }
+        if let Some(mode) = status.input_mode {
+            self.input_mode = mode;
+        }
         EventDispatcher::set_macro_execution_enabled(status.macro_enabled);
         if allow_profile_sync && self.profile_engine.profile(&status.active_profile).is_some() {
             let stale_for_pending_selection = self
@@ -2124,7 +2258,15 @@ impl TelebotDashboard {
     fn apply_controller_event(&mut self, event: ControllerEvent) {
         match event {
             ControllerEvent::Runtime(runtime) => {
+                if let Some(game) = runtime.game {
+                    self.active_game = game;
+                }
+                if let Some(mode) = runtime.input_mode {
+                    self.input_mode = mode;
+                }
                 self.apply_runtime_status(ControllerRuntimeStatus {
+                    game: runtime.game,
+                    input_mode: runtime.input_mode,
                     macro_enabled: runtime.macro_enabled,
                     streaming: runtime.streaming,
                     active_profile: runtime.active_profile,
@@ -2150,7 +2292,13 @@ impl TelebotDashboard {
                     format!("device host state: ready={} active={} addr={} iface={}",
                         host.ready, host.mouse_active, host.address, host.interface_number));
             }
-            ControllerEvent::Metadata { changed, .. } => {
+            ControllerEvent::Metadata { changed, game, input_mode, .. } => {
+                if let Some(game) = game {
+                    self.active_game = game;
+                }
+                if let Some(mode) = input_mode {
+                    self.input_mode = mode;
+                }
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
                     format!("device metadata changed: {changed}"));
                 self.profile_status = "Controller metadata changed; refresh available.".to_string();
@@ -2305,6 +2453,10 @@ mod runtime_status_tests {
             console_auto_scroll: true,
             console_scroll_offset: 0.0,
             console_scroll_drag_grab: None,
+            active_game: GameId::Rust,
+            input_mode: InputMode::Mouse,
+            pending_context_request: None,
+            context_receiver: None,
         }
     }
 
@@ -2321,6 +2473,8 @@ mod runtime_status_tests {
         let mut dashboard = dashboard_fixture();
         dashboard.device_sync.mark_changed(true);
         dashboard.apply_runtime_status(ControllerRuntimeStatus {
+            game: None,
+            input_mode: None,
             macro_enabled: false,
             streaming: false,
             active_profile: "T1_SMG".to_string(),
@@ -2346,6 +2500,8 @@ mod runtime_status_tests {
         assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
 
         dashboard.apply_runtime_status(ControllerRuntimeStatus {
+            game: None,
+            input_mode: None,
             macro_enabled: true,
             streaming: false,
             active_profile: "SAR".to_string(),
@@ -2362,6 +2518,8 @@ mod runtime_status_tests {
         assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
 
         dashboard.apply_runtime_status(ControllerRuntimeStatus {
+            game: None,
+            input_mode: None,
             macro_enabled: true,
             streaming: false,
             active_profile: "AK47".to_string(),
