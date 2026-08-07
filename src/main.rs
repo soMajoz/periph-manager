@@ -541,7 +541,7 @@ impl TelebotDashboard {
                             // Draw the chevron as vector lines instead of a
                             // font glyph, which can render as a square when
                             // the selected font lacks U+25BE.
-                            let chevron_center = arrow_rect.center() + Vec2::new(0.0, 1.0);
+                            let chevron_center = arrow_rect.center();
                             ui.painter().line_segment(
                                 [
                                     chevron_center + Vec2::new(-3.0, -1.0),
