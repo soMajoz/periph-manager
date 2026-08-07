@@ -2477,11 +2477,18 @@ impl TelebotDashboard {
     fn apply_controller_event(&mut self, event: ControllerEvent) {
         match event {
             ControllerEvent::Runtime(runtime) => {
+                let previous_game = self.active_game;
                 if let Some(game) = runtime.game {
                     self.active_game = game;
                 }
                 if let Some(mode) = runtime.input_mode {
                     self.input_mode = mode;
+                }
+                if previous_game != self.active_game {
+                    EventDispatcher::set_protocol_context(if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary });
+                    if self.active_game == GameId::Apex {
+                        self.synchronize_apex_bindings();
+                    }
                 }
                 self.apply_runtime_status(ControllerRuntimeStatus {
                     game: runtime.game,
@@ -2502,7 +2509,11 @@ impl TelebotDashboard {
                 }, true);
             }
             ControllerEvent::ApexRuntime(runtime) => {
-                self.active_game = GameId::Apex;
+                if self.active_game != GameId::Apex {
+                    self.active_game = GameId::Apex;
+                    EventDispatcher::set_protocol_context(ProtocolContext::Secondary);
+                    self.synchronize_apex_bindings();
+                }
                 self.apex_phase = runtime.phase;
                 self.apex_jitter_active = runtime.jitter;
                 self.apex_armor_armed = runtime.armor_armed;
@@ -2524,11 +2535,18 @@ impl TelebotDashboard {
                         host.ready, host.mouse_active, host.address, host.interface_number));
             }
             ControllerEvent::Metadata { changed, game, input_mode, .. } => {
+                let previous_game = self.active_game;
                 if let Some(game) = game {
                     self.active_game = game;
                 }
                 if let Some(mode) = input_mode {
                     self.input_mode = mode;
+                }
+                if previous_game != self.active_game {
+                    EventDispatcher::set_protocol_context(if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary });
+                    if self.active_game == GameId::Apex {
+                        self.synchronize_apex_bindings();
+                    }
                 }
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
                     format!("device metadata changed: {changed}"));
