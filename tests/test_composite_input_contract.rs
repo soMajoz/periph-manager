@@ -78,5 +78,7 @@ fn joystick_mode_uses_standard_gamepad_report_and_maps_mouse_direction() {
     assert!(bridge.contains("JOYSTICK_IDLE_TIMEOUT_MS = 50"));
     assert!(bridge.contains("joystick_last_report_ms"));
     assert!(bridge.contains("send_gamepad_report(0, 0, joystick_hold_buttons)"));
+    assert!(bridge.contains("joystick_mouse_report_sent"));
+    assert!(bridge.contains("flush_mouse_event_report(&pending_event)"));
     assert!(bridge.contains("JOYSTICK_IDLE_TIMEOUT_MS"));
 }

@@ -98,6 +98,10 @@ static uint32_t joystick_last_report_ms;
 static int8_t joystick_hold_x;
 static int8_t joystick_hold_y;
 static uint16_t joystick_hold_buttons;
+static bool joystick_gamepad_report_sent;
+static bool joystick_mouse_report_sent;
+static int8_t joystick_pending_axis_x;
+static int8_t joystick_pending_axis_y;
 static bool sequence_known;
 static uint8_t expected_sequence;
 static uint32_t malformed_packets;
@@ -254,6 +258,10 @@ static void clear_mouse_output_state(void)
     joystick_hold_x = 0;
     joystick_hold_y = 0;
     joystick_hold_buttons = 0;
+    joystick_gamepad_report_sent = false;
+    joystick_mouse_report_sent = false;
+    joystick_pending_axis_x = 0;
+    joystick_pending_axis_y = 0;
 }
 
 static bool queue_feature_fragment(uint8_t sequence, const uint8_t *payload, size_t payload_length)
@@ -563,81 +571,93 @@ static bool send_centered_gamepad_report(void)
     return send_gamepad_report(0, 0, joystick_hold_buttons);
 }
 
-static void flush_hid_output(void)
+static bool flush_mouse_event_report(mouse_event_t *event)
 {
-    if (!has_pending_event && !take_event(&pending_event)) {
-        const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-        if (joystick_motion_active) {
-            if (now_ms - joystick_last_motion_ms >= JOYSTICK_IDLE_TIMEOUT_MS) {
-                if (send_centered_gamepad_report()) {
-                    joystick_motion_active = false;
-                }
-            } else if (now_ms - joystick_last_report_ms >= JOYSTICK_REPORT_INTERVAL_MS &&
-                       send_gamepad_report(joystick_hold_x, joystick_hold_y, joystick_hold_buttons)) {
-                joystick_last_report_ms = now_ms;
-            }
-        }
-        return;
-    }
-    has_pending_event = true;
-    if (pending_event.joystick) {
-        if (!tud_hid_n_ready(ITF_NUM_GAMEPAD)) {
-            return;
-        }
-        const int8_t x = joystick_axis_from_delta(pending_event.x);
-        const int8_t y = joystick_axis_from_delta(pending_event.y);
-        if (!send_gamepad_report(x, y, pending_event.buttons)) {
-            return;
-        }
-        pending_event.x = 0;
-        pending_event.y = 0;
-        pending_event.wheel = 0;
-        pending_event.pan = 0;
-        has_pending_event = false;
-        joystick_motion_active = x != 0 || y != 0;
-        const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-        joystick_last_motion_ms = now_ms;
-        joystick_last_report_ms = now_ms;
-        joystick_hold_x = x;
-        joystick_hold_y = y;
-        joystick_hold_buttons = pending_event.buttons;
-        return;
-    }
-    if (!tud_hid_n_ready(ITF_NUM_MOUSE)) {
-        return;
+    if (event == NULL || !tud_hid_n_ready(ITF_NUM_MOUSE)) {
+        return false;
     }
     uint8_t report[CFG_TUD_HID_EP_BUFSIZE_MOUSE] = {0};
     const size_t report_length = serialize_mi00_report(
-        pending_event.buttons,
-        pending_event.x,
-        pending_event.y,
-        pending_event.wheel,
-        pending_event.pan,
+        event->buttons,
+        event->x,
+        event->y,
+        event->wheel,
+        event->pan,
         report,
         sizeof(report));
     if (report_length == 0 || !tud_hid_n_report(ITF_NUM_MOUSE, 0, report, report_length)) {
-        return;
+        return false;
     }
     if (get_mi00_protocol_mode() == PROTOCOL_BOOT) {
         const int16_t sent_x = (int8_t)report[1];
         const int16_t sent_y = (int8_t)report[2];
-        pending_event.x -= sent_x;
-        pending_event.y -= sent_y;
-        pending_event.wheel = 0;
-        pending_event.pan = 0;
+        event->x -= sent_x;
+        event->y -= sent_y;
+        event->wheel = 0;
+        event->pan = 0;
     } else {
         const int16_t sent_x = (int16_t)((uint16_t)report[2] | ((uint16_t)report[3] << 8u));
         const int16_t sent_y = (int16_t)((uint16_t)report[4] | ((uint16_t)report[5] << 8u));
-        pending_event.x -= sent_x;
-        pending_event.y -= sent_y;
-        pending_event.wheel = 0;
-        pending_event.pan = 0;
+        event->x -= sent_x;
+        event->y -= sent_y;
+        event->wheel = 0;
+        event->pan = 0;
     }
-    const bool completed = pending_event.x == 0 && pending_event.y == 0 &&
-                           pending_event.wheel == 0 && pending_event.pan == 0;
-    if (completed) {
-        has_pending_event = false;
+    return event->x == 0 && event->y == 0 && event->wheel == 0 && event->pan == 0;
+}
+
+static void flush_hid_output(void)
+{
+    if (!has_pending_event) {
+        if (!take_event(&pending_event)) {
+            const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+            if (joystick_motion_active) {
+                if (now_ms - joystick_last_motion_ms >= JOYSTICK_IDLE_TIMEOUT_MS) {
+                    if (send_centered_gamepad_report()) {
+                        joystick_motion_active = false;
+                    }
+                } else if (now_ms - joystick_last_report_ms >= JOYSTICK_REPORT_INTERVAL_MS &&
+                           send_gamepad_report(joystick_hold_x, joystick_hold_y, joystick_hold_buttons)) {
+                    joystick_last_report_ms = now_ms;
+                }
+            }
+            return;
+        }
+        joystick_gamepad_report_sent = false;
+        joystick_mouse_report_sent = false;
+        joystick_pending_axis_x = joystick_axis_from_delta(pending_event.x);
+        joystick_pending_axis_y = joystick_axis_from_delta(pending_event.y);
     }
+    has_pending_event = true;
+    if (pending_event.joystick) {
+        if (!joystick_gamepad_report_sent) {
+            if (!send_gamepad_report(joystick_pending_axis_x, joystick_pending_axis_y, pending_event.buttons)) {
+                return;
+            }
+            joystick_gamepad_report_sent = true;
+        }
+        if (!joystick_mouse_report_sent) {
+            if (!flush_mouse_event_report(&pending_event)) {
+                return;
+            }
+            joystick_mouse_report_sent = true;
+        }
+        if (joystick_gamepad_report_sent && joystick_mouse_report_sent) {
+            has_pending_event = false;
+            joystick_motion_active = joystick_pending_axis_x != 0 || joystick_pending_axis_y != 0;
+            const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+            joystick_last_motion_ms = now_ms;
+            joystick_last_report_ms = now_ms;
+            joystick_hold_x = joystick_pending_axis_x;
+            joystick_hold_y = joystick_pending_axis_y;
+            joystick_hold_buttons = pending_event.buttons;
+        }
+        return;
+    }
+    if (!flush_mouse_event_report(&pending_event)) {
+        return;
+    }
+    has_pending_event = false;
 }
 
 static void process_mi01_rx_frame(const uint8_t *frame)
