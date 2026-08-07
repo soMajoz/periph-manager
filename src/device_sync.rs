@@ -1061,6 +1061,20 @@ mod tests {
     }
 
     #[test]
+    fn pending_hot_parameter_prevents_a_full_archive_worker_from_starting() {
+        let mut controller = super::DeviceSyncController::new();
+        controller.mark_archive_changed(true);
+        controller.queue_hot_parameter("sensitivity", "1.25", true);
+        controller.pending_export_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let bus = Arc::new(parking_lot::Mutex::new(crate::port_bus::BusInterface::create_instance()));
+
+        controller.begin_pending_export(bus, SavedControlState::default(), true);
+
+        assert!(!controller.running);
+        assert_eq!(controller.pending_hot_parameters().len(), 1);
+    }
+
+    #[test]
     fn profile_activation_cancels_a_running_archive_before_waiting_for_the_bus() {
         let mut controller = super::DeviceSyncController::new();
         controller.running = true;
