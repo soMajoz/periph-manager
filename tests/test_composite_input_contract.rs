@@ -74,5 +74,9 @@ fn joystick_mode_uses_standard_gamepad_report_and_maps_mouse_direction() {
     assert!(bridge.contains("delta > 0 ? 127 : (delta < 0 ? -127 : 0)"));
     assert!(bridge.contains("gamepad[2] = (uint8_t)x"));
     assert!(bridge.contains("gamepad[3] = (uint8_t)y"));
+    assert!(bridge.contains("JOYSTICK_REPORT_INTERVAL_MS = 1"));
+    assert!(bridge.contains("JOYSTICK_IDLE_TIMEOUT_MS = 50"));
+    assert!(bridge.contains("joystick_last_report_ms"));
+    assert!(bridge.contains("send_gamepad_report(0, 0, joystick_hold_buttons)"));
     assert!(bridge.contains("JOYSTICK_IDLE_TIMEOUT_MS"));
 }
