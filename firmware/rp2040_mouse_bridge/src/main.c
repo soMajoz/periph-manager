@@ -58,11 +58,7 @@ enum {
     HID_FLAG_END = 1u << 6,
     HID_RESET_FLAG = 1u << 7,
     MOUSE_FLAG_JOYSTICK = 1u << 3,
-    // Keep the last direction present long enough for a game polling at a
-    // frame boundary to observe it.  Reports are repeated at the USB
-    // endpoint cadence instead of relying on a single short pulse.
-    JOYSTICK_REPORT_INTERVAL_MS = 1,
-    JOYSTICK_IDLE_TIMEOUT_MS = 50,
+    JOYSTICK_IDLE_TIMEOUT_MS = 10,
 };
 
 typedef struct {
@@ -94,10 +90,6 @@ static bool output_mode_known;
 static bool output_mode_joystick;
 static bool joystick_motion_active;
 static uint32_t joystick_last_motion_ms;
-static uint32_t joystick_last_report_ms;
-static int8_t joystick_hold_x;
-static int8_t joystick_hold_y;
-static uint16_t joystick_hold_buttons;
 static bool sequence_known;
 static uint8_t expected_sequence;
 static uint32_t malformed_packets;
@@ -250,10 +242,6 @@ static void clear_mouse_output_state(void)
     output_mode_known = false;
     joystick_motion_active = false;
     joystick_last_motion_ms = 0;
-    joystick_last_report_ms = 0;
-    joystick_hold_x = 0;
-    joystick_hold_y = 0;
-    joystick_hold_buttons = 0;
 }
 
 static bool queue_feature_fragment(uint8_t sequence, const uint8_t *payload, size_t payload_length)
@@ -541,41 +529,20 @@ static int8_t joystick_axis_from_delta(int16_t delta)
     return delta > 0 ? 127 : (delta < 0 ? -127 : 0);
 }
 
-static bool send_gamepad_report(int8_t x, int8_t y, uint16_t buttons)
+static bool send_centered_gamepad_report(void)
 {
     if (!tud_hid_n_ready(ITF_NUM_GAMEPAD)) return false;
     uint8_t gamepad[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD] = {0};
-    // TUD_HID_REPORT_DESC_GAMEPAD(): X/Y/Z/Rz/Rx/Ry, hat, 32 buttons.
-    // Mouse motion is exposed as the right stick (Z/Rz), matching the
-    // reference host implementation used by the target games.
-    gamepad[2] = (uint8_t)x;
-    gamepad[3] = (uint8_t)y;
-    gamepad[6] = 0;
-    gamepad[7] = (uint8_t)(buttons & 0xFFu);
-    gamepad[8] = (uint8_t)((buttons >> 8u) & 0xFFu);
     return tud_hid_n_report(ITF_NUM_GAMEPAD, 0, gamepad, sizeof(gamepad));
-}
-
-static bool send_centered_gamepad_report(void)
-{
-    // Returning the axes to center must not release a button that is still
-    // held on the physical mouse.
-    return send_gamepad_report(0, 0, joystick_hold_buttons);
 }
 
 static void flush_hid_output(void)
 {
     if (!has_pending_event && !take_event(&pending_event)) {
-        const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-        if (joystick_motion_active) {
-            if (now_ms - joystick_last_motion_ms >= JOYSTICK_IDLE_TIMEOUT_MS) {
-                if (send_centered_gamepad_report()) {
-                    joystick_motion_active = false;
-                }
-            } else if (now_ms - joystick_last_report_ms >= JOYSTICK_REPORT_INTERVAL_MS &&
-                       send_gamepad_report(joystick_hold_x, joystick_hold_y, joystick_hold_buttons)) {
-                joystick_last_report_ms = now_ms;
-            }
+        if (joystick_motion_active &&
+            to_ms_since_boot(get_absolute_time()) - joystick_last_motion_ms >= JOYSTICK_IDLE_TIMEOUT_MS &&
+            send_centered_gamepad_report()) {
+            joystick_motion_active = false;
         }
         return;
     }
@@ -584,9 +551,18 @@ static void flush_hid_output(void)
         if (!tud_hid_n_ready(ITF_NUM_GAMEPAD)) {
             return;
         }
+        uint8_t gamepad[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD] = {0};
         const int8_t x = joystick_axis_from_delta(pending_event.x);
         const int8_t y = joystick_axis_from_delta(pending_event.y);
-        if (!send_gamepad_report(x, y, pending_event.buttons)) {
+        // TUD_HID_REPORT_DESC_GAMEPAD(): X/Y/Z/Rz/Rx/Ry, hat, 32 buttons.
+        // The reference host maps mouse motion to Z/Rz (the right stick),
+        // which is the camera/cursor stick used by the target games.
+        gamepad[2] = (uint8_t)x;
+        gamepad[3] = (uint8_t)y;
+        gamepad[6] = 0;
+        gamepad[7] = (uint8_t)(pending_event.buttons & 0xFFu);
+        gamepad[8] = (uint8_t)((pending_event.buttons >> 8u) & 0xFFu);
+        if (!tud_hid_n_report(ITF_NUM_GAMEPAD, 0, gamepad, sizeof(gamepad))) {
             return;
         }
         pending_event.x = 0;
@@ -595,12 +571,9 @@ static void flush_hid_output(void)
         pending_event.pan = 0;
         has_pending_event = false;
         joystick_motion_active = x != 0 || y != 0;
-        const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
-        joystick_last_motion_ms = now_ms;
-        joystick_last_report_ms = now_ms;
-        joystick_hold_x = x;
-        joystick_hold_y = y;
-        joystick_hold_buttons = pending_event.buttons;
+        if (joystick_motion_active) {
+            joystick_last_motion_ms = to_ms_since_boot(get_absolute_time());
+        }
         return;
     }
     if (!tud_hid_n_ready(ITF_NUM_MOUSE)) {
