@@ -24,7 +24,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
+use eframe::egui::{self, pos2, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
 use parking_lot::Mutex;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -465,14 +465,14 @@ impl TelebotDashboard {
                             let body = ui.add_sized(
                                 [body_width, 28.0],
                                 egui::Button::new("")
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0, BORDER))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
                                 .rounding(Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 }),
                             );
                             if body.clicked() {
                                 self.page = DashboardPage::Control;
                             }
-                            let arrow_rect = ui.push_id("game_navigation_arrow", |ui| {
+                            let (arrow_rect, arrow_hovered) = ui.push_id("game_navigation_arrow", |ui| {
                                 let arrow_response = ui.allocate_ui_with_layout(
                                     Vec2::new(arrow_width, 28.0),
                                     egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
@@ -482,16 +482,16 @@ impl TelebotDashboard {
                                             style.spacing.button_padding = Vec2::ZERO;
                                             let rounding = Rounding { nw: 0.0, sw: 0.0, ne: 5.0, se: 5.0 };
                                             style.visuals.widgets.inactive.bg_fill = fill;
-                                            style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+                                            style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
                                             style.visuals.widgets.inactive.rounding = rounding;
-                                            style.visuals.widgets.active.bg_fill = fill;
-                                            style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+                                            style.visuals.widgets.active.bg_fill = Color32::TRANSPARENT;
+                                            style.visuals.widgets.active.bg_stroke = Stroke::NONE;
                                             style.visuals.widgets.active.rounding = rounding;
-                                            style.visuals.widgets.open.bg_fill = fill;
-                                            style.visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+                                            style.visuals.widgets.open.bg_fill = Color32::TRANSPARENT;
+                                            style.visuals.widgets.open.bg_stroke = Stroke::NONE;
                                             style.visuals.widgets.open.rounding = rounding;
-                                            style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 74, 133);
-                                            style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_BRIGHT);
+                                            style.visuals.widgets.hovered.bg_fill = Color32::TRANSPARENT;
+                                            style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
                                             style.visuals.widgets.hovered.rounding = rounding;
                                             ui.menu_button(
                                                 RichText::new("").size(11.0).strong().color(TEXT),
@@ -515,25 +515,47 @@ impl TelebotDashboard {
                                     },
                                 );
                                 let rect = arrow_response.response.rect;
+                                let hovered = arrow_response.inner.inner.hovered();
                                 arrow_response.inner.inner.on_hover_text("Choose the active controller context");
-                                rect
+                                (rect, hovered)
                             }).inner;
                             // menu_button paints its own compact widget even
-                            // when the label is empty. Paint the complete
-                            // outer segment afterwards so there is no dark
-                            // inset square and its color exactly matches the
-                            // selected game tab.
-                            let arrow_rounding = Rounding { nw: 0.0, sw: 0.0, ne: 5.0, se: 5.0 };
-                            ui.painter().rect_filled(arrow_rect, arrow_rounding, fill);
-                            ui.painter().rect_stroke(arrow_rect, arrow_rounding, Stroke::new(1.0, BORDER));
-                            ui.painter().text(
-                                arrow_rect.center() + Vec2::new(0.0, 1.0),
-                                egui::Align2::CENTER_CENTER,
-                                "\u{25BE}",
-                                FontId::proportional(11.0),
-                                TEXT,
-                            );
+                            // when the label is empty. Paint one shared frame
+                            // for both segments so the seam cannot protrude.
                             let selector_rect = body.rect.union(arrow_rect);
+                            let selector_fill = if body.hovered() || arrow_hovered {
+                                Color32::from_rgb(32, 74, 133)
+                            } else {
+                                fill
+                            };
+                            let selector_rounding = Rounding::same(5.0);
+                            ui.painter().rect_filled(selector_rect, selector_rounding, selector_fill);
+                            ui.painter().rect_stroke(selector_rect, selector_rounding, Stroke::new(1.0, BORDER));
+                            ui.painter().line_segment(
+                                [
+                                    pos2(arrow_rect.min.x, selector_rect.min.y + 1.0),
+                                    pos2(arrow_rect.min.x, selector_rect.max.y - 1.0),
+                                ],
+                                Stroke::new(1.0, BORDER),
+                            );
+                            // Draw the chevron as vector lines instead of a
+                            // font glyph, which can render as a square when
+                            // the selected font lacks U+25BE.
+                            let chevron_center = arrow_rect.center() + Vec2::new(0.0, 1.0);
+                            ui.painter().line_segment(
+                                [
+                                    chevron_center + Vec2::new(-3.0, -1.0),
+                                    chevron_center + Vec2::new(0.0, 2.0),
+                                ],
+                                Stroke::new(1.2, TEXT),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    chevron_center + Vec2::new(0.0, 2.0),
+                                    chevron_center + Vec2::new(3.0, -1.0),
+                                ],
+                                Stroke::new(1.2, TEXT),
+                            );
                             ui.painter().text(
                                 selector_rect.center(),
                                 egui::Align2::CENTER_CENTER,

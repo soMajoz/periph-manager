@@ -22,3 +22,13 @@ fn game_selector_lives_in_rust_navigation_instead_of_the_header() {
     assert!(!source.contains("game_navigation_dropdown"));
     assert!(!source.contains("from_id_source(\"active_game_dropdown\")"));
 }
+
+#[test]
+fn game_selector_uses_a_vector_chevron_and_one_shared_outer_frame() {
+    let source = std::fs::read_to_string("src/main.rs")
+        .expect("desktop source should be readable");
+    assert!(source.contains("line_segment"));
+    assert!(source.contains("selector_rect"));
+    assert!(source.contains("arrow_rect.min.x"));
+    assert!(!source.contains("\"\\u{25BE}\""));
+}
