@@ -16,7 +16,9 @@ fn control_page_label_is_rust_and_apex_is_not_a_navigation_page() {
 fn game_selector_lives_in_rust_navigation_instead_of_the_header() {
     let source = std::fs::read_to_string("src/main.rs")
         .expect("desktop source should be readable");
-    assert!(source.contains("from_id_source(\"game_navigation_dropdown\")"));
-    assert!(source.contains(".width(ui.available_width())"));
+    assert!(source.contains("game_navigation_arrow"));
+    assert!(source.contains("menu_button"));
+    assert!(source.contains("render_context_change_modal"));
+    assert!(!source.contains("game_navigation_dropdown"));
     assert!(!source.contains("from_id_source(\"active_game_dropdown\")"));
 }

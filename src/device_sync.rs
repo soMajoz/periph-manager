@@ -10,7 +10,7 @@ use crate::console_log::{ConsoleKind, ConsoleLog, ConsoleSource};
 use crate::device_state::{archive_identity, DeviceArchive, RestoredState};
 use crate::port_bus::{BusAbortHandle, BusInterface, DeviceCapabilities, SharedBus};
 use crate::profile_firmware::ProfileFirmware;
-use crate::game_context::ProtocolContext;
+use crate::game_context::{GameId, ProtocolContext};
 
 const DEFAULT_PROFILE_FIRMWARE: &[u8] = include_bytes!("../firmware/profile_packages/rust_universal_modules.pmfw");
 
@@ -224,6 +224,14 @@ struct HotFlushResult {
 }
 
 pub enum DeviceSyncResult {
+    /// The controller is running the secondary context (Apex).  That context
+    /// owns its compact neutral parameter set and does not use the Rust PMFW
+    /// archive, so connecting must not attempt to read or overwrite the Rust
+    /// archive slot.
+    ContextReady {
+        game: GameId,
+        hot_parameters: BTreeMap<String, String>,
+    },
     Restored {
         restored: RestoredState,
         firmware: Option<Vec<u8>>,
@@ -647,7 +655,7 @@ impl DeviceSyncController {
         interface.drain_events()
     }
 
-    pub fn begin_connection_sync(&mut self, bus: SharedBus, control_state: SavedControlState) {
+    pub fn begin_connection_sync(&mut self, bus: SharedBus, control_state: SavedControlState, active_game: GameId) {
         if self.running {
             return;
         }
@@ -671,100 +679,146 @@ impl DeviceSyncController {
                 let cancelled = || operation_cancel.load(Ordering::Acquire);
                 let sync_res = if cancelled() {
                     DeviceSyncResult::Failed { revision: None, error: "Controller operation cancelled.".to_string() }
-                } else { match interface.device_capabilities() {
-                    Ok(capabilities) => match choose_connection_action(capabilities) {
-                        ConnectionAction::Restore => {
-                            match synchronize_controller_profile_firmware(&mut interface) {
-                                Err(error) => DeviceSyncResult::Failed { revision: None, error },
-                                Ok(firmware) => {
-                                    *progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading saved controller state");
-                                    let reading_progress = progress.clone();
-                                    match interface.load_device_archive_with_progress_and_cancel(move |completed_bytes, total_bytes| {
-                                        *reading_progress.lock() = SyncProgress::transfer(
-                                            SyncStage::Restoring,
-                                            completed_bytes,
-                                            total_bytes,
-                                        );
-                                    }, &cancelled) {
-                                        Ok(Some(bytes)) => match DeviceArchive::restore_to_runtime(&bytes) {
-                                            Ok(mut restored) => {
-                                                restored.control_state.sanitize();
-                                                match interface.load_hot_parameters() {
-                                                    Ok(parameters) => {
-                                                        merge_hot_parameters_into_control_state(&mut restored.control_state, &parameters);
-                                                        restored.control_state.sanitize();
-                                                        DeviceSyncResult::Restored { restored, firmware: Some(firmware) }
-                                                    }
-                                                    Err(_) => match apply_hot_parameters_with_cancel(&mut interface, &restored.control_state, &cancelled) {
-                                                        Ok(()) => DeviceSyncResult::Restored { restored, firmware: Some(firmware) },
-                                                        Err(error) => DeviceSyncResult::Failed { revision: None, error },
-                                                    },
-                                                }
-                                            },
-                                            Err(error) => DeviceSyncResult::Failed {
-                                                revision: None,
-                                                error: format!("Controller archive cannot be restored: {error}"),
-                                            },
-                                        },
-                                        Ok(None) => DeviceSyncResult::Failed {
-                                            revision: Some(revision),
-                                            error: "Controller state changed while it was being read.".to_string(),
-                                        },
-                                        Err(error) => DeviceSyncResult::Failed {
-                                            revision: None,
-                                            error,
-                                        },
-                                    }
+                } else {
+                    match interface.device_capabilities() {
+                        Ok(capabilities) => {
+                            // The controller remains authoritative across a
+                            // desktop restart.  The UI value is only a fallback
+                            // until the initial runtime snapshot has arrived.
+                            let controller_game = interface
+                                .authoritative_snapshot()
+                                .ok()
+                                .and_then(|snapshot| snapshot.game)
+                                .unwrap_or(active_game);
+                            let apex_context = controller_game == GameId::Apex;
+                            if apex_context {
+                                // Apex settings live in the controller's
+                                // neutral hot-parameter namespace.  There
+                                // is intentionally no archive/PMFW transfer
+                                // on this path: a missing Rust archive must
+                                // never make an Apex connection fail, and a
+                                // Rust archive must never be written into
+                                // the secondary slot.
+                                *progress.lock() = SyncProgress::phase(
+                                    SyncStage::Restoring,
+                                    "Reading saved Apex controller settings",
+                                );
+                                let parameters = interface.load_hot_parameters();
+                                match parameters {
+                                    Ok(hot_parameters) => DeviceSyncResult::ContextReady {
+                                        game: GameId::Apex,
+                                        hot_parameters,
+                                    },
+                                    Err(error) => DeviceSyncResult::Failed {
+                                        revision: None,
+                                        error,
+                                    },
                                 }
-                            }
-                        }
-                        ConnectionAction::FirstUpload => {
-                            match synchronize_controller_profile_firmware(&mut interface) {
-                                Err(error) => DeviceSyncResult::Failed { revision: None, error },
-                                Ok(firmware) => {
-                                    *progress.lock() = SyncProgress::phase(SyncStage::Preparing, "Preparing controller state archive");
-                                    match DeviceArchive::from_session(&control_state) {
-                                        Ok(archive) => {
-                                            let archive_bytes = archive.len();
-                                            *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, archive_bytes);
-                                            let saving_progress = progress.clone();
-                                            match interface.save_device_archive_with_progress_and_cancel(&archive, move |completed_bytes, total_bytes| {
-                                                *saving_progress.lock() = SyncProgress::transfer(
-                                                    SyncStage::Saving,
+                            } else {
+                            match choose_connection_action(capabilities) {
+                                ConnectionAction::Restore => {
+                                    let firmware_result = if apex_context {
+                                        Ok(None)
+                                    } else {
+                                        synchronize_controller_profile_firmware(&mut interface).map(Some)
+                                    };
+                                    match firmware_result {
+                                        Err(error) => DeviceSyncResult::Failed { revision: None, error },
+                                        Ok(firmware) => {
+                                            *progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading saved controller state");
+                                            let reading_progress = progress.clone();
+                                            match interface.load_device_archive_with_progress_and_cancel(move |completed_bytes, total_bytes| {
+                                                *reading_progress.lock() = SyncProgress::transfer(
+                                                    SyncStage::Restoring,
                                                     completed_bytes,
                                                     total_bytes,
                                                 );
                                             }, &cancelled) {
-                                                Ok(saved_capabilities) => match apply_hot_parameters_with_cancel(&mut interface, &control_state, &cancelled) {
-                                                    Ok(()) => DeviceSyncResult::Uploaded {
-                                                        revision,
-                                                        initial: true,
-                                                        bytes: archive_bytes,
-                                                        free_bytes: saved_capabilities.free_bytes,
-                                                        firmware: Some(firmware),
+                                                Ok(Some(bytes)) => match DeviceArchive::restore_to_runtime(&bytes) {
+                                                    Ok(mut restored) => {
+                                                        restored.control_state.sanitize();
+                                                        match interface.load_hot_parameters() {
+                                                            Ok(parameters) => {
+                                                                if !apex_context {
+                                                                    merge_hot_parameters_into_control_state(&mut restored.control_state, &parameters);
+                                                                    restored.control_state.sanitize();
+                                                                }
+                                                                DeviceSyncResult::Restored { restored, firmware }
+                                                            }
+                                                            Err(_) if apex_context => DeviceSyncResult::Restored { restored, firmware },
+                                                            Err(_) => match apply_hot_parameters_with_cancel(&mut interface, &restored.control_state, &cancelled) {
+                                                                Ok(()) => DeviceSyncResult::Restored { restored, firmware },
+                                                                Err(error) => DeviceSyncResult::Failed { revision: None, error },
+                                                            },
+                                                        }
+                                                    }
+                                                    Err(error) => DeviceSyncResult::Failed {
+                                                        revision: None,
+                                                        error: format!("Controller archive cannot be restored: {error}"),
                                                     },
-                                                    Err(error) => DeviceSyncResult::Failed { revision: Some(revision), error },
                                                 },
-                                                Err(error) => DeviceSyncResult::Failed {
+                                                Ok(None) => DeviceSyncResult::Failed {
                                                     revision: Some(revision),
-                                                    error,
+                                                    error: "Controller state changed while it was being read.".to_string(),
                                                 },
+                                                Err(error) => DeviceSyncResult::Failed { revision: None, error },
                                             }
                                         }
-                                        Err(error) => DeviceSyncResult::Failed {
-                                            revision: Some(revision),
-                                            error,
-                                        },
+                                    }
+                                }
+                                ConnectionAction::FirstUpload => {
+                                    let firmware_result = if apex_context {
+                                        Ok(None)
+                                    } else {
+                                        synchronize_controller_profile_firmware(&mut interface).map(Some)
+                                    };
+                                    match firmware_result {
+                                        Err(error) => DeviceSyncResult::Failed { revision: None, error },
+                                        Ok(firmware) => {
+                                            *progress.lock() = SyncProgress::phase(SyncStage::Preparing, "Preparing controller state archive");
+                                            match DeviceArchive::from_session(&control_state) {
+                                                Ok(archive) => {
+                                                    let archive_bytes = archive.len();
+                                                    *progress.lock() = SyncProgress::transfer(SyncStage::Saving, 0, archive_bytes);
+                                                    let saving_progress = progress.clone();
+                                                    match interface.save_device_archive_with_progress_and_cancel(&archive, move |completed_bytes, total_bytes| {
+                                                        *saving_progress.lock() = SyncProgress::transfer(
+                                                            SyncStage::Saving,
+                                                            completed_bytes,
+                                                            total_bytes,
+                                                        );
+                                                    }, &cancelled) {
+                                                        Ok(saved_capabilities) => {
+                                                            let hot_result = if apex_context {
+                                                                Ok(())
+                                                            } else {
+                                                                apply_hot_parameters_with_cancel(&mut interface, &control_state, &cancelled)
+                                                            };
+                                                            match hot_result {
+                                                                Ok(()) => DeviceSyncResult::Uploaded {
+                                                                    revision,
+                                                                    initial: true,
+                                                                    bytes: archive_bytes,
+                                                                    free_bytes: saved_capabilities.free_bytes,
+                                                                    firmware,
+                                                                },
+                                                                Err(error) => DeviceSyncResult::Failed { revision: Some(revision), error },
+                                                            }
+                                                        }
+                                                        Err(error) => DeviceSyncResult::Failed { revision: Some(revision), error },
+                                                    }
+                                                }
+                                                Err(error) => DeviceSyncResult::Failed { revision: Some(revision), error },
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            }
                         }
-                    },
-                    Err(error) => DeviceSyncResult::Failed {
-                        revision: None,
-                        error,
-                    },
-                }};
+                        Err(error) => DeviceSyncResult::Failed { revision: None, error },
+                    }
+                };
                 interface.release_os_handle();
                 sync_res
             };
@@ -793,12 +847,26 @@ impl DeviceSyncController {
         // profile command.
         self.resume_transport();
         match &result {
-            DeviceSyncResult::Restored { restored, .. } => {
-                self.seed_hot_parameters(
-                    &hot_parameters_for_control_state(&restored.control_state)
-                        .into_iter()
-                        .collect(),
-                );
+            DeviceSyncResult::ContextReady { hot_parameters, .. } => {
+                self.seed_hot_parameters(hot_parameters);
+                self.revisions.reset_to_device();
+                self.pending_archive_context = None;
+                self.status = "DEVICE STATE В· APEX SETTINGS RESTORED FROM CONTROLLER".to_string();
+                *self.progress.lock() = SyncProgress::phase(SyncStage::Restored, "Apex settings restored");
+                self.success_visible_until = Some(Instant::now() + SUCCESS_DISPLAY_DURATION);
+            }
+            DeviceSyncResult::Restored { restored, firmware } => {
+                // Apex restore deliberately does not load or write the Rust
+                // PMFW/hot namespace.  Do not seed the Rust shadow from that
+                // context or a later Rust switch could incorrectly suppress
+                // the first real update as a duplicate.
+                if firmware.is_some() {
+                    self.seed_hot_parameters(
+                        &hot_parameters_for_control_state(&restored.control_state)
+                            .into_iter()
+                            .collect(),
+                    );
+                }
                 self.revisions.reset_to_device();
                 self.pending_archive_context = None;
                 self.status = "DEVICE STATE · RESTORED FROM CONTROLLER".to_string();
@@ -1303,6 +1371,44 @@ fn merge_hot_weapon_parameter(
 /// namespace. Runtime execution state (`macro_enabled`) is intentionally
 /// omitted: pause/running is owned by the controller and arrives as runtime
 /// events on the long-lived transport session.
+pub fn hot_parameters_for_weapon(state: &SavedControlState, profile: &str) -> Vec<(String, String)> {
+    fn flag(value: bool) -> String {
+        if value { "1" } else { "0" }.to_string()
+    }
+    fn number(value: f32) -> String {
+        let mut rendered = format!("{value:.6}");
+        while rendered.ends_with('0') {
+            rendered.pop();
+        }
+        if rendered.ends_with('.') {
+            rendered.pop();
+        }
+        rendered
+    }
+
+    let settings = state.weapons.get(profile).cloned().unwrap_or_default();
+    let prefix = format!("w_{}", profile.replace(' ', "_"));
+    let muzzle = if settings.muzzle != "None" {
+        settings.muzzle
+    } else if settings.silencer {
+        "Silencer".to_string()
+    } else if settings.muzzle_boost {
+        "Muzzle Boost".to_string()
+    } else {
+        "None".to_string()
+    };
+    vec![
+        (format!("{prefix}_bind"), settings.activation_bind),
+        (format!("{prefix}_sight"), settings.sight),
+        (format!("{prefix}_muzzle"), muzzle),
+        (format!("{prefix}_burst"), flag(settings.burst)),
+        (format!("{prefix}_gas"), flag(settings.gas)),
+        (format!("{prefix}_extmag"), flag(settings.extended_mags)),
+        (format!("{prefix}_clicker"), flag(settings.auto_clicker)),
+        (format!("{prefix}_hipfire"), number(settings.hipfire_multiplier)),
+    ]
+}
+
 pub fn hot_parameters_for_control_state(state: &SavedControlState) -> Vec<(String, String)> {
     fn number(value: f32) -> String {
         let mut rendered = format!("{value:.6}");
@@ -1348,29 +1454,32 @@ pub fn hot_parameters_for_control_state(state: &SavedControlState) -> Vec<(Strin
             params.push(("profile_names".to_string(), value));
         }
     }
-    for (profile, settings) in &state.weapons {
-        let prefix = format!("w_{}", profile.replace(' ', "_"));
-        let muzzle = if settings.muzzle != "None" {
-            settings.muzzle.clone()
-        } else if settings.silencer {
-            "Silencer".to_string()
-        } else if settings.muzzle_boost {
-            "Muzzle Boost".to_string()
-        } else {
-            "None".to_string()
-        };
-        params.extend([
-            (format!("{prefix}_bind"), settings.activation_bind.clone()),
-            (format!("{prefix}_sight"), settings.sight.clone()),
-            (format!("{prefix}_muzzle"), muzzle),
-            (format!("{prefix}_burst"), flag(settings.burst)),
-            (format!("{prefix}_gas"), flag(settings.gas)),
-            (format!("{prefix}_extmag"), flag(settings.extended_mags)),
-            (format!("{prefix}_clicker"), flag(settings.auto_clicker)),
-            (format!("{prefix}_hipfire"), number(settings.hipfire_multiplier)),
-        ]);
+    for profile in state.weapons.keys() {
+        params.extend(hot_parameters_for_weapon(state, profile));
     }
     params
+}
+
+#[cfg(test)]
+mod scoped_hot_parameter_tests {
+    use super::*;
+    use crate::app_state::WeaponSettings;
+
+    #[test]
+    fn weapon_hot_updates_are_scoped_to_the_changed_profile() {
+        let mut state = SavedControlState::default();
+        state.weapons.insert("SAR".to_string(), WeaponSettings {
+            gas: true,
+            auto_clicker: true,
+            ..WeaponSettings::default()
+        });
+        let parameters = hot_parameters_for_weapon(&state, "SAR");
+        assert_eq!(parameters.len(), 8);
+        assert!(parameters.iter().all(|(key, _)| key.starts_with("w_SAR_")));
+        assert!(parameters.iter().any(|(key, value)| key == "w_SAR_gas" && value == "1"));
+        assert!(parameters.iter().any(|(key, value)| key == "w_SAR_clicker" && value == "1"));
+        assert!(!parameters.iter().any(|(key, _)| key == "sensitivity"));
+    }
 }
 
 fn controller_profile_firmware(current: Option<Vec<u8>>) -> Result<Vec<u8>, String> {

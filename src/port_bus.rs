@@ -34,6 +34,14 @@ const HID_FLAG_START: u8 = 0x80;
 const HID_FLAG_END: u8 = 0x40;
 const HID_RESET_FLAG: u8 = 0x80;
 
+fn is_hidden_retryable_command(request: &str) -> bool {
+    let command = request.trim_start();
+    command == "Q"
+        || command == "T"
+        || command.starts_with("S ")
+        || command.starts_with("SET ")
+}
+
 pub fn format_context_command(context: ProtocolContext) -> String {
     format!("SET CTX {}", context.wire_id())
 }
@@ -293,7 +301,11 @@ impl BusInterface {
             Ok(mut p) => {
                 let _ = p.write_data_terminal_ready(false);
                 let _ = p.write_request_to_send(false);
-                std::thread::sleep(Duration::from_millis(1000));
+                // Opening COM11 toggles the ESP32 reset lines on many USB
+                // bridges.  Its PMFW mount can take a little over one second;
+                // clearing the input earlier leaves the tail of boot output
+                // in front of the first PM1 frame and causes a false timeout.
+                std::thread::sleep(Duration::from_millis(2000));
                 let _ = p.clear(serialport::ClearBuffer::Input);
                 let reader = p.try_clone().map_err(|error| format!("Could not clone serial reader: {error}"))?;
                 self.active_stream = Some(ControllerTransport::DirectEsp32(p));
@@ -331,7 +343,13 @@ impl BusInterface {
     /// while preserving device coordinates for automatic transactional re-attachment upon next transmission.
     /// Note: COM port (DirectEsp32) handles remain open to avoid DTR/RTS assertions from triggering ESP32 hardware resets.
     pub fn release_os_handle(&mut self) {
-        if matches!(self.active_stream, Some(ControllerTransport::Rp2040Hid(_))) {
+        // An event-capable HID session owns a long-lived reader.  Dropping it
+        // after every sync/profile transaction silently unsubscribes the
+        // controller and forces the next UI frame through a reset/attach
+        // handshake, which is the source of the apparent Apex timeouts and
+        // stale pause/profile state.  Keep that session alive; only release a
+        // legacy non-event handle where re-attachment is safe.
+        if matches!(self.active_stream, Some(ControllerTransport::Rp2040Hid(_))) && !self.events_enabled {
             self.stop_reader();
             self.active_stream = None;
         }
@@ -785,10 +803,32 @@ impl BusInterface {
     ) -> Result<String, String> {
         self.ensure_not_aborted()?;
         self.transmit_packet(request)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut deadline = Instant::now() + Duration::from_secs(5);
+        let mut recovered_hidden_session = false;
         loop {
             self.ensure_not_aborted()?;
-            let line = self.read_response_line()?;
+            let line = match self.read_response_line() {
+                Ok(line) => line,
+                Err(error)
+                    if !recovered_hidden_session
+                        && error == "Controller did not answer in time."
+                        && is_hidden_retryable_command(request) =>
+                {
+                    // A lost MI_01 ACK can leave the RP2040 waiting on one
+                    // unsolicited event fragment while the ESP32 already
+                    // has the command queued.  Re-establish the HID session
+                    // once and retry only idempotent single-line commands;
+                    // archive/PMFW chunk writes are deliberately excluded.
+                    let path = self.device_path.clone();
+                    self.console(ConsoleKind::Warn, "HID response timed out; resetting the event session and retrying the command");
+                    self.attach(&path)?;
+                    self.transmit_packet(request)?;
+                    recovered_hidden_session = true;
+                    deadline = Instant::now() + Duration::from_secs(5);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if matches(&line) {
                 return Ok(line);
             }
@@ -806,7 +846,7 @@ impl BusInterface {
         let mut lines = Vec::with_capacity(expected);
         loop {
             let line = self.read_hot_parameter_line()?;
-            if line == "PM1 PARAMS END" {
+            if is_hot_parameter_end(&line) {
                 break;
             }
             if line.starts_with("PM1 PARAMS") || line.starts_with("PM1 ERROR") {
@@ -1158,7 +1198,9 @@ pub type SharedBus = Arc<Mutex<BusInterface>>;
 
 #[cfg(test)]
 mod tests {
+    use crate::controller_events::ControllerEvent;
     use crate::game_context::{GameId, InputMode};
+    use crate::game_context::ProtocolContext;
     use super::{
         check_capacity, clamp_transfer_progress, parse_pm1_caps, parse_pmfw_data_header,
         parse_hot_parameters_header, parse_hot_parameters_lines, parse_runtime_status,
@@ -1307,6 +1349,10 @@ mod tests {
         assert!(parse_hot_parameters_header("PM1 PARAMS nope").is_err());
         assert!(parse_hot_parameters_header("PM1 CAPS 1 1 0 0").is_err());
         assert!(parse_hot_parameters_lines(&["missing-value".to_string()]).is_err());
+        let empty_active = parse_hot_parameters_lines(&["active_weapon ".to_string()]).expect("empty active profile is valid");
+        assert_eq!(empty_active.get("active_weapon").map(String::as_str), Some(""));
+        assert!(super::is_hot_parameter_end("PM1 PARAMS END"));
+        assert!(super::is_hot_parameter_end("M1 PARAMS END"));
     }
 
     #[test]
@@ -1324,6 +1370,72 @@ mod tests {
             && entry.text == "T"));
         bus.detach();
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ESP32 controller on COM11"]
+    fn direct_com_pause_bind_emits_one_runtime_edge_and_release_is_coalesced() -> Result<(), String> {
+        let mut bus = super::BusInterface::create_instance();
+        let diagnostics = crate::console_log::ConsoleLog::new();
+        bus.set_console_log(diagnostics.clone());
+        bus.attach("COM11")?;
+        let original = match bus.load_hot_parameters() {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                    eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+                }
+                return Err(error);
+            }
+        };
+        let result = (|| -> Result<(), String> {
+            bus.set_active_context(ProtocolContext::Primary)?;
+            // Establish a known edge even when another ignored integration
+            // test left the controller paused.  The explicit release clears
+            // the chip's held-key latch before the press under test.
+            bus.set_hot_parameter("macro_enabled", "0")?;
+            bus.set_hot_parameter("toggle_bind", "Left Ctrl")?;
+            bus.drain_events();
+            bus.set_hot_parameter("macro_enabled", "1")?;
+            bus.transmit_packet("K Left Ctrl 0")?;
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            bus.drain_events();
+
+            bus.transmit_packet("K Left Ctrl 1")?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            let mut runtime_events = Vec::new();
+            while std::time::Instant::now() < deadline {
+                for event in bus.drain_events() {
+                    if let ControllerEvent::Runtime(runtime) = event {
+                        runtime_events.push(runtime);
+                    }
+                }
+                if runtime_events.iter().any(|runtime| !runtime.macro_enabled) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(runtime_events.iter().filter(|runtime| !runtime.macro_enabled).count(), 1,
+                "pause press must publish one authoritative disabled runtime event");
+
+            bus.transmit_packet("K Left Ctrl 0")?;
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let release_events = bus
+                .drain_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    ControllerEvent::Runtime(runtime) => Some(runtime),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(release_events.iter().all(|runtime| !runtime.macro_enabled),
+                "key release must not toggle pause back on: {release_events:?}");
+            Ok(())
+        })();
+        let _ = bus.set_hot_parameter("macro_enabled", original.get("macro_enabled").map(String::as_str).unwrap_or("1"));
+        let _ = bus.set_hot_parameter("toggle_bind", original.get("toggle_bind").map(String::as_str).unwrap_or("Unbound"));
+        bus.detach();
+        result
     }
 
     #[test]
@@ -1359,7 +1471,12 @@ mod tests {
         let mut bus = super::BusInterface::create_instance();
         let diagnostics = crate::console_log::ConsoleLog::new();
         bus.set_console_log(diagnostics.clone());
-        bus.attach(&bridge)?;
+        if let Err(error) = bus.attach(&bridge) {
+            for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+            }
+            return Err(format!("attach: {error}"));
+        }
         let original = bus.runtime_status()?.active_profile;
         let result = (|| -> Result<(), String> {
             for index in 0..10 {
@@ -1430,8 +1547,21 @@ mod tests {
         let mut bus = super::BusInterface::create_instance();
         let diagnostics = crate::console_log::ConsoleLog::new();
         bus.set_console_log(diagnostics.clone());
-        bus.attach(&bridge)?;
-        let original = bus.runtime_status()?.input_mode.unwrap_or(crate::game_context::InputMode::Mouse);
+        if let Err(error) = bus.attach(&bridge) {
+            for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+            }
+            return Err(format!("attach: {error}"));
+        }
+        let original = match bus.runtime_status() {
+            Ok(status) => status.input_mode.unwrap_or(crate::game_context::InputMode::Mouse),
+            Err(error) => {
+                for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                    eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+                }
+                return Err(format!("initial runtime: {error}"));
+            }
+        };
         let outcome = (|| -> Result<(), String> {
             for mode in [crate::game_context::InputMode::Joystick, crate::game_context::InputMode::Mouse] {
                 bus.set_input_mode(mode)?;
@@ -1555,6 +1685,10 @@ fn parse_hot_parameters_header(line: &str) -> Result<usize, String> {
         .map_err(|_| "Invalid controller hot-parameter count.".to_string())
 }
 
+fn is_hot_parameter_end(line: &str) -> bool {
+    matches!(line, "PM1 PARAMS END" | "M1 PARAMS END")
+}
+
 fn parse_hot_parameters_lines(lines: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut parameters = BTreeMap::new();
     for line in lines {
@@ -1563,7 +1697,8 @@ fn parse_hot_parameters_lines(lines: &[String]) -> Result<BTreeMap<String, Strin
         };
         let key = key.trim();
         let value = value.trim_start();
-        if key.is_empty() || value.is_empty() {
+        let empty_value_allowed = matches!(key, "active_weapon" | "profile_order" | "profile_names");
+        if key.is_empty() || (value.is_empty() && !empty_value_allowed) {
             return Err(format!("Malformed controller hot parameter: {line}"));
         }
         parameters.insert(key.to_string(), value.to_string());

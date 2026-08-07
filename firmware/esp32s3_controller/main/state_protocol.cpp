@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <atomic>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,6 +93,10 @@ uint32_t firmware_upload_received = 0;
 LegacyMotionCallback legacy_motion = nullptr;
 ProtocolOutputCallback protocol_output = nullptr;
 StateProtocolRoute current_route = StateProtocolRoute::DirectUart;
+std::atomic<uint32_t> route_generations[2] = {};
+std::atomic<bool> route_stream_active[2] = {};
+StateProtocolRoute command_route = StateProtocolRoute::DirectUart;
+uint32_t command_generation = 0;
 
 struct EventRecord {
     uint32_t sequence = 0;
@@ -223,6 +228,17 @@ EventSubscriber &subscriber_for(StateProtocolRoute route) {
     return event_subscribers[route_index(route)];
 }
 
+bool command_route_cancelled()
+{
+    return route_generations[route_index(command_route)].load(std::memory_order_acquire) != command_generation;
+}
+
+bool any_command_stream_active()
+{
+    return route_stream_active[0].load(std::memory_order_acquire) ||
+        route_stream_active[1].load(std::memory_order_acquire);
+}
+
 const EventRecord *find_event(uint32_t sequence) {
     for (size_t offset = 0; offset < event_ring_count; ++offset) {
         const size_t index = (event_ring_head + offset) % EVENT_RING_DEPTH;
@@ -233,6 +249,7 @@ const EventRecord *find_event(uint32_t sequence) {
 
 void pump_subscriber(StateProtocolRoute route)
 {
+    if (route_stream_active[route_index(route)].load(std::memory_order_acquire)) return;
     EventSubscriber &subscriber = subscriber_for(route);
     if (!subscriber.active || subscriber.output == nullptr) return;
 
@@ -1127,6 +1144,10 @@ void send_active_profile_firmware()
     uint8_t raw[PM1_MAX_DECODED_CHUNK];
     size_t count = 0;
     while ((count = fread(raw, 1, sizeof(raw), source)) != 0) {
+        if (command_route_cancelled()) {
+            fclose(source);
+            return;
+        }
         unsigned char encoded[((PM1_MAX_DECODED_CHUNK + 2) / 3) * 4 + 1] = {};
         size_t encoded_length = 0;
         if (mbedtls_base64_encode(encoded, sizeof(encoded), &encoded_length, raw, count) != 0) {
@@ -1378,6 +1399,10 @@ void send_active_archive()
     uint8_t raw[PM1_MAX_DECODED_CHUNK];
     size_t count = 0;
     while ((count = fread(raw, 1, sizeof(raw), source)) != 0) {
+        if (command_route_cancelled()) {
+            fclose(source);
+            return;
+        }
         unsigned char encoded[((PM1_MAX_DECODED_CHUNK + 2) / 3) * 4 + 1] = {};
         size_t encoded_length = 0;
         if (mbedtls_base64_encode(encoded, sizeof(encoded), &encoded_length, raw, count) != 0) {
@@ -1565,8 +1590,10 @@ void send_hot_param_if_present(const char *key)
 
 void send_hot_params()
 {
+    if (command_route_cancelled()) return;
     uint32_t count = 0;
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+        if (command_route_cancelled()) return;
         if (hot_parameter_has_string(PARAM_KEYS[index])) {
             ++count;
         }
@@ -1575,6 +1602,7 @@ void send_hot_params()
     char key[PARAM_KEY_MAX_LEN + 1] = {};
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
+            if (command_route_cancelled()) return;
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
             if (hot_parameter_has_string(key)) {
                 ++count;
@@ -1584,11 +1612,13 @@ void send_hot_params()
     }
     protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count));
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+        if (command_route_cancelled()) return;
         send_hot_param_if_present(PARAM_KEYS[index]);
         if ((index & 0x0Fu) == 0) vTaskDelay(1);
     }
     for (size_t weapon = 0; WEAPON_NAMES[weapon] != nullptr; ++weapon) {
         for (size_t field = 0; WEAPON_FIELDS[field] != nullptr; ++field) {
+            if (command_route_cancelled()) return;
             snprintf(key, sizeof(key), "w_%s_%s", WEAPON_NAMES[weapon], WEAPON_FIELDS[field]);
             send_hot_param_if_present(key);
             if ((field & 0x0Fu) == 0) vTaskDelay(1);
@@ -1997,6 +2027,11 @@ void state_protocol_reset_route(StateProtocolRoute route)
     portEXIT_CRITICAL(&event_mux);
 }
 
+void state_protocol_cancel_route(StateProtocolRoute route)
+{
+    route_generations[route_index(route)].fetch_add(1, std::memory_order_acq_rel);
+}
+
 void state_protocol_mark_parameter_changed(const char *key, const char *value)
 {
     if (key == nullptr || value == nullptr) return;
@@ -2027,6 +2062,11 @@ void state_protocol_mark_host_changed()
 
 void state_protocol_flush_events()
 {
+    // A multi-line command (L/G/F or an initial subscription snapshot) owns
+    // the text response stream until its terminating line is sent.  Deferring
+    // event emission here prevents a runtime line from being inserted into a
+    // hot-parameter/archive response and shifting every subsequent field.
+    if (any_command_stream_active()) return;
     bool runtime_dirty = false;
     bool parameter_dirty = false;
     bool metadata_dirty = false;
@@ -2087,6 +2127,8 @@ void state_protocol_process_line(const uint8_t *bytes, size_t length,
 {
     protocol_output = output_callback;
     current_route = route;
+    command_route = route;
+    command_generation = route_generations[route_index(route)].load(std::memory_order_acquire);
     if (bytes == nullptr || length == 0) {
         return;
     }
@@ -2099,6 +2141,9 @@ void state_protocol_process_line(const uint8_t *bytes, size_t length,
     while (length > 0 && (command[length - 1] == '\r' || command[length - 1] == '\n')) {
         command[--length] = '\0';
     }
+    if (command_route_cancelled()) return;
+    route_stream_active[route_index(route)].store(true, std::memory_order_release);
     process_command(command);
+    route_stream_active[route_index(route)].store(false, std::memory_order_release);
     state_protocol_flush_events();
 }

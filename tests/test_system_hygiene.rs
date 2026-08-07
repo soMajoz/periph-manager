@@ -35,6 +35,18 @@ fn controller_trajectory_spans_the_full_shot_period_without_pause() {
 }
 
 #[test]
+fn semi_auto_clicker_uses_profile_cadence_and_gas_delay() {
+    let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
+        .expect("ESP32 profile runtime source");
+    assert!(controller.contains("clicker_should_run()"));
+    assert!(controller.contains("profile.semi_auto && profile.options.auto_clicker"));
+    assert!(controller.contains("profile.shot_period_ms * fire_rate_multiplier(profile)"));
+    assert!(controller.contains("SEMI_AUTO_CLICK_TO_RECOIL_US"));
+    assert!(controller.contains("if (profile.options.gas) multiplier *= 1.20f"));
+    assert!(!controller.contains("inter_shot_pause_us"));
+}
+
+#[test]
 fn bridge_serial_keeps_the_no_touch_namespace_and_fnv_avalanche() {
     let source = fs::read_to_string(workspace_file("firmware/rp2040_mouse_bridge/src/serial_generator.c"))
         .expect("RP2040 serial generator source");
@@ -110,6 +122,84 @@ fn desktop_uses_neutral_product_language_and_has_no_overlay_notifications() {
     assert!(!source.contains("MACRO PACK LIBRARY"));
     assert!(!source.contains("PREVIEW NOTIFICATION"));
     assert!(!source.contains("overlay_notification"));
+}
+
+#[test]
+fn hidden_reset_cancels_inflight_controller_responses_before_new_commands() {
+    let protocol = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.cpp"))
+        .expect("ESP32 state protocol source");
+    let header = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.hpp"))
+        .expect("ESP32 state protocol header");
+    let main = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/main.cpp"))
+        .expect("ESP32 main source");
+    assert!(header.contains("state_protocol_cancel_route"));
+    assert!(protocol.contains("command_route_cancelled"));
+    assert!(protocol.contains("send_hot_params"));
+    assert!(protocol.contains("send_active_archive"));
+    assert!(protocol.contains("send_active_profile_firmware"));
+    assert!(main.contains("state_protocol_cancel_route(StateProtocolRoute::Rp2040)"));
+    assert!(main.contains("drop_queued_rp_commands"));
+}
+
+#[test]
+fn weapon_module_edits_only_enqueue_the_selected_profile() {
+    let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
+    assert!(main.contains("persist_hot_weapon_state"));
+    assert!(main.contains("hot_parameters_for_weapon(&self.saved_control, profile)"));
+    let render_start = main.find("fn render_weapon_modules_content").expect("weapon module renderer");
+    let render_end = main[render_start..]
+        .find("fn render_macro_settings")
+        .map(|offset| render_start + offset)
+        .expect("next renderer");
+    let render = &main[render_start..render_end];
+    assert!(render.contains("persist_hot_weapon_state"));
+    assert!(!render.contains("persist_hot_control_state();"));
+}
+
+#[test]
+fn game_navigation_uses_body_navigation_and_arrow_menu_with_progress_modal() {
+    let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
+    assert!(main.contains("menu_button"));
+    assert!(main.contains("game_navigation_arrow"));
+    assert!(main.contains("render_context_change_modal"));
+    assert!(main.contains("pending_context_request.is_some()"));
+    assert!(!main.contains("game_navigation_dropdown"));
+}
+
+#[test]
+fn apex_connection_sync_does_not_restore_rust_pmfw_or_hot_namespace() {
+    let source = fs::read_to_string(workspace_file("src/device_sync.rs")).expect("device sync source");
+    assert!(source.contains("let controller_game = interface"));
+    assert!(source.contains("let apex_context = controller_game == GameId::Apex;"));
+    assert!(source.contains("DeviceSyncResult::ContextReady"));
+    assert!(source.contains("Reading saved Apex controller settings"));
+    assert!(source.contains("a missing Rust archive must\n                                // never make an Apex connection fail"));
+    assert!(source.contains("if apex_context {"));
+    assert!(source.contains("if firmware.is_some()"));
+}
+
+#[test]
+fn controller_serializes_event_lines_around_command_responses() {
+    let protocol = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.cpp"))
+        .expect("ESP32 state protocol source");
+    assert!(protocol.contains("route_stream_active"));
+    assert!(protocol.contains("any_command_stream_active"));
+    assert!(protocol.contains("if (any_command_stream_active()) return;"));
+    assert!(protocol.contains("route_stream_active[route_index(route)].load"));
+}
+
+#[test]
+fn direct_pm1_uart_is_not_contaminated_by_esp_log_frames() {
+    let main = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/main.cpp"))
+        .expect("ESP32 main source");
+    assert!(main.contains("esp_log_level_set(\"*\", ESP_LOG_NONE)"));
+}
+
+#[test]
+fn event_capable_hidden_transport_stays_attached_after_sync_workers() {
+    let source = fs::read_to_string(workspace_file("src/port_bus.rs")).expect("bus source");
+    assert!(source.contains("!self.events_enabled"));
+    assert!(source.contains("An event-capable HID session owns a long-lived reader"));
 }
 
 #[test]

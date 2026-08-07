@@ -161,6 +161,8 @@ static SemaphoreHandle_t rp_uart_mutex = nullptr;
 static SemaphoreHandle_t desktop_uart_mutex = nullptr;
 static volatile bool rp_response_reset_requested = false;
 static volatile bool rp_reset_ack_requested = false;
+static PmCommand rp_command_assembly = {};
+static bool rp_command_receiving = false;
 static hid_host_device_handle_t active_mouse = nullptr;
 static uint8_t active_mouse_addr = 0;
 static uint8_t active_mouse_iface = 0;
@@ -740,10 +742,30 @@ static void response_uart_task(void *)
     }
 }
 
+static void reset_rp_command_assembly()
+{
+    memset(&rp_command_assembly, 0, sizeof(rp_command_assembly));
+    rp_command_receiving = false;
+}
+
+static void drop_queued_rp_commands()
+{
+    if (pm_commands == nullptr) return;
+    PmCommand retained[4] = {};
+    size_t retained_count = 0;
+    PmCommand pending = {};
+    while (xQueueReceive(pm_commands, &pending, 0) == pdPASS) {
+        if (pending.reply_route == PmReplyRoute::DirectUart && retained_count < 4) {
+            retained[retained_count++] = pending;
+        }
+    }
+    for (size_t index = 0; index < retained_count; ++index) {
+        (void)xQueueSend(pm_commands, &retained[index], 0);
+    }
+}
+
 static void enqueue_pm_command_fragment(const uint8_t *payload, size_t payload_length)
 {
-    static PmCommand assembling = {};
-    static bool receiving = false;
     if (payload_length < 2) {
         return;
     }
@@ -753,21 +775,19 @@ static void enqueue_pm_command_fragment(const uint8_t *payload, size_t payload_l
         return;
     }
     if ((flags & LINK_FLAG_START) != 0) {
-        assembling.reply_route = PmReplyRoute::Rp2040;
-        assembling.length = 0;
-        receiving = true;
+        rp_command_assembly.reply_route = PmReplyRoute::Rp2040;
+        rp_command_assembly.length = 0;
+        rp_command_receiving = true;
     }
-    if (!receiving || assembling.length + data_length > sizeof(assembling.data)) {
-        receiving = false;
-        assembling.length = 0;
+    if (!rp_command_receiving || rp_command_assembly.length + data_length > sizeof(rp_command_assembly.data)) {
+        reset_rp_command_assembly();
         return;
     }
-    memcpy(assembling.data + assembling.length, payload + 2, data_length);
-    assembling.length += data_length;
+    memcpy(rp_command_assembly.data + rp_command_assembly.length, payload + 2, data_length);
+    rp_command_assembly.length += data_length;
     if ((flags & LINK_FLAG_END) != 0) {
-        xQueueSend(pm_commands, &assembling, portMAX_DELAY);
-        receiving = false;
-        assembling.length = 0;
+        (void)xQueueSend(pm_commands, &rp_command_assembly, portMAX_DELAY);
+        reset_rp_command_assembly();
     }
 }
 
@@ -819,7 +839,10 @@ static void handle_control_packet(const uint8_t *packet, size_t length)
         // Also clear the ESP32-side subscription: otherwise the old route
         // keeps pumping event-ring entries into a dead RP2040 session and a
         // reconnect sees sequence gaps/timeouts before its READY response.
+        state_protocol_cancel_route(StateProtocolRoute::Rp2040);
         state_protocol_reset_route(StateProtocolRoute::Rp2040);
+        reset_rp_command_assembly();
+        drop_queued_rp_commands();
         rp_response_reset_requested = true;
         rp_reset_ack_requested = true;
         xQueueReset(rp_response_acks);
@@ -1128,6 +1151,12 @@ HostBridgeStatus host_bridge_status()
 
 extern "C" void app_main(void)
 {
+    // UART0 is the framed PM1 control channel.  Disable ESP-IDF console
+    // output before mounting storage or starting tasks; otherwise boot-time
+    // log lines can arrive after a host has opened COM11 and splice into the
+    // first SUBSCRIBE/L/F response.
+    esp_log_level_set("*", ESP_LOG_NONE);
+
     // Mount the same LittleFS/NVS schema as the legacy Arduino firmware.
     // A mount error never triggers an erase, so an existing state is safe.
     state_protocol_init();

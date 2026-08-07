@@ -35,7 +35,7 @@ use game_context::{supported_games, GameId, InputMode, ProtocolContext};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
 use device_state::RestoredState;
-use device_sync::{hot_parameters_for_control_state, DeviceSyncController, DeviceSyncResult, SyncProgress, SyncStage};
+use device_sync::{hot_parameters_for_control_state, hot_parameters_for_weapon, DeviceSyncController, DeviceSyncResult, SyncProgress, SyncStage};
 use macro_vault::MacroVault;
 use port_bus::{BusAbortHandle, BusInterface, ControllerRuntimeStatus, SharedBus};
 use presets::{MacroPreset, PresetStore};
@@ -314,7 +314,7 @@ impl eframe::App for TelebotDashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_device_sync();
         self.handle_bind_capture(ctx);
-        let blocking_modal_open = self.device_sync.blocks_interaction();
+        let blocking_modal_open = self.device_sync.blocks_interaction() || self.pending_context_request.is_some();
         ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() || blocking_modal_open { 16 } else { 60 }));
         egui::CentralPanel::default()
             .frame(Frame::default().fill(BACKGROUND).inner_margin(Margin {
@@ -365,6 +365,7 @@ impl eframe::App for TelebotDashboard {
                 );
             });
         self.render_device_sync_modal(ctx);
+        self.render_context_change_modal(ctx);
     }
 }
 
@@ -386,26 +387,52 @@ impl TelebotDashboard {
                         .stroke(Stroke::new(1.0, BORDER))
                         .rounding(Rounding::same(5.0))
                         .show(&mut columns[index], |ui| {
+                            ui.set_width(ui.available_width());
                             ui.set_min_size(Vec2::new(ui.available_width(), 28.0));
-                            egui::ComboBox::from_id_source("game_navigation_dropdown")
-                                .selected_text(
-                                    RichText::new(self.active_game.as_wire())
-                                        .size(10.0)
-                                        .strong()
-                                        .color(if selected { TEXT } else { MUTED }),
-                                )
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    for game in supported_games() {
-                                        if ui
-                                            .selectable_label(self.active_game == *game, game.as_wire())
-                                            .clicked()
-                                        {
-                                            self.page = DashboardPage::Control;
-                                            self.request_context_change(ContextRequest::Game(*game));
-                                        }
-                                    }
+                            ui.horizontal(|ui| {
+                                let arrow_width = 28.0;
+                                let body_width = (ui.available_width() - arrow_width - 4.0).max(32.0);
+                                let body = ui.add_sized(
+                                    [body_width, 28.0],
+                                    egui::Button::new(
+                                        RichText::new(self.active_game.as_wire())
+                                            .size(10.0)
+                                            .strong()
+                                            .color(if selected { TEXT } else { MUTED }),
+                                    )
+                                    .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
+                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .rounding(Rounding::same(5.0)),
+                                );
+                                if body.clicked() {
+                                    self.page = DashboardPage::Control;
+                                }
+                                ui.push_id("game_navigation_arrow", |ui| {
+                                    let arrow_response = ui.allocate_ui_with_layout(
+                                        Vec2::new(arrow_width, 28.0),
+                                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                        |ui| ui.menu_button(
+                                        egui::RichText::new("▼").size(10.0).strong().color(MUTED),
+                                        |ui| {
+                                            ui.set_min_width(92.0);
+                                            for game in supported_games() {
+                                                if ui
+                                                    .selectable_label(self.active_game == *game, game.as_wire())
+                                                    .clicked()
+                                                {
+                                                    self.page = DashboardPage::Control;
+                                                    if self.active_game != *game {
+                                                        self.request_context_change(ContextRequest::Game(*game));
+                                                    }
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        },
+                                    ).response,
+                                    ).inner;
+                                    arrow_response.on_hover_text("Choose the active controller context");
                                 });
+                            });
                         });
                     continue;
                 }
@@ -962,6 +989,55 @@ impl TelebotDashboard {
         }
     }
 
+    fn render_context_change_modal(&mut self, ctx: &egui::Context) {
+        let Some(request) = self.pending_context_request else {
+            return;
+        };
+        let screen_rect = ctx.screen_rect();
+        let (title, message) = match request {
+            ContextRequest::Game(game) => (
+                "SWITCHING CONTROLLER CONTEXT",
+                format!("Loading {} settings from the controller.", game.as_wire()),
+            ),
+            ContextRequest::InputMode(mode) => (
+                "SWITCHING INPUT MODE",
+                format!("Applying {} output mode on the controller.", mode.as_wire()),
+            ),
+        };
+        egui::Area::new(egui::Id::new("context_change_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen_rect.size());
+                let backdrop = ui.max_rect();
+                ui.painter().rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
+                ui.allocate_rect(backdrop, egui::Sense::click());
+                let modal_rect = egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, 144.0));
+                ui.allocate_ui_at_rect(modal_rect, |modal_ui| {
+                    Frame::default()
+                        .fill(SURFACE)
+                        .stroke(Stroke::new(1.0, ACCENT_BRIGHT))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(18.0, 16.0))
+                        .show(modal_ui, |modal_ui| {
+                            modal_ui.set_width(modal_rect.width() - 36.0);
+                            modal_ui.label(RichText::new(title).size(12.0).strong().color(ACCENT_BRIGHT));
+                            modal_ui.add_space(7.0);
+                            modal_ui.label(RichText::new(message).size(12.0).color(TEXT));
+                            modal_ui.add_space(14.0);
+                            modal_ui.add(
+                                egui::ProgressBar::new(0.28)
+                                    .animate(true)
+                                    .fill(ACCENT_BRIGHT)
+                                    .desired_height(10.0)
+                                    .text(RichText::new("Please wait…").size(10.0).color(TEXT)),
+                            );
+                        });
+                });
+            });
+    }
+
     fn render_profiles(&mut self, ui: &mut egui::Ui) {
         if self.profile_engine.is_loaded() {
             self.render_profile_firmware_profiles(ui);
@@ -1466,7 +1542,8 @@ impl TelebotDashboard {
         }
         if changed {
             self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
-            self.persist_hot_control_state();
+            let profile = self.selected_profile.clone();
+            self.persist_hot_weapon_state(&profile);
         }
     }
 
@@ -1535,7 +1612,17 @@ impl TelebotDashboard {
         self.pending_profile_selection = Some(self.selected_profile.clone());
         self.active_modules_scroll_offset = 0.0;
         self.saved_control.selected_weapon = Some(self.selected_profile.clone());
-        self.persist_hot_control_state();
+        // A profile click is a single controller mutation.  Do not enqueue
+        // the complete Rust parameter table here: that used to create a
+        // burst of writes, stall mouse input, and let an old runtime snapshot
+        // win over the newly selected profile.  The controller applies the
+        // coalesced active_weapon command and confirms it with a runtime event.
+        self.device_sync.queue_hot_parameter_for_key(
+            if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
+            "active_weapon",
+            self.selected_profile.clone(),
+            self.connected,
+        );
         self.console_log.push(ConsoleSource::Profile, ConsoleKind::Info, format!("profile selected: {weapon}"));
         self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
         self.binding_message = format!("{} selected", self.selected_profile);
@@ -1557,6 +1644,20 @@ impl TelebotDashboard {
                 value,
                 self.connected,
             );
+        }
+    }
+
+    fn persist_hot_weapon_state(&mut self, profile: &str) {
+        self.saved_control.sanitize();
+        self.synchronize_control_runtime();
+        let context = if self.active_game == GameId::Apex {
+            ProtocolContext::Secondary
+        } else {
+            ProtocolContext::Primary
+        };
+        for (key, value) in hot_parameters_for_weapon(&self.saved_control, profile) {
+            self.device_sync
+                .queue_hot_parameter_for_key(context, key, value, self.connected);
         }
     }
 
@@ -1718,7 +1819,11 @@ impl TelebotDashboard {
                 self.runtime_status = None;
                 self.log_status = message;
                 self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, format!("connected to {port}"));
-                self.device_sync.begin_connection_sync(self.bus.clone(), self.saved_control.clone());
+                self.device_sync.begin_connection_sync(
+                    self.bus.clone(),
+                    self.saved_control.clone(),
+                    self.active_game,
+                );
             }
             Err(error) => {
                 self.connected = false;
@@ -1815,6 +1920,24 @@ impl TelebotDashboard {
         }
         if let Some(result) = self.device_sync.poll() {
             match result {
+                DeviceSyncResult::ContextReady { game, hot_parameters } => {
+                    self.active_game = game;
+                    EventDispatcher::set_protocol_context(if game == GameId::Apex {
+                        ProtocolContext::Secondary
+                    } else {
+                        ProtocolContext::Primary
+                    });
+                    if game == GameId::Apex {
+                        self.profile_engine = ProfileEngine::new();
+                        self.selected_profile.clear();
+                        self.saved_control.selected_weapon = None;
+                        for (key, value) in hot_parameters {
+                            self.apply_controller_parameter(&key, &value);
+                        }
+                        self.synchronize_apex_bindings();
+                        self.profile_status = "Apex action context restored from controller.".to_string();
+                    }
+                }
                 DeviceSyncResult::Restored { restored, firmware } => {
                     self.apply_device_restore(restored);
                     if let Some(bytes) = firmware {

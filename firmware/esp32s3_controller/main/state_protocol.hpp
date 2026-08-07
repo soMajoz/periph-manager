@@ -38,6 +38,7 @@ void state_protocol_set_event_output(StateProtocolRoute route,
 // SUBSCRIBE EVENTS starts from the current cursor and receives one fresh
 // snapshot instead of replaying fragments queued for a dead HID session.
 void state_protocol_reset_route(StateProtocolRoute route);
+void state_protocol_cancel_route(StateProtocolRoute route);
 // Marks an in-memory state transition.  The actual event frame is emitted by
 // a non-USB task so the HID callback never blocks on UART/HID back-pressure.
 void state_protocol_mark_runtime_changed();
