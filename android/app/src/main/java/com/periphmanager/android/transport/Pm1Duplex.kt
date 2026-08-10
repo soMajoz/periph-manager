@@ -3,7 +3,7 @@ package com.periphmanager.android.transport
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import java.io.Closeable
 
-/** Byte-stream transport shared by direct CH343 and authenticated Wi-Fi. */
+/** Byte-stream transport shared by direct CH343 and bonded-owner BLE. */
 interface Pm1Duplex : Closeable {
     val label: String
     fun read(buffer: ByteArray, timeoutMs: Int): Int
