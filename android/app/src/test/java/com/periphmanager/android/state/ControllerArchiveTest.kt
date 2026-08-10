@@ -104,6 +104,29 @@ class ControllerArchiveTest {
         }
     }
 
+    @Test
+    fun presetEditsAreImmutableTrimmedAndRemainInsideTheControllerArchive() {
+        val original = ControllerArchive(
+            createdAtUtc = "now",
+            context = ControllerContext.RUST,
+            controlState = emptyMap(),
+            apexSettings = null,
+            macroVault = ControllerVault(),
+            presets = emptyMap(),
+        )
+
+        val saved = ControllerArchiveEditor.savePreset(original, preset("  Desk  "))
+        assertEquals(setOf("Desk"), saved.presets.keys)
+        assertEquals("Desk", saved.presets.getValue("Desk").name)
+        assertEquals(emptyMap(), original.presets)
+
+        val deleted = ControllerArchiveEditor.deletePreset(saved, "Desk")
+        assertEquals(emptyMap(), deleted.presets)
+        assertFailsWith<IllegalArgumentException> {
+            ControllerArchiveEditor.savePreset(original, preset("   "))
+        }
+    }
+
     private fun v2(
         context: String,
         control: String,

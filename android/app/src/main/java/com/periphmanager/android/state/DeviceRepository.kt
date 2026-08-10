@@ -300,6 +300,68 @@ class DeviceRepository(
         }
     }
 
+    fun saveCurrentPreset(name: String, onDone: (String) -> Unit = {}) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onDone(reason)
+            return@execute
+        }
+        try {
+            val active = client ?: throw IllegalStateException("Controller is not connected")
+            val archive = snapshot.archive
+                ?: throw IllegalStateException("No controller archive is available for this context")
+            val updated = ControllerArchiveEditor.savePreset(archive, currentPreset(name))
+            persistControllerArchive(active, updated, "Preset saved on ESP32")
+            onDone("Preset saved on ESP32")
+        } catch (error: Exception) {
+            val message = error.message ?: "Preset save failed"
+            publish(snapshot.copy(status = "Preset save failed", lastError = message))
+            onDone(message)
+        }
+    }
+
+    fun deletePreset(name: String, onDone: (String) -> Unit = {}) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onDone(reason)
+            return@execute
+        }
+        try {
+            val active = client ?: throw IllegalStateException("Controller is not connected")
+            val archive = snapshot.archive
+                ?: throw IllegalStateException("No controller archive is available for this context")
+            val updated = ControllerArchiveEditor.deletePreset(archive, name)
+            persistControllerArchive(active, updated, "Preset deleted from ESP32")
+            onDone("Preset deleted from ESP32")
+        } catch (error: Exception) {
+            val message = error.message ?: "Preset delete failed"
+            publish(snapshot.copy(status = "Preset delete failed", lastError = message))
+            onDone(message)
+        }
+    }
+
+    fun applyPreset(name: String) = enqueueWrite {
+        val preset = snapshot.archive?.presets?.get(name)
+            ?: return@enqueueWrite publish(snapshot.copy(status = "Preset was not found on ESP32"))
+        writeParameter("sensitivity", preset.sensitivity.toString())
+        writeParameter("ads_sensitivity", preset.adsSensitivity.toString())
+        writeParameter("fov", preset.fov.toString())
+        writeParameter("humanizer_enabled", if (preset.humanize) "1" else "0")
+        if ("pull_strength" in snapshot.params) {
+            writeParameter("pull_strength", preset.pullStrength.toString())
+        }
+        if ("delay_ms" in snapshot.params) {
+            writeParameter("delay_ms", preset.delayMs.toString())
+        }
+        val activeProfile = snapshot.runtime?.activeProfile
+            ?: snapshot.params["active_weapon"]
+        if (!activeProfile.isNullOrBlank()) {
+            writeParameter(profileKey(activeProfile, "sight"), preset.sight)
+            writeParameter(profileKey(activeProfile, "muzzle"), preset.muzzle)
+        }
+        publish(snapshot.copy(status = "Preset applied by ESP32", lastError = null))
+    }
+
     private fun writeParameter(key: String, value: String) {
         mutationBlockReason()?.let { reason ->
             publish(snapshot.copy(status = reason))
@@ -320,6 +382,39 @@ class DeviceRepository(
             console.push(SessionConsoleKind.ERROR, error.message ?: "controller rejected update")
             publish(snapshot.copy(status = "ESP32 rejected the update", lastError = error.message))
         }
+    }
+
+    private fun currentPreset(name: String): ControllerPreset {
+        val activeProfile = snapshot.runtime?.activeProfile
+            ?: snapshot.params["active_weapon"]
+        fun profileValue(field: String): String = activeProfile
+            ?.let { snapshot.params[profileKey(it, field)] }
+            ?: "None"
+        return ControllerPreset(
+            name = name,
+            packName = snapshot.params["pack_name"],
+            macroName = snapshot.params["macro_name"] ?: "None",
+            sight = profileValue("sight"),
+            muzzle = profileValue("muzzle"),
+            sensitivity = snapshot.params["sensitivity"]?.toDoubleOrNull() ?: 0.4,
+            adsSensitivity = snapshot.params["ads_sensitivity"]?.toDoubleOrNull() ?: 0.833,
+            fov = snapshot.params["fov"]?.toIntOrNull()?.coerceIn(0, 65_535) ?: 78,
+            pullStrength = snapshot.params["pull_strength"]?.toIntOrNull()?.coerceIn(0, 65_535) ?: 100,
+            humanize = snapshot.params["humanizer_enabled"] == "1",
+            delayMs = snapshot.params["delay_ms"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 15L,
+            triggerButton = snapshot.params["trigger_bind"],
+            toggleButton = snapshot.params["toggle_bind"],
+        )
+    }
+
+    private fun persistControllerArchive(
+        active: Pm1Client,
+        updated: ControllerArchive,
+        status: String,
+    ) {
+        active.saveDeviceArchive(ControllerArchiveCodec.encode(updated))
+        archiveAttempted = true
+        publish(snapshot.copy(archive = updated, status = status, lastError = null))
     }
 
     private fun enqueueWrite(action: () -> Unit) {

@@ -27,7 +27,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
     private lateinit var dashboard: DashboardView
     private lateinit var repository: DeviceRepository
     private lateinit var usbTransport: UsbCh343Transport
-    private lateinit var localStore: LocalStore
     private lateinit var connectionStore: BleConnectionStore
     private lateinit var bleTransport: BlePm1Transport
     private lateinit var sessionConsole: SessionConsole
@@ -38,10 +37,8 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        localStore = LocalStore(this)
         connectionStore = BleConnectionStore(this)
         dashboard = DashboardView(this)
-        dashboard.setLocalSummary(localStore.latestPresetName())
         dashboard.setConnectionMode(connectionStore.mode())
         dashboard.onAction = { action -> handleAction(action) }
         val scroll = ScrollView(this).apply {
@@ -154,8 +151,9 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
                 }
             }
             DashboardView.Action.ImportArchive -> openFile(REQUEST_IMPORT_ARCHIVE, "application/octet-stream")
-            DashboardView.Action.SavePreset -> savePreset()
-            DashboardView.Action.ApplyPreset -> applyPreset()
+            DashboardView.Action.CreatePreset -> promptPresetName()
+            is DashboardView.Action.ApplyPreset -> repository.applyPreset(action.name)
+            is DashboardView.Action.DeletePreset -> confirmPresetDelete(action.name)
         }
     }
 
@@ -273,21 +271,38 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         repository.setParameter(key, String.format(Locale.US, "%.6f", value).trimEnd('0').trimEnd('.'))
     }
 
-    private fun savePreset() {
-        val values = dashboard.presetValues()
-        localStore.savePreset("Mobile preset", values)
-        dashboard.setLocalSummary(localStore.latestPresetName())
-        toast("Preset saved locally")
+    private fun promptPresetName() {
+        val input = EditText(this).apply {
+            hint = "Preset name"
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Save current settings")
+            .setMessage("The preset will be stored in the ESP32 controller archive.")
+            .setView(input)
+            .setPositiveButton("SAVE") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty()) toast("Preset name is required", true)
+                else repository.saveCurrentPreset(name) { message ->
+                    runOnUiThread { toast(message, message != "Preset saved on ESP32") }
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
     }
 
-    private fun applyPreset() {
-        val values = localStore.latestPreset()
-        if (values.isNullOrEmpty()) {
-            toast("No local preset saved yet")
-            return
-        }
-        values.forEach { (key, value) -> repository.setParameter(key, value) }
-        toast("Preset sent to ESP32")
+    private fun confirmPresetDelete(name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete $name?")
+            .setMessage("This removes the preset from the ESP32 controller archive.")
+            .setPositiveButton("DELETE") { _, _ ->
+                repository.deletePreset(name) { message ->
+                    runOnUiThread { toast(message, message != "Preset deleted from ESP32") }
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
     }
 
     private fun nudge(key: String, amount: Double) {

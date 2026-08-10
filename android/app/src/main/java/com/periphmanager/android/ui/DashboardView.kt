@@ -70,14 +70,14 @@ class DashboardView(context: Context) : View(context) {
         data object DownloadFirmware : Action
         data object ExportArchive : Action
         data object ImportArchive : Action
-        data object SavePreset : Action
-        data object ApplyPreset : Action
+        data object CreatePreset : Action
+        data class ApplyPreset(val name: String) : Action
+        data class DeletePreset(val name: String) : Action
     }
 
     var onAction: ((Action) -> Unit)? = null
     private var snapshot = DeviceSnapshot()
     private var page = Page.CONTROL
-    private var latestPresetName: String? = null
     private var connectionMode: BleConnectionMode = BleConnectionMode.USB
     private var bleState = BleUiState()
     private var consoleEntries: List<SessionConsoleEntry> = emptyList()
@@ -92,16 +92,12 @@ class DashboardView(context: Context) : View(context) {
         val availability = moduleAvailability(activeProfileId())
         val nextLayoutKey = "${page}:${profiles().size}:${activeProfileId()}:" +
             "${availability.sights.size}:${availability.muzzles.size}:" +
-            "${availability.burst}:${availability.gas}:${availability.extendedMags}"
+            "${availability.burst}:${availability.gas}:${availability.extendedMags}:" +
+            "${snapshot.archive?.presets?.size ?: 0}"
         if (nextLayoutKey != measuredLayoutKey) {
             measuredLayoutKey = nextLayoutKey
             requestLayout()
         }
-        postInvalidateOnAnimation()
-    }
-
-    fun setLocalSummary(presetName: String?) {
-        latestPresetName = presetName
         postInvalidateOnAnimation()
     }
 
@@ -122,14 +118,6 @@ class DashboardView(context: Context) : View(context) {
 
     fun numericValue(key: String): Double? = snapshot.params[key]?.toDoubleOrNull()
 
-    /** Number learned from the ESP32 HID descriptor; zero means old firmware. */
-    /** Values used by the local preset helper; the ESP32 remains authoritative. */
-    fun presetValues(): Map<String, String> = snapshot.params.filterKeys {
-        it == "sensitivity" || it == "ads_sensitivity" || it == "fov" ||
-            it == "crouch_enabled" || it == "humanizer_enabled" ||
-            it == "humanizer_strength" || it == "ads_only" || it == "hipfire_en"
-    }
-
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
         // Match the cards' actual content height.  Keeping this derived from
@@ -146,7 +134,13 @@ class DashboardView(context: Context) : View(context) {
         // particular, Active Controls is compact enough for a phone while the
         // profile/module cards still grow with the controller-owned package.
         val controlHeight = 1208f + profileCount * 45f + moduleRows * 35f
-        val desiredHeight = dp(if (page == Page.CONTROL) controlHeight + 45f else 980f).toInt()
+        val presetCardHeight = maxOf(190f, 128f + (snapshot.archive?.presets?.size ?: 0) * 94f)
+        val desiredDp = when (page) {
+            Page.CONTROL -> controlHeight + 45f
+            Page.PRESETS -> 220f + presetCardHeight
+            else -> 980f
+        }
+        val desiredHeight = dp(desiredDp).toInt()
         val height = when (MeasureSpec.getMode(heightMeasureSpec)) {
             MeasureSpec.EXACTLY -> MeasureSpec.getSize(heightMeasureSpec)
             // This view is the sole child of a ScrollView.  Returning the
@@ -525,16 +519,31 @@ class DashboardView(context: Context) : View(context) {
     private fun drawPresets(canvas: Canvas, width: Float, padding: Float) {
         val cardWidth = width - padding * 2f
         val y = dp(150f)
-        card(canvas, padding, y, cardWidth, dp(300f))
+        val presets = snapshot.archive?.presets.orEmpty().toSortedMap()
+        val cardHeight = dp(maxOf(190f, 128f + presets.size * 94f))
+        card(canvas, padding, y, cardWidth, cardHeight)
         sectionTitle(canvas, "SAVED PRESETS", padding + dp(14f), y + dp(25f))
-        text(canvas, "Reuse base settings without making the phone the state authority", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
-        text(canvas, "Current ESP32 values", padding + dp(14f), y + dp(90f), 10f, MUTED, true)
-        text(canvas, "Sensitivity  ${snapshot.params["sensitivity"] ?: "—"}", padding + dp(14f), y + dp(116f), 13f, TEXT, false)
-        text(canvas, "ADS  ${snapshot.params["ads_sensitivity"] ?: "—"}", padding + dp(14f), y + dp(141f), 13f, TEXT, false)
-        text(canvas, "FOV  ${snapshot.params["fov"] ?: "—"}", padding + dp(14f), y + dp(166f), 13f, TEXT, false)
-        text(canvas, "Latest: ${latestPresetName ?: "none"}", padding + dp(14f), y + dp(190f), 11f, MUTED, false)
-        button(canvas, RectF(padding + dp(14f), y + dp(205f), padding + cardWidth / 2f - dp(8f), y + dp(242f)), "SAVE PRESET", Action.SavePreset)
-        button(canvas, RectF(padding + cardWidth / 2f + dp(8f), y + dp(205f), padding + cardWidth - dp(14f), y + dp(242f)), "APPLY PRESET", Action.ApplyPreset)
+        text(canvas, "Stored in the controller archive; the phone keeps no copy", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
+        button(canvas, RectF(padding + dp(14f), y + dp(66f), padding + cardWidth - dp(14f), y + dp(103f)), "SAVE CURRENT ON ESP32", Action.CreatePreset)
+        if (presets.isEmpty()) {
+            text(canvas, "No presets stored for this game", padding + dp(14f), y + dp(145f), 12f, MUTED, false)
+            return
+        }
+        presets.values.forEachIndexed { index, preset ->
+            val row = y + dp(118f + index * 94f)
+            text(canvas, preset.name, padding + dp(14f), row + dp(18f), 13f, TEXT, true)
+            text(
+                canvas,
+                "SENS ${preset.sensitivity}  ·  ADS ${preset.adsSensitivity}  ·  FOV ${preset.fov}  ·  ${preset.delayMs} ms",
+                padding + dp(14f),
+                row + dp(40f),
+                10f,
+                MUTED,
+                false,
+            )
+            button(canvas, RectF(padding + dp(14f), row + dp(49f), padding + cardWidth * 0.62f, row + dp(81f)), "APPLY", Action.ApplyPreset(preset.name))
+            button(canvas, RectF(padding + cardWidth * 0.65f, row + dp(49f), padding + cardWidth - dp(14f), row + dp(81f)), "DELETE", Action.DeletePreset(preset.name))
+        }
     }
 
     private fun drawFirmware(canvas: Canvas, width: Float, padding: Float) {

@@ -47,6 +47,21 @@ data class ControllerArchive(
     }
 }
 
+object ControllerArchiveEditor {
+    fun savePreset(archive: ControllerArchive, preset: ControllerPreset): ControllerArchive {
+        val name = preset.name.trim()
+        require(name.isNotEmpty()) { "Preset name cannot be empty" }
+        return archive.copy(
+            presets = (archive.presets + (name to preset.copy(name = name))).toSortedMap(),
+        )
+    }
+
+    fun deletePreset(archive: ControllerArchive, name: String): ControllerArchive {
+        require(name in archive.presets) { "Preset was not found" }
+        return archive.copy(presets = archive.presets - name)
+    }
+}
+
 /** Strict v1/v2 codec for the archive stored by ESP32-S3. */
 object ControllerArchiveCodec {
     fun decode(bytes: ByteArray): ControllerArchive = try {

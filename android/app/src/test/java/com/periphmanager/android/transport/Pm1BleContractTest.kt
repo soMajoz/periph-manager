@@ -177,6 +177,37 @@ class Pm1BleContractTest {
             }
         }
     }
+
+    @Test
+    fun repositoryPersistsAppliesAndDeletesControllerOwnedPresets() {
+        val archiveBytes = """
+            {"format_version":2,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
+             "control_state":{"selected_weapon":"AK-47"},"apex_settings":null,
+             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{}}
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        Pm1MemoryRig(archiveBytes = archiveBytes).use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val results = LinkedBlockingQueue<String>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+
+                repository.saveCurrentPreset("  Desk  ", results::offer)
+                assertEquals("Preset saved on ESP32", results.poll(2, TimeUnit.SECONDS))
+                assertTrue(rig.controller.awaitArchive { "Desk" in it.presets })
+
+                repository.applyPreset("Desk")
+                assertTrue(rig.controller.awaitCommand("S sensitivity 1.0"))
+
+                repository.deletePreset("Desk", results::offer)
+                assertEquals("Preset deleted from ESP32", results.poll(2, TimeUnit.SECONDS))
+                assertTrue(rig.controller.awaitArchive { "Desk" !in it.presets })
+            } finally {
+                repository.close()
+            }
+        }
+    }
 }
 
 private class Pm1MemoryRig(
@@ -225,7 +256,7 @@ private class MemoryDuplex(
 private class DeterministicPm1Controller(
     private val port: Pm1Duplex,
     private val autoContextEvents: Boolean,
-    private val archiveBytes: ByteArray?,
+    archiveBytes: ByteArray?,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val commands = CopyOnWriteArrayList<String>()
@@ -235,6 +266,10 @@ private class DeterministicPm1Controller(
     private var sequence = 8
     private var context = ControllerContext.RUST
     private var inputMode = ControllerInputMode.MOUSE
+    @Volatile private var archiveBytes: ByteArray? = archiveBytes
+    private var uploadExpectedLength = 0
+    private var uploadExpectedCrc = 0L
+    private var archiveUpload = ByteArrayOutputStream()
     private val params = linkedMapOf("sensitivity" to "1.0", "macro_enabled" to "0")
 
     @Volatile var subscribeCount: Int = 0
@@ -286,6 +321,14 @@ private class DeterministicPm1Controller(
 
     fun awaitSubscribeCount(expected: Int, timeoutMs: Long = 1_000): Boolean =
         waitUntil(timeoutMs) { subscribeCount >= expected }
+
+    fun awaitArchive(
+        timeoutMs: Long = 2_000,
+        predicate: (com.periphmanager.android.state.ControllerArchive) -> Boolean,
+    ): Boolean = waitUntil(timeoutMs) {
+        archiveBytes?.let { bytes -> runCatching { ControllerArchiveCodec.decode(bytes) }.getOrNull() }
+            ?.let(predicate) == true
+    }
 
     override fun close() {
         running.set(false)
@@ -358,6 +401,9 @@ private class DeterministicPm1Controller(
             command == "Q" -> send("PM1 CAPS 1000 500 128 9\n")
             command == "F" -> send("PM1 FW_EMPTY\n")
             command == "G" -> sendArchive()
+            command.startsWith("W ") -> beginArchiveUpload(command)
+            command.startsWith("D ") -> appendArchiveUpload(command)
+            command == "E" -> finishArchiveUpload()
             command.startsWith("S ") -> {
                 val parts = command.split(' ', limit = 3)
                 val key = parts[1]
@@ -394,6 +440,26 @@ private class DeterministicPm1Controller(
             send("D ${Base64.getEncoder().encodeToString(raw)}\n", listOf(3, 7, 1))
         }
         send("PM1 END\n")
+    }
+
+    private fun beginArchiveUpload(command: String) {
+        val parts = command.split(' ')
+        uploadExpectedLength = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        uploadExpectedCrc = parts.getOrNull(2)?.toLongOrNull() ?: -1L
+        archiveUpload = ByteArrayOutputStream(uploadExpectedLength)
+        send("PM1 READY $uploadExpectedLength $uploadExpectedCrc\n")
+    }
+
+    private fun appendArchiveUpload(command: String) {
+        archiveUpload.write(Base64.getDecoder().decode(command.removePrefix("D ")))
+        send("PM1 NEXT ${archiveUpload.size()}\n")
+    }
+
+    private fun finishArchiveUpload() {
+        val bytes = archiveUpload.toByteArray()
+        val crc = CRC32().apply { update(bytes) }.value
+        if (bytes.size == uploadExpectedLength && crc == uploadExpectedCrc) archiveBytes = bytes
+        send("PM1 SAVED ${bytes.size} $crc\n")
     }
 
     private fun String.b64(): String = Base64.getEncoder().encodeToString(toByteArray(StandardCharsets.UTF_8))
