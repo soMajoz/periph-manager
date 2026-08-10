@@ -11,7 +11,6 @@ import com.periphmanager.android.transport.EventSequenceTracker
 import com.periphmanager.android.transport.HostEvent
 import com.periphmanager.android.transport.HostStatus
 import com.periphmanager.android.transport.MetadataEvent
-import com.periphmanager.android.transport.NetworkAccessInfo
 import com.periphmanager.android.transport.ParameterEvent
 import com.periphmanager.android.transport.Pm1Client
 import com.periphmanager.android.transport.ProfileFirmware
@@ -27,6 +26,7 @@ import java.util.concurrent.ScheduledExecutorService
 
 data class DeviceSnapshot(
     val connected: Boolean = false,
+    val synchronizing: Boolean = false,
     val transportLabel: String = "USB / CH343",
     val status: String = "Waiting for the controller",
     val runtime: RuntimeState? = null,
@@ -37,7 +37,6 @@ data class DeviceSnapshot(
     val activeContext: ControllerContext = ControllerContext.RUST,
     val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
     val apexRuntime: ApexRuntimeState? = null,
-    val wifiAccess: NetworkAccessInfo? = null,
     val lastError: String? = null,
 )
 
@@ -68,7 +67,6 @@ class DeviceRepository(
     private var eventMode = false
     private var eventTracker = EventSequenceTracker()
     private var firmwareAttempted = false
-    private var networkInfoAttempted = false
     private var snapshot = DeviceSnapshot()
     private var pendingProfileId: String? = null
     private var profileWriteScheduled = false
@@ -84,15 +82,14 @@ class DeviceRepository(
             eventMode = false
             eventTracker = EventSequenceTracker()
             firmwareAttempted = false
-            networkInfoAttempted = false
             pendingProfileId = null
             profileWriteScheduled = false
             completePendingBindingCapture(Result.failure(IllegalStateException("Controller session replaced")))
-            publish(snapshot.copy(
+            publish(DeviceSnapshot(
                 connected = true,
+                synchronizing = true,
                 transportLabel = newClient.transportLabel,
                 status = "Reading state from ESP32...",
-                lastError = null,
             ))
             console.push(SessionConsoleKind.INFO, "attached ${newClient.transportLabel}")
             eventMode = runCatching {
@@ -105,7 +102,7 @@ class DeviceRepository(
             }.getOrDefault(false)
             // L/H/Q/F are loaded once at attach. Runtime is supplied by the
             // initial event snapshot when event mode is available.
-            refreshInternal(includeRuntime = !eventMode)
+            refreshInternal(includeRuntime = true)
         }
     }
 
@@ -160,6 +157,11 @@ class DeviceRepository(
     fun setParameter(key: String, value: String) = enqueueWrite { writeParameter(key, value) }
 
     fun beginBindCapture(onResult: (Result<String>) -> Unit) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onResult(Result.failure(IllegalStateException(reason)))
+            return@execute
+        }
         completePendingBindingCapture(Result.failure(IllegalStateException("Binding capture replaced")))
         val active = client
         if (active == null) {
@@ -239,6 +241,11 @@ class DeviceRepository(
     }
 
     fun uploadFirmware(bytes: ByteArray, onDone: (String) -> Unit = {}) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onDone(reason)
+            return@execute
+        }
         try {
             val active = client ?: throw IllegalStateException("Controller is not connected")
             active.saveProfileFirmware(bytes)
@@ -262,6 +269,11 @@ class DeviceRepository(
     }
 
     fun uploadArchive(bytes: ByteArray, onDone: (String) -> Unit = {}) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onDone(reason)
+            return@execute
+        }
         try {
             val active = client ?: throw IllegalStateException("Controller is not connected")
             active.saveDeviceArchive(bytes)
@@ -283,6 +295,10 @@ class DeviceRepository(
     }
 
     private fun writeParameter(key: String, value: String) {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            return
+        }
         val active = client ?: return publish(snapshot.copy(status = "Controller is not connected"))
         try {
             active.setHotParam(key, value)
@@ -302,8 +318,19 @@ class DeviceRepository(
     }
 
     private fun enqueueWrite(action: () -> Unit) {
-        worker.execute { action() }
+        worker.execute {
+            mutationBlockReason()?.let { reason ->
+                publish(snapshot.copy(status = reason))
+                return@execute
+            }
+            action()
+        }
     }
+
+    private fun mutationBlockReason(): String? = DeviceMutationGate.blockReason(
+        connected = snapshot.connected,
+        synchronizing = snapshot.synchronizing,
+    )
 
     private fun drainProfileSelection() {
         val profileId = synchronized(this) {
@@ -348,16 +375,9 @@ class DeviceRepository(
                     }
                     .getOrElse { snapshot.firmware }
             }
-            val wifiAccess = if (networkInfoAttempted || !active.transportLabel.startsWith("USB")) {
-                snapshot.wifiAccess
-            } else {
-                networkInfoAttempted = true
-                runCatching { active.networkAccessInfo() }
-                    .onFailure { Log.w(TAG, "Controller network access info unavailable", it) }
-                    .getOrElse { snapshot.wifiAccess }
-            }
             publish(snapshot.copy(
                 connected = true,
+                synchronizing = false,
                 status = "Synchronized with ESP32",
                 runtime = runtime,
                 host = host,
@@ -366,13 +386,17 @@ class DeviceRepository(
                 firmware = firmware,
                 activeContext = runtime?.context ?: snapshot.activeContext,
                 inputMode = runtime?.inputMode ?: snapshot.inputMode,
-                wifiAccess = wifiAccess,
                 lastError = null,
             ))
         } catch (error: Exception) {
             Log.e(TAG, "Controller read failed", error)
             console.push(SessionConsoleKind.ERROR, error.message ?: "controller read failed")
-            publish(snapshot.copy(connected = false, status = "Controller read failed", lastError = error.message))
+            publish(snapshot.copy(
+                connected = false,
+                synchronizing = false,
+                status = "Controller read failed",
+                lastError = error.message,
+            ))
         }
     }
 
@@ -492,7 +516,12 @@ class DeviceRepository(
     private fun handleTransportError(error: Throwable) {
         if (client != null) {
             completePendingBindingCapture(Result.failure(error))
-            publish(snapshot.copy(connected = false, status = "Controller event channel failed", lastError = error.message))
+            publish(snapshot.copy(
+                connected = false,
+                synchronizing = false,
+                status = "Controller event channel failed",
+                lastError = error.message,
+            ))
         }
     }
 

@@ -18,7 +18,12 @@ class BlePm1Duplex(
 
     override fun write(bytes: ByteArray, timeoutMs: Int) {
         if (closed.get()) throw IOException("BLE controller connection is closed")
-        session.writeAll(splitBleWrite(bytes, session.mtu), timeoutMs)
+        try {
+            session.writeAll(splitBleWrite(bytes, session.mtu), timeoutMs)
+        } catch (error: IOException) {
+            close()
+            throw error
+        }
     }
 
     override fun close() {

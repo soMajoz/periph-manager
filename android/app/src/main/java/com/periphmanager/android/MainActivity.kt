@@ -6,7 +6,7 @@ import android.content.Intent
 import android.hardware.usb.UsbDevice
 import android.net.Uri
 import android.os.Bundle
-import android.provider.Settings
+import android.content.pm.PackageManager
 import android.text.InputType
 import android.view.ViewGroup
 import android.widget.EditText
@@ -14,36 +14,35 @@ import android.widget.ScrollView
 import android.widget.Toast
 import com.periphmanager.android.state.DeviceRepository
 import com.periphmanager.android.transport.Pm1Client
+import com.periphmanager.android.transport.BlePm1Transport
+import com.periphmanager.android.transport.BleUiState
 import com.periphmanager.android.transport.ProfileFirmwareParser
 import com.periphmanager.android.transport.SessionConsole
 import com.periphmanager.android.transport.UsbCh343Transport
-import com.periphmanager.android.transport.WifiPm1Transport
 import com.periphmanager.android.ui.DashboardView
 import java.io.IOException
 import java.util.Locale
 
-class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Listener {
+class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Listener {
     private lateinit var dashboard: DashboardView
     private lateinit var repository: DeviceRepository
     private lateinit var usbTransport: UsbCh343Transport
     private lateinit var localStore: LocalStore
-    private lateinit var connectionStore: ConnectionStore
-    private lateinit var wifiTransport: WifiPm1Transport
+    private lateinit var connectionStore: BleConnectionStore
+    private lateinit var bleTransport: BlePm1Transport
     private lateinit var sessionConsole: SessionConsole
 
     private var pendingFirmware: ByteArray? = null
     private var pendingDocumentBytes: ByteArray? = null
-    private var pendingDocumentMime: String = "application/octet-stream"
-    private var pendingDocumentName: String = "device.bin"
+    private var blePermissionRequestPending = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         localStore = LocalStore(this)
-        connectionStore = ConnectionStore(this)
+        connectionStore = BleConnectionStore(this)
         dashboard = DashboardView(this)
         dashboard.setLocalSummary(localStore.latestPresetName())
         dashboard.setConnectionMode(connectionStore.mode())
-        dashboard.setWifiAccess(connectionStore.load())
         dashboard.onAction = { action -> handleAction(action) }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -56,14 +55,10 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Li
             log.onChanged = { entries -> runOnUiThread { dashboard.setConsoleEntries(entries) } }
         }
         repository = DeviceRepository(sessionConsole) { snapshot ->
-            snapshot.wifiAccess?.let {
-                connectionStore.save(it)
-                dashboard.setWifiAccess(it)
-            }
             runOnUiThread { dashboard.render(snapshot) }
         }
         usbTransport = UsbCh343Transport(this, this)
-        wifiTransport = WifiPm1Transport(this)
+        bleTransport = BlePm1Transport(this, connectionStore, this)
     }
 
     override fun onStart() {
@@ -77,12 +72,17 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Li
         // USB_DEVICE_ATTACHED must reuse this Activity. Starting a second
         // transport instance closes the first CH343 connection while its PM1
         // subscription is still waiting for a reply.
-        if (connectionStore.mode() == ConnectionMode.USB) usbTransport.discover()
+        if (connectionStore.mode() == BleConnectionMode.USB) usbTransport.discover()
+    }
+
+    override fun onStop() {
+        if (connectionStore.mode() == BleConnectionMode.BLE) bleTransport.stop()
+        super.onStop()
     }
 
     override fun onDestroy() {
         usbTransport.stop()
-        wifiTransport.stop()
+        bleTransport.stop()
         repository.close()
         super.onDestroy()
     }
@@ -93,9 +93,21 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Li
 
     override fun onDisconnected(message: String) = repository.detach(message)
 
-    override fun onWifiConnected(client: Pm1Client) = repository.attach(client)
+    override fun onBleConnected(client: Pm1Client) = repository.attach(client)
 
-    override fun onWifiDisconnected(message: String) = repository.detach(message)
+    override fun onBleDisconnected(message: String) = repository.detach(message)
+
+    override fun onBlePermissionRequired(permissions: Array<String>) {
+        if (blePermissionRequestPending || permissions.isEmpty()) return
+        blePermissionRequestPending = true
+        requestPermissions(permissions, REQUEST_BLE_PERMISSIONS)
+    }
+
+    override fun onBleStatus(state: BleUiState) =
+        runOnUiThread { dashboard.setBleState(state) }
+
+    override fun onBleTransportError(message: String) =
+        runOnUiThread { toast(message, true) }
 
     override fun onTransportError(message: String) =
         runOnUiThread { toast(message, true) }
@@ -119,8 +131,8 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Li
             is DashboardView.Action.Connection -> selectConnectionMode(action.mode)
             is DashboardView.Action.Context -> repository.selectContext(action.context)
             is DashboardView.Action.InputMode -> repository.selectInputMode(action.mode)
-            DashboardView.Action.WifiSystemSettings ->
-                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            DashboardView.Action.PairBle -> bleTransport.pair()
+            DashboardView.Action.ForgetBleOwner -> confirmBleOwnerReset()
             DashboardView.Action.ClearConsole -> sessionConsole.clear()
             is DashboardView.Action.ConsoleFilter -> Unit
             DashboardView.Action.ImportFirmware -> openFile(REQUEST_IMPORT_FIRMWARE, "application/octet-stream")
@@ -293,19 +305,40 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Li
 
     private fun startSelectedTransport() {
         when (connectionStore.mode()) {
-            ConnectionMode.USB -> usbTransport.start()
-            ConnectionMode.WIFI -> wifiTransport.start(connectionStore.endpoint())
+            BleConnectionMode.USB -> usbTransport.start()
+            BleConnectionMode.BLE -> bleTransport.start()
         }
     }
 
-    private fun selectConnectionMode(mode: ConnectionMode) {
+    private fun selectConnectionMode(mode: BleConnectionMode) {
         if (connectionStore.mode() == mode) return
         usbTransport.stop()
-        wifiTransport.stop()
+        bleTransport.stop()
         repository.detach("Switching controller transport")
         connectionStore.setMode(mode)
         dashboard.setConnectionMode(mode)
         startSelectedTransport()
+    }
+
+    private fun confirmBleOwnerReset() {
+        AlertDialog.Builder(this)
+            .setTitle("Forget BLE owner?")
+            .setMessage("The connected controller will clear its BLE owner and bond, then return to pairing mode.")
+            .setPositiveButton("FORGET") { _, _ -> bleTransport.resetOwner() }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_BLE_PERMISSIONS) return
+        blePermissionRequestPending = false
+        val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        bleTransport.onPermissionResult(granted)
     }
 
     private fun openFile(requestCode: Int, mime: String) {
@@ -317,8 +350,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Li
 
     private fun createDocument(bytes: ByteArray, mime: String, name: String) {
         pendingDocumentBytes = bytes
-        pendingDocumentMime = mime
-        pendingDocumentName = name
         startActivityForResult(
             Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -374,5 +405,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Li
         const val REQUEST_IMPORT_FIRMWARE = 100
         const val REQUEST_IMPORT_ARCHIVE = 101
         const val REQUEST_CREATE_DOCUMENT = 102
+        const val REQUEST_BLE_PERMISSIONS = 103
     }
 }

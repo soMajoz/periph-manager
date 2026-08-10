@@ -89,6 +89,18 @@ class BleStreamBufferTest {
         assertFailsWith<IOException> { duplex.read(ByteArray(1), 1) }
         assertFailsWith<IOException> { duplex.write(byteArrayOf(1), 1) }
     }
+
+    @Test
+    fun anyGattWriteFailureClosesTheUntrustedByteStream() {
+        val session = FailingGattSession()
+        val duplex = BlePm1Duplex(session, BleStreamBuffer())
+
+        assertFailsWith<IOException> { duplex.write("P\n".encodeToByteArray(), 100) }
+
+        assertTrue(session.closed)
+        assertFailsWith<IOException> { duplex.read(ByteArray(1), 1) }
+        assertFailsWith<IOException> { duplex.write(byteArrayOf(1), 1) }
+    }
 }
 
 private class RecordingGattSession(override val mtu: Int) : BleGattSession {
@@ -98,6 +110,19 @@ private class RecordingGattSession(override val mtu: Int) : BleGattSession {
     override fun writeAll(chunks: List<ByteArray>, timeoutMs: Int) {
         if (closed) throw IOException("closed")
         writes += chunks.map(ByteArray::clone) to timeoutMs
+    }
+
+    override fun close() {
+        closed = true
+    }
+}
+
+private class FailingGattSession : BleGattSession {
+    override val mtu: Int = 23
+    var closed = false
+
+    override fun writeAll(chunks: List<ByteArray>, timeoutMs: Int) {
+        throw IOException("late GATT callback")
     }
 
     override fun close() {

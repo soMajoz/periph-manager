@@ -7,14 +7,14 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.MotionEvent
 import android.view.View
-import com.periphmanager.android.ConnectionMode
+import com.periphmanager.android.BleConnectionMode
 import com.periphmanager.android.state.DeviceSnapshot
 import com.periphmanager.android.transport.ControllerContext
 import com.periphmanager.android.transport.ControllerInputMode
 import com.periphmanager.android.transport.FirmwareProfile
+import com.periphmanager.android.transport.BleUiState
 import com.periphmanager.android.transport.SessionConsoleEntry
 import com.periphmanager.android.transport.SessionConsoleKind
-import com.periphmanager.android.transport.NetworkAccessInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -53,9 +53,10 @@ class DashboardView(context: Context) : View(context) {
         data class ToggleProfileParam(val profileId: String, val field: String) : Action
         data class Tab(val page: Page) : Action
         data class Context(val context: ControllerContext) : Action
-        data class Connection(val mode: ConnectionMode) : Action
+        data class Connection(val mode: BleConnectionMode) : Action
         data class InputMode(val mode: ControllerInputMode) : Action
-        data object WifiSystemSettings : Action
+        data object PairBle : Action
+        data object ForgetBleOwner : Action
         data object ClearConsole : Action
         data class ConsoleFilter(val filter: ConsoleViewFilter) : Action
         data class ChooseParam(
@@ -77,8 +78,8 @@ class DashboardView(context: Context) : View(context) {
     private var snapshot = DeviceSnapshot()
     private var page = Page.CONTROL
     private var latestPresetName: String? = null
-    private var connectionMode: ConnectionMode = ConnectionMode.USB
-    private var storedWifiAccess: NetworkAccessInfo? = null
+    private var connectionMode: BleConnectionMode = BleConnectionMode.USB
+    private var bleState = BleUiState()
     private var consoleEntries: List<SessionConsoleEntry> = emptyList()
     private var consoleFilter: ConsoleViewFilter = ConsoleViewFilter.ALL
     private val density = resources.displayMetrics.density
@@ -104,7 +105,7 @@ class DashboardView(context: Context) : View(context) {
         postInvalidateOnAnimation()
     }
 
-    fun setConnectionMode(mode: ConnectionMode) {
+    fun setConnectionMode(mode: BleConnectionMode) {
         connectionMode = mode
         postInvalidateOnAnimation()
     }
@@ -114,8 +115,8 @@ class DashboardView(context: Context) : View(context) {
         if (page == Page.CONSOLE) postInvalidateOnAnimation()
     }
 
-    fun setWifiAccess(info: NetworkAccessInfo?) {
-        storedWifiAccess = info
+    fun setBleState(state: BleUiState) {
+        bleState = state
         if (page == Page.SETTINGS) postInvalidateOnAnimation()
     }
 
@@ -495,16 +496,24 @@ class DashboardView(context: Context) : View(context) {
     private fun drawSettings(canvas: Canvas, width: Float, padding: Float) {
         val cardWidth = width - padding * 2f
         var y = dp(150f)
-        card(canvas, padding, y, cardWidth, dp(205f))
+        card(canvas, padding, y, cardWidth, dp(238f))
         sectionTitle(canvas, "CONNECTION", padding + dp(14f), y + dp(25f))
         text(canvas, "Choose one controller transport", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
-        button(canvas, RectF(padding + dp(14f), y + dp(70f), padding + cardWidth / 2f - dp(6f), y + dp(108f)), "USB / CH343", Action.Connection(ConnectionMode.USB), connectionMode == ConnectionMode.USB)
-        button(canvas, RectF(padding + cardWidth / 2f + dp(6f), y + dp(70f), padding + cardWidth - dp(14f), y + dp(108f)), "WI-FI", Action.Connection(ConnectionMode.WIFI), connectionMode == ConnectionMode.WIFI)
-        val access = snapshot.wifiAccess ?: storedWifiAccess
-        text(canvas, access?.let { "Network ${it.ssid}  /  ${it.host}:${it.port}" } ?: "Connect phone to the controller Wi-Fi network", padding + dp(14f), y + dp(140f), 10f, if (access == null) MUTED else TEXT, false)
-        access?.let { text(canvas, "Password: ${it.password}", padding + dp(14f), y + dp(158f), 10f, TEXT, true) }
-        button(canvas, RectF(padding + dp(14f), y + dp(174f), padding + cardWidth - dp(14f), y + dp(204f)), "OPEN ANDROID WI-FI SETTINGS", Action.WifiSystemSettings)
-        y += dp(215f)
+        button(canvas, RectF(padding + dp(14f), y + dp(70f), padding + cardWidth / 2f - dp(6f), y + dp(108f)), "USB / CH343", Action.Connection(BleConnectionMode.USB), connectionMode == BleConnectionMode.USB)
+        button(canvas, RectF(padding + cardWidth / 2f + dp(6f), y + dp(70f), padding + cardWidth - dp(14f), y + dp(108f)), "BLUETOOTH LE", Action.Connection(BleConnectionMode.BLE), connectionMode == BleConnectionMode.BLE)
+        val status = if (connectionMode == BleConnectionMode.BLE) bleState.status else "Direct USB serial control"
+        text(canvas, status.take(86), padding + dp(14f), y + dp(137f), 10f, if (bleState.connected) GREEN else MUTED, false)
+        text(canvas, "Hold controller BOOT for 2 seconds to authorize pairing.", padding + dp(14f), y + dp(158f), 9f, TEXT, false)
+        text(canvas, "PAIR scans the 60-second Secure Connections window.", padding + dp(14f), y + dp(174f), 9f, MUTED, false)
+        if (connectionMode == BleConnectionMode.BLE) {
+            if (bleState.connected) {
+                button(canvas, RectF(padding + dp(14f), y + dp(192f), padding + cardWidth / 2f - dp(6f), y + dp(224f)), "PAIR", Action.PairBle)
+                button(canvas, RectF(padding + cardWidth / 2f + dp(6f), y + dp(192f), padding + cardWidth - dp(14f), y + dp(224f)), "FORGET OWNER", Action.ForgetBleOwner)
+            } else {
+                button(canvas, RectF(padding + dp(14f), y + dp(192f), padding + cardWidth - dp(14f), y + dp(224f)), "PAIR", Action.PairBle)
+            }
+        }
+        y += dp(248f)
         card(canvas, padding, y, cardWidth, dp(170f))
         sectionTitle(canvas, "INPUT SETTINGS", padding + dp(14f), y + dp(25f))
         text(canvas, "Output mode is stored and confirmed by ESP32-S3", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
@@ -778,7 +787,13 @@ class DashboardView(context: Context) : View(context) {
                 invalidate()
             }
             onAction?.invoke(action)
+            performClick()
         }
+        return true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
         return true
     }
 

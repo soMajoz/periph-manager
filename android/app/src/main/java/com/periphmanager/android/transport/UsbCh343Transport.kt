@@ -1,5 +1,6 @@
 package com.periphmanager.android.transport
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -12,6 +13,7 @@ import android.util.Log
 import com.hoho.android.usbserial.driver.Ch34xSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialProber
+import com.hoho.android.usbserial.driver.UsbSerialPort
 import java.io.IOException
 
 /** USB Host transport for the WCH CH343 board used by the ESP32 controller. */
@@ -51,6 +53,7 @@ class UsbCh343Transport(
         }
     }
 
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
     fun start() {
         if (!receiverRegistered) {
             val filter = IntentFilter().apply {
@@ -92,8 +95,7 @@ class UsbCh343Transport(
     }
 
     fun requestPermission(device: UsbDevice) {
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val pendingIntent = PendingIntent.getBroadcast(
             context,
             0,
@@ -123,7 +125,7 @@ class UsbCh343Transport(
             val port = driver.ports.firstOrNull() ?: throw IOException("CH343 has no serial port")
             try {
                 port.open(connection)
-                port.setParameters(115200, 8, 1, 0)
+                port.setParameters(115200, 8, 1, UsbSerialPort.PARITY_NONE)
             } catch (error: Exception) {
                 runCatching { port.close() }
                 connection.close()

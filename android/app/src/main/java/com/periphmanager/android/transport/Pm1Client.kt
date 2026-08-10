@@ -115,6 +115,13 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         line == "OK" || line == "OK_SAKURA_V2" || line.startsWith("PM1 ERROR")
     }
 
+    /** The controller intentionally disconnects BLE instead of replying. */
+    @Throws(IOException::class)
+    fun resetBleOwner() = synchronized(commandLock) {
+        check(!closed.get()) { "PM1 client is closed" }
+        writeCommand(OP_BLE_OWNER_RESET)
+    }
+
     @Throws(IOException::class)
     fun beginBindCapture(token: Long) {
         require(token in 1..0xffff_ffffL) { "Binding capture token must be nonzero UInt32" }
@@ -331,23 +338,6 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         )
     }
 
-    @Throws(IOException::class)
-    fun networkAccessInfo(): NetworkAccessInfo {
-        val values = requestExpected(OP_NETWORK_ACCESS_INFO) { value ->
-            value.startsWith("PM1 $OP_NETWORK_ACCESS_INFO ") || value.startsWith("PM1 ERROR")
-        }.split(' ')
-        if (values.size != 5 || values[0] != "PM1" || values[1] != OP_NETWORK_ACCESS_INFO) {
-            throw IOException("Unexpected network access reply")
-        }
-        val ssid = String(Base64.decode(values[2], Base64.DEFAULT), StandardCharsets.UTF_8)
-        val password = String(Base64.decode(values[3], Base64.DEFAULT), StandardCharsets.UTF_8)
-        val port = values[4].toIntOrNull() ?: throw IOException("Invalid network control port")
-        if (ssid.isBlank() || password.length < 8 || port !in 1..65535) {
-            throw IOException("Invalid network access configuration")
-        }
-        return NetworkAccessInfo(ssid, password, "192.168.4.1", port)
-    }
-
     private fun requestLocked(command: String): String {
         check(!closed.get()) { "PM1 client is closed" }
         writeCommand(command)
@@ -524,7 +514,6 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         val summary = when (opcode) {
             "D", "X" -> "$opcode <chunk>"
             "S" -> "$opcode <field>"
-            OP_NETWORK_ACCESS_INFO -> opcode
             else -> if (trimmed.length <= 80) trimmed else "$opcode <${trimmed.length} bytes>"
         }
         console?.push(SessionConsoleKind.TX, if (retry) "$summary (retry)" else summary)
@@ -533,7 +522,6 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
 
     private fun logResponse(line: String) {
         val safe = when {
-            line.startsWith("PM1 $OP_NETWORK_ACCESS_INFO ") -> "PM1 $OP_NETWORK_ACCESS_INFO <protected>"
             line.length > 240 -> line.substringBefore(' ') + " <${line.length} bytes>"
             else -> line
         }
@@ -603,9 +591,9 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         private const val OP_EVENT_ACK = "QX"
         private const val OP_BIND_CAPTURE_START = "ZD"
         private const val OP_BIND_CAPTURE_CANCEL = "ZF"
+        private const val OP_BLE_OWNER_RESET = BleIds.OWNER_RESET_OPCODE
         private const val OP_CONTEXT_SELECT = "RT"
         private const val OP_INPUT_MODE_SELECT = "RV"
-        private const val OP_NETWORK_ACCESS_INFO = "NB"
         private const val TAG = "Pm1Client"
         private const val READ_TIMEOUT_MS = 250
         // Full state listing is deliberately yielded by ESP32 so physical HID
@@ -656,11 +644,4 @@ data class Capabilities(
     val freeBytes: Long,
     val activeBytes: Long,
     val activeCrc: Long,
-)
-
-data class NetworkAccessInfo(
-    val ssid: String,
-    val password: String,
-    val host: String,
-    val port: Int,
 )
