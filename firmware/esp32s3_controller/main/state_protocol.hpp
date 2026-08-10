@@ -50,6 +50,26 @@ struct HostBridgeStatus {
     uint32_t largest_internal_block_bytes;
     uint32_t dma_heap_bytes;
     uint32_t external_heap_bytes;
+    bool ble_radio_running;
+    bool ble_host_synced;
+    bool ble_advertising;
+    bool ble_connected;
+    bool ble_authorized;
+    bool ble_owner_present;
+    bool ble_pairing_window_open;
+    uint32_t ble_connect_count;
+    uint32_t ble_disconnect_count;
+    uint32_t ble_rx_byte_count;
+    uint32_t ble_rx_line_count;
+    uint32_t ble_rx_drop_count;
+    uint32_t ble_tx_byte_count;
+    uint32_t ble_tx_reply_drop_count;
+    uint32_t ble_tx_event_drop_count;
+    uint32_t ble_security_reject_count;
+    uint32_t ble_allocation_failure_count;
+    uint32_t ble_start_failure_count;
+    uint32_t ble_last_start_error_stage;
+    int32_t ble_last_start_error_code;
     uint32_t reset_reason;
 };
 

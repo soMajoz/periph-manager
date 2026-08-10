@@ -12,6 +12,7 @@
 #include "hid_keyboard_state.h"
 #include "hid_lifecycle_state.h"
 #include "usb_startup_recovery_state.h"
+#include "ble_transport.hpp"
 
 #include <limits.h>
 #include <inttypes.h>
@@ -157,6 +158,7 @@ struct HidEvent {
 enum class PmReplyRoute : uint8_t {
     Rp2040,
     DirectUart,
+    Ble,
 };
 
 struct PmCommand {
@@ -1168,6 +1170,42 @@ static void drop_queued_rp_commands()
     }
 }
 
+static void drop_queued_ble_commands()
+{
+    if (pm_commands == nullptr) return;
+    PmCommand retained[4] = {};
+    size_t retained_count = 0;
+    PmCommand pending = {};
+    while (xQueueReceive(pm_commands, &pending, 0) == pdPASS) {
+        if (pending.reply_route != PmReplyRoute::Ble && retained_count < 4) {
+            retained[retained_count++] = pending;
+        }
+    }
+    for (size_t index = 0; index < retained_count; ++index) {
+        (void)xQueueSend(pm_commands, &retained[index], 0);
+    }
+}
+
+static bool enqueue_ble_pm_command(const uint8_t *bytes, size_t length)
+{
+    if (pm_commands == nullptr || bytes == nullptr ||
+        length >= PM1_COMMAND_MAX) {
+        return false;
+    }
+    PmCommand command = {};
+    command.reply_route = PmReplyRoute::Ble;
+    command.length = length;
+    if (length > 0) memcpy(command.data, bytes, length);
+    return xQueueSend(pm_commands, &command, 0) == pdPASS;
+}
+
+static void reset_ble_pm_route()
+{
+    state_protocol_cancel_route(StateProtocolRoute::Ble);
+    state_protocol_reset_route(StateProtocolRoute::Ble);
+    drop_queued_ble_commands();
+}
+
 static void enqueue_pm_command_fragment(const uint8_t *payload, size_t payload_length)
 {
     if (payload_length < 2) {
@@ -1306,6 +1344,9 @@ static void pm_command_task(void *)
             if (command.reply_route == PmReplyRoute::DirectUart) {
                 route = StateProtocolRoute::DirectUart;
                 output = direct_uart_output;
+            } else if (command.reply_route == PmReplyRoute::Ble) {
+                route = StateProtocolRoute::Ble;
+                output = ble_transport_reply_output;
             }
             state_protocol_process_line(command.data, command.length, route, output);
         }
@@ -2241,7 +2282,10 @@ static void publish_startup_recovery_status()
 
 static void service_usb_startup_recovery()
 {
-    if (usb_startup_recovery_complete(&usb_startup_recovery)) return;
+    if (usb_startup_recovery_complete(&usb_startup_recovery)) {
+        ble_transport_resume_after_usb_recovery();
+        return;
+    }
 
     const uint32_t now = static_cast<uint32_t>(xTaskGetTickCount());
     const bool targets_ready = expected_startup_hid_targets_ready();
@@ -2271,6 +2315,11 @@ static void service_runtime_root_recovery_request()
                                                     std::memory_order_acq_rel)) {
         return;
     }
+    // NimBLE is deliberately removed before the USB root port is recycled;
+    // endpoint/control-pipe recovery therefore gets all internal memory and
+    // cannot be delayed by radio work.
+    ble_transport_suspend_for_usb_recovery();
+    ble_transport_service(PM_BLE_USB_ROOT_RECOVERY);
     // Zero delay requests an immediate logical root-port recycle. The normal
     // state machine still waits for complete HID teardown before powering the
     // root port back on and bounds the number of enumeration attempts.
@@ -2555,6 +2604,11 @@ static void start_hid_interface(hid_host_device_handle_t handle)
     const esp_err_t open_result = hid_host_device_open(handle, &config);
     if (open_result != ESP_OK) {
         saturating_increment(open_failure_count);
+        if (open_result == ESP_ERR_NO_MEM) {
+            ble_transport_endpoint_memory_failure();
+            runtime_root_recovery_requested.store(true,
+                                                  std::memory_order_release);
+        }
         release_open_reservation(role, handle);
         return;
     }
@@ -2646,6 +2700,11 @@ static void start_hid_interface(hid_host_device_handle_t handle)
     const esp_err_t start_result = hid_host_device_start(handle);
     if (start_result != ESP_OK) {
         saturating_increment(start_failure_count);
+        if (start_result == ESP_ERR_NO_MEM) {
+            ble_transport_endpoint_memory_failure();
+            runtime_root_recovery_requested.store(true,
+                                                  std::memory_order_release);
+        }
         mark_hid_closing(role, handle, false);
         retry_hid_close(role, xTaskGetTickCount());
         return;
@@ -2694,6 +2753,7 @@ static void usb_host_task(void *arg)
 
 HostBridgeStatus host_bridge_status()
 {
+    const BleTransportStatus ble = ble_transport_status();
     MouseReportDescriptor descriptor = {};
     bool mouse_open = false;
     bool keyboard_open = false;
@@ -2800,6 +2860,26 @@ HostBridgeStatus host_bridge_status()
             heap_caps_get_free_size(MALLOC_CAP_DMA)),
         .external_heap_bytes = static_cast<uint32_t>(
             heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+        .ble_radio_running = ble.radio_running,
+        .ble_host_synced = ble.host_synced,
+        .ble_advertising = ble.advertising,
+        .ble_connected = ble.connected,
+        .ble_authorized = ble.authorized,
+        .ble_owner_present = ble.owner_present,
+        .ble_pairing_window_open = ble.pairing_window_open,
+        .ble_connect_count = ble.connect_count,
+        .ble_disconnect_count = ble.disconnect_count,
+        .ble_rx_byte_count = ble.rx_byte_count,
+        .ble_rx_line_count = ble.rx_line_count,
+        .ble_rx_drop_count = ble.rx_drop_count,
+        .ble_tx_byte_count = ble.tx_byte_count,
+        .ble_tx_reply_drop_count = ble.tx_reply_drop_count,
+        .ble_tx_event_drop_count = ble.tx_event_drop_count,
+        .ble_security_reject_count = ble.security_reject_count,
+        .ble_allocation_failure_count = ble.allocation_failure_count,
+        .ble_start_failure_count = ble.start_failure_count,
+        .ble_last_start_error_stage = ble.last_start_error_stage,
+        .ble_last_start_error_code = ble.last_start_error_code,
         .reset_reason = static_cast<uint32_t>(esp_reset_reason()),
     };
 }
@@ -2874,6 +2954,10 @@ extern "C" void app_main(void)
     state_protocol_start(enqueue_legacy_motion);
     state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
     state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
+    configASSERT(ble_transport_init(enqueue_ble_pm_command,
+                                    reset_ble_pm_route));
+    state_protocol_set_event_output(StateProtocolRoute::Ble,
+                                    ble_transport_event_output);
     // The mouse task also drains the event journal.  Event frames use bounded
     // Base64/formatting buffers and therefore need more stack than the old
     // motion-only loop; 3 KiB caused an immediate watchdog reboot after the
@@ -2936,6 +3020,10 @@ extern "C" void app_main(void)
         retry_pending_hid_closes();
         service_runtime_root_recovery_request();
         service_usb_startup_recovery();
+        ble_transport_service(
+            usb_startup_recovery_complete(&usb_startup_recovery)
+                ? PM_BLE_USB_STABLE
+                : PM_BLE_USB_ROOT_RECOVERY);
         service_dedicated_hid_uart();
         service_keyboard_led_output();
     }

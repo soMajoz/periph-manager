@@ -12,7 +12,11 @@ static bool time_is_before(uint32_t now_ms, uint32_t deadline_ms) {
     return (int32_t)(now_ms - deadline_ms) < 0;
 }
 
-static void open_window(pm_ble_pairing_state_t *state, uint32_t now_ms) {
+void pm_ble_pairing_open_window(pm_ble_pairing_state_t *state,
+                                uint32_t now_ms) {
+    if (state == NULL) {
+        return;
+    }
     state->window_deadline_ms = now_ms + PM_BLE_PAIRING_WINDOW_MS;
     state->window_active = true;
 }
@@ -69,14 +73,14 @@ pm_ble_pairing_action_t pm_ble_pairing_poll(pm_ble_pairing_state_t *state,
     if (owner_present && !state->short_action_fired && !state->reset_action_fired &&
         held_ms >= PM_BLE_OWNER_RESET_HOLD_MS) {
         state->reset_action_fired = true;
-        open_window(state, now_ms);
+        pm_ble_pairing_open_window(state, now_ms);
         return PM_BLE_PAIRING_RESET_OWNER_AND_OPEN;
     }
 
     if (!owner_present && !state->short_action_fired && !state->reset_action_fired &&
         held_ms >= PM_BLE_PAIRING_HOLD_MS) {
         state->short_action_fired = true;
-        open_window(state, now_ms);
+        pm_ble_pairing_open_window(state, now_ms);
         return PM_BLE_PAIRING_OPEN_WINDOW;
     }
 

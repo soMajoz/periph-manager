@@ -2,6 +2,7 @@ set(COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/../../common")
 
 idf_component_register(
     SRCS "main.cpp" "state_protocol.cpp" "profile_runtime.cpp" "apex_runtime.cpp"
+         "ble_owner_store.cpp" "ble_transport.cpp"
          "${COMMON_DIR}/hid_keyboard_state.c"
          "${COMMON_DIR}/hid_keyboard_led_protocol.c"
          "${COMMON_DIR}/hid_keyboard_led_mailbox.c"
@@ -10,6 +11,11 @@ idf_component_register(
          "${COMMON_DIR}/hid_lifecycle_state.c"
          "${COMMON_DIR}/usb_startup_recovery_state.c"
          "${COMMON_DIR}/protocol_transaction_owner.c"
+         "${COMMON_DIR}/ble_pairing_state.c"
+         "${COMMON_DIR}/ble_owner_record.c"
+         "${COMMON_DIR}/ble_stream_core.c"
+         "${COMMON_DIR}/ble_lifecycle_state.c"
+         "${COMMON_DIR}/ble_access_policy.c"
     INCLUDE_DIRS "." "${COMMON_DIR}"
-    PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer
+    PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer bt
 )

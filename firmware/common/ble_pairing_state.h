@@ -30,6 +30,8 @@ pm_ble_pairing_action_t pm_ble_pairing_poll(pm_ble_pairing_state_t *state,
                                             bool button_pressed,
                                             bool owner_present,
                                             uint32_t now_ms);
+void pm_ble_pairing_open_window(pm_ble_pairing_state_t *state,
+                                uint32_t now_ms);
 bool pm_ble_pairing_window_open(const pm_ble_pairing_state_t *state,
                                 uint32_t now_ms);
 

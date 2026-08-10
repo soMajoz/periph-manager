@@ -201,3 +201,34 @@ else()
 endif()
 
 add_test(NAME protocol_transaction_owner COMMAND test_protocol_transaction_owner)
+
+add_executable(test_ble_lifecycle_state
+    ble_lifecycle_state.c
+    tests/test_ble_lifecycle_state.c
+)
+
+target_include_directories(test_ble_lifecycle_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_lifecycle_state PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_lifecycle_state PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_lifecycle_state PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME ble_lifecycle_state COMMAND test_ble_lifecycle_state)
+
+add_executable(test_ble_access_policy
+    ble_access_policy.c
+    ble_owner_record.c
+    tests/test_ble_access_policy.c
+)
+
+target_include_directories(test_ble_access_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_access_policy PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_access_policy PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_access_policy PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME ble_access_policy COMMAND test_ble_access_policy)

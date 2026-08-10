@@ -75,6 +75,16 @@ static void unsigned_elapsed_time_survives_uint32_wrap(void) {
     assert(!pm_ble_pairing_window_open(&state, pressed_at + 62000u));
 }
 
+static void authorized_owner_reset_can_open_a_fresh_window(void) {
+    pm_ble_pairing_state_t state;
+    pm_ble_pairing_init(&state, true, 7000u);
+
+    pm_ble_pairing_open_window(&state, 9000u);
+
+    assert(pm_ble_pairing_window_open(&state, 68999u));
+    assert(!pm_ble_pairing_window_open(&state, 69000u));
+}
+
 int main(void) {
     unowned_two_second_hold_opens_for_sixty_seconds();
     owned_five_second_hold_resets_only_owner();
@@ -82,5 +92,6 @@ int main(void) {
     action_does_not_repeat_while_button_remains_held();
     owner_creation_closes_the_pairing_window();
     unsigned_elapsed_time_survives_uint32_wrap();
+    authorized_owner_reset_can_open_a_fresh_window();
     return 0;
 }
