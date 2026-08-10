@@ -123,6 +123,8 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             }
             is DashboardView.Action.ToggleParam -> repository.toggleParameter(action.key)
             is DashboardView.Action.SelectProfile -> repository.selectProfile(action.profileId)
+            is DashboardView.Action.RenameProfile -> promptProfileRename(action.profileId, action.currentName)
+            is DashboardView.Action.MoveProfile -> repository.moveProfile(action.profileId, action.delta)
             is DashboardView.Action.ChooseProfileParam -> chooseProfileValue(action)
             is DashboardView.Action.ChooseParam -> chooseValue(action)
             is DashboardView.Action.ToggleProfileParam -> repository.toggleProfileParameter(action.profileId, action.field)
@@ -183,6 +185,23 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
                 repository.setProfileParameter(action.profileId, action.field, action.options[which])
                 dialog.dismiss()
             }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    private fun promptProfileRename(profileId: String, currentName: String) {
+        val input = EditText(this).apply {
+            setText(currentName)
+            selectAll()
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Profile name")
+            .setMessage("The engine identifier remains $profileId; only its controller-owned label changes.")
+            .setView(input)
+            .setPositiveButton("SAVE") { _, _ -> repository.renameProfile(profileId, input.text.toString()) }
+            .setNeutralButton("RESET") { _, _ -> repository.renameProfile(profileId, profileId) }
             .setNegativeButton("CANCEL", null)
             .show()
     }

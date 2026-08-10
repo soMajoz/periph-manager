@@ -43,6 +43,8 @@ class DashboardView(context: Context) : View(context) {
         data class SetParam(val key: String, val title: String, val current: String) : Action
         data class ToggleParam(val key: String) : Action
         data class SelectProfile(val profileId: String) : Action
+        data class RenameProfile(val profileId: String, val currentName: String) : Action
+        data class MoveProfile(val profileId: String, val delta: Int) : Action
         data class ChooseProfileParam(
             val profileId: String,
             val field: String,
@@ -142,9 +144,11 @@ class DashboardView(context: Context) : View(context) {
         val controlHeight = 1208f + profileCount * 45f + moduleRows * 35f
         val presetCardHeight = maxOf(190f, 128f + (snapshot.archive?.presets?.size ?: 0) * 94f)
         val methodCardHeight = maxOf(190f, 128f + snapshot.methodPacks.size * 94f)
+        val firmwareCardHeight = maxOf(300f, 177f + (snapshot.firmware?.profiles?.size ?: 0) * 25f)
         val desiredDp = when (page) {
             Page.CONTROL -> controlHeight + 45f
             Page.PRESETS -> 240f + presetCardHeight + methodCardHeight
+            Page.PROFILE_FIRMWARE -> 210f + firmwareCardHeight
             else -> 980f
         }
         val desiredHeight = dp(desiredDp).toInt()
@@ -178,6 +182,7 @@ class DashboardView(context: Context) : View(context) {
             Page.CONSOLE -> drawConsole(canvas, width, padding)
             Page.SETTINGS -> drawSettings(canvas, width, padding)
         }
+        snapshot.transfer?.let { drawTransferOverlay(canvas, width, it) }
     }
 
     private fun drawTabs(canvas: Canvas, width: Float, y: Float, padding: Float) {
@@ -267,7 +272,10 @@ class DashboardView(context: Context) : View(context) {
                 val rowY = y + dp(55f + index * 45f)
                 val selected = profile.id == activeProfileId()
                 val label = if (profile.label == profile.id) profile.id else "${profile.label}  ·  ${profile.id}"
-                button(canvas, RectF(x + dp(12f), rowY, x + width - dp(12f), rowY + dp(37f)), label, Action.SelectProfile(profile.id), selected)
+                button(canvas, RectF(x + dp(12f), rowY, x + width - dp(184f), rowY + dp(37f)), label, Action.SelectProfile(profile.id), selected)
+                button(canvas, RectF(x + width - dp(178f), rowY, x + width - dp(108f), rowY + dp(37f)), "NAME", Action.RenameProfile(profile.id, profile.label))
+                button(canvas, RectF(x + width - dp(102f), rowY, x + width - dp(58f), rowY + dp(37f)), "UP", Action.MoveProfile(profile.id, -1))
+                button(canvas, RectF(x + width - dp(52f), rowY, x + width - dp(12f), rowY + dp(37f)), "DN", Action.MoveProfile(profile.id, 1))
             }
         }
         return y + height
@@ -579,16 +587,46 @@ class DashboardView(context: Context) : View(context) {
         val cardWidth = width - padding * 2f
         val y = dp(150f)
         val firmware = snapshot.firmware
-        card(canvas, padding, y, cardWidth, dp(300f))
+        val profiles = firmware?.profiles.orEmpty()
+        val cardHeightDp = maxOf(300f, 177f + profiles.size * 25f)
+        val buttonTopDp = maxOf(220f, 125f + profiles.size * 25f)
+        card(canvas, padding, y, cardWidth, dp(cardHeightDp))
         sectionTitle(canvas, "PROFILE FIRMWARE", padding + dp(14f), y + dp(25f))
         text(canvas, "Validated PMFW package owned by the controller", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
         text(canvas, firmware?.let { "${it.profiles.size} profiles · ${it.sizeBytes} bytes" } ?: "No PMFW package loaded", padding + dp(14f), y + dp(90f), 14f, TEXT, true)
-        firmware?.profiles?.take(4)?.forEachIndexed { index, profile ->
+        profiles.forEachIndexed { index, profile ->
             text(canvas, "${profile.label} · ${profile.shots} shots · ${profile.patternPoints} points", padding + dp(14f), y + dp(120f + index * 25f), 11f, TEXT, false)
         }
-        button(canvas, RectF(padding + dp(14f), y + dp(220f), padding + dp(164f), y + dp(257f)), "IMPORT .PMFW", Action.ImportFirmware)
-        button(canvas, RectF(padding + dp(172f), y + dp(220f), padding + dp(322f), y + dp(257f)), "UPLOAD", Action.UploadFirmware)
-        button(canvas, RectF(padding + dp(330f), y + dp(220f), padding + cardWidth - dp(14f), y + dp(257f)), "DOWNLOAD", Action.DownloadFirmware)
+        val buttonTop = y + dp(buttonTopDp)
+        val buttonWidth = (cardWidth - dp(36f)) / 3f
+        button(canvas, RectF(padding + dp(14f), buttonTop, padding + dp(14f) + buttonWidth, buttonTop + dp(37f)), "IMPORT .PMFW", Action.ImportFirmware)
+        button(canvas, RectF(padding + dp(18f) + buttonWidth, buttonTop, padding + dp(18f) + buttonWidth * 2f, buttonTop + dp(37f)), "UPLOAD", Action.UploadFirmware)
+        button(canvas, RectF(padding + dp(22f) + buttonWidth * 2f, buttonTop, padding + cardWidth - dp(14f), buttonTop + dp(37f)), "DOWNLOAD", Action.DownloadFirmware)
+    }
+
+    private fun drawTransferOverlay(canvas: Canvas, width: Float, transfer: com.periphmanager.android.state.DeviceTransfer) {
+        val parentView = parent as? View
+        val top = parentView?.scrollY?.toFloat() ?: 0f
+        val viewportHeight = parentView?.height?.toFloat()?.takeIf { it > 0f } ?: height.toFloat()
+        paint.color = 0xD9070B13.toInt()
+        canvas.drawRect(0f, top, width, top + viewportHeight, paint)
+        val margin = dp(28f)
+        val modalTop = top + (viewportHeight - dp(190f)) / 2f
+        card(canvas, margin, modalTop, width - margin * 2f, dp(190f))
+        sectionTitle(canvas, "CONTROLLER TRANSFER", margin + dp(18f), modalTop + dp(31f))
+        text(canvas, transfer.title, margin + dp(18f), modalTop + dp(65f), 14f, TEXT, true)
+        val bar = RectF(margin + dp(18f), modalTop + dp(91f), width - margin - dp(18f), modalTop + dp(111f))
+        paint.color = SURFACE_RAISED
+        canvas.drawRoundRect(bar, dp(10f), dp(10f), paint)
+        if (transfer.fraction > 0f) {
+            paint.color = ACCENT
+            canvas.drawRoundRect(RectF(bar.left, bar.top, bar.left + bar.width() * transfer.fraction, bar.bottom), dp(10f), dp(10f), paint)
+        }
+        val detail = if (transfer.totalBytes > 0) {
+            "${transfer.completedBytes.coerceAtMost(transfer.totalBytes)} / ${transfer.totalBytes} bytes · ${(transfer.fraction * 100f).toInt()}%"
+        } else "Waiting for ESP32"
+        text(canvas, detail, margin + dp(18f), modalTop + dp(141f), 11f, MUTED, false)
+        text(canvas, "Controls are locked until the transfer finishes", margin + dp(18f), modalTop + dp(166f), 10f, MUTED, false)
     }
 
     private fun settingRow(canvas: Canvas, x: Float, top: Float, width: Float, label: String, key: String, amount: Double) {
@@ -613,7 +651,6 @@ class DashboardView(context: Context) : View(context) {
     }
 
     private fun profiles(): List<FirmwareProfile> {
-        val firmwareProfiles = snapshot.firmware?.profiles.orEmpty().filter { isSelectableProfile(it.id) }
         val profileNames = runCatching {
             val raw = snapshot.params["profile_names"].orEmpty()
             if (raw.isBlank()) emptyMap() else buildMap {
@@ -621,6 +658,9 @@ class DashboardView(context: Context) : View(context) {
                 obj.keys().forEach { key -> if (isSelectableProfile(key)) put(key, obj.optString(key).ifBlank { key }) }
             }
         }.getOrDefault(emptyMap())
+        val firmwareProfiles = snapshot.firmware?.profiles.orEmpty()
+            .filter { isSelectableProfile(it.id) }
+            .map { profile -> profile.copy(label = profileNames[profile.id] ?: profile.label) }
         val fallbackIds = jsonArray(snapshot.params["profile_order"]).toMutableList().apply {
             snapshot.params["active_weapon"]?.takeIf { it.isNotBlank() }?.let { if (it !in this) add(it) }
             snapshot.params.keys.mapNotNull { key ->
@@ -807,6 +847,7 @@ class DashboardView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (snapshot.transfer != null) return true
         if (event.action != MotionEvent.ACTION_UP) return true
         val target = hitTargets.asReversed().firstOrNull { it.first.contains(event.x, event.y) }
         target?.second?.let { action ->

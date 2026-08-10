@@ -260,7 +260,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         }
     }
 
-    fun loadProfileFirmware(): ProfileFirmware? = synchronized(commandLock) {
+    fun loadProfileFirmware(progress: (Int, Int) -> Unit = { _, _ -> }): ProfileFirmware? = synchronized(commandLock) {
         val header = requestLockedUntil(
             "F",
             MAX_STREAM_RESYNC_LINES,
@@ -276,7 +276,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         }
         val expectedLength = fields[2].toIntOrNull() ?: throw IOException("Invalid profile firmware length")
         val expectedCrc = fields[3].toLongOrNull() ?: throw IOException("Invalid profile firmware CRC")
-        val bytes = readTransferLocked("FWEND", "F ", expectedLength)
+        val bytes = readTransferLocked("FWEND", "F ", expectedLength, progress)
         verifyCrc(bytes, expectedCrc, "profile firmware")
         return@synchronized try {
             ProfileFirmwareParser.parse(bytes)

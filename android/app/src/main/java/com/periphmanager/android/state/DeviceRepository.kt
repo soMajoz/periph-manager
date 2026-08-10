@@ -36,11 +36,22 @@ data class DeviceSnapshot(
     val firmware: ProfileFirmware? = null,
     val archive: ControllerArchive? = null,
     val methodPacks: Map<String, List<String>> = emptyMap(),
+    val transfer: DeviceTransfer? = null,
     val activeContext: ControllerContext = ControllerContext.RUST,
     val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
     val apexRuntime: ApexRuntimeState? = null,
     val lastError: String? = null,
 )
+
+data class DeviceTransfer(
+    val title: String,
+    val completedBytes: Int,
+    val totalBytes: Int,
+) {
+    val fraction: Float
+        get() = if (totalBytes <= 0) 0f else
+            (completedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+}
 
 data class ApexRuntimeState(
     val phase: Int = 0,
@@ -155,7 +166,19 @@ class DeviceRepository(
         worker.execute { sendInputSelection(next) }
     }
 
-    fun setParameter(key: String, value: String) = enqueueWrite { writeParameter(key, value) }
+    fun setParameter(key: String, value: String) = enqueueWrite {
+        if (key.startsWith("w_") && key.endsWith("_bind")) {
+            val normalized = ControllerProfileEditor.normalizeBind(value)
+            ControllerProfileEditor.bindingConflict(snapshot.params, key, normalized)?.let { conflict ->
+                console.push(SessionConsoleKind.WARN, conflict)
+                publish(snapshot.copy(status = "Activation binding is already in use", lastError = conflict))
+                return@enqueueWrite
+            }
+            writeParameter(key, normalized)
+            return@enqueueWrite
+        }
+        writeParameter(key, value)
+    }
 
     fun beginBindCapture(onResult: (Result<String>) -> Unit) = worker.execute {
         mutationBlockReason()?.let { reason ->
@@ -205,6 +228,29 @@ class DeviceRepository(
         worker.execute { drainProfileSelection() }
     }
 
+    fun renameProfile(profileId: String, name: String) = enqueueWrite {
+        try {
+            val encoded = ControllerProfileEditor.rename(snapshot.params["profile_names"], profileId, name)
+            writeParameter("profile_names", encoded)
+        } catch (error: Exception) {
+            publish(snapshot.copy(status = "Profile rename failed", lastError = error.message))
+        }
+    }
+
+    fun moveProfile(profileId: String, delta: Int) = enqueueWrite {
+        try {
+            val encoded = ControllerProfileEditor.move(
+                snapshot.params["profile_order"],
+                availableProfileIds(),
+                profileId,
+                delta,
+            )
+            writeParameter("profile_order", encoded)
+        } catch (error: Exception) {
+            publish(snapshot.copy(status = "Profile reorder failed", lastError = error.message))
+        }
+    }
+
     fun setProfileParameter(profileId: String, field: String, value: String) = enqueueWrite {
         // The ESP32 runtime stores the mutually-exclusive attachment choice
         // in the legacy `muzzle` field. Keep Android and desktop in sync.
@@ -249,22 +295,45 @@ class DeviceRepository(
         }
         try {
             val active = client ?: throw IllegalStateException("Controller is not connected")
-            active.saveProfileFirmware(bytes)
+            publish(snapshot.copy(
+                transfer = DeviceTransfer("Uploading profile firmware", 0, bytes.size),
+                status = "Uploading profile firmware",
+                lastError = null,
+            ))
+            active.saveProfileFirmware(bytes) { completed, total ->
+                publish(snapshot.copy(
+                    transfer = DeviceTransfer("Uploading profile firmware", completed, total),
+                    status = "Uploading profile firmware",
+                ))
+            }
             firmwareAttempted = false
-            snapshot = snapshot.copy(firmware = null)
+            snapshot = snapshot.copy(firmware = null, transfer = null)
             refreshInternal(includeRuntime = !eventMode)
             onDone("Profile firmware uploaded")
         } catch (error: Exception) {
-            publish(snapshot.copy(status = "Profile firmware upload failed", lastError = error.message))
+            publish(snapshot.copy(transfer = null, status = "Profile firmware upload failed", lastError = error.message))
             onDone(error.message ?: "Profile firmware upload failed")
         }
     }
 
     fun downloadFirmware(onData: (ByteArray?) -> Unit) = worker.execute {
         try {
-            onData(client?.loadProfileFirmware()?.raw)
+            val active = client ?: throw IllegalStateException("Controller is not connected")
+            publish(snapshot.copy(
+                transfer = DeviceTransfer("Downloading profile firmware", 0, 0),
+                status = "Downloading profile firmware",
+                lastError = null,
+            ))
+            val firmware = active.loadProfileFirmware { completed, total ->
+                publish(snapshot.copy(
+                    transfer = DeviceTransfer("Downloading profile firmware", completed, total),
+                    status = "Downloading profile firmware",
+                ))
+            }
+            publish(snapshot.copy(transfer = null, status = "Profile firmware downloaded", lastError = null))
+            onData(firmware?.raw)
         } catch (error: Exception) {
-            publish(snapshot.copy(status = "Profile firmware download failed", lastError = error.message))
+            publish(snapshot.copy(transfer = null, status = "Profile firmware download failed", lastError = error.message))
             onData(null)
         }
     }
@@ -631,7 +700,10 @@ class DeviceRepository(
             pendingProfileId = null
             next
         }
-        if (profileId != null) writeParameter("active_weapon", profileId)
+        if (profileId != null) {
+            val batch = ControllerProfileEditor.activationBatch(snapshot.params, profileId)
+            batch.forEach { (key, value) -> writeParameter(key, value) }
+        }
         val continueDraining = synchronized(this) {
             if (pendingProfileId == null) {
                 profileWriteScheduled = false
@@ -643,6 +715,24 @@ class DeviceRepository(
 
     private fun profileKey(profileId: String, field: String): String =
         "w_${profileId.replace(' ', '_')}_$field"
+
+    private fun availableProfileIds(): List<String> {
+        val firmwareIds = snapshot.firmware?.profiles.orEmpty().map { it.id }
+        if (firmwareIds.isNotEmpty()) return firmwareIds
+        val ids = linkedSetOf<String>()
+        val encodedOrder = snapshot.params["profile_order"]
+        if (!encodedOrder.isNullOrBlank()) runCatching {
+            val array = org.json.JSONArray(encodedOrder)
+            for (index in 0 until array.length()) array.optString(index).takeIf { it.isNotBlank() }?.let(ids::add)
+        }
+        snapshot.runtime?.activeProfile?.takeIf { it.isNotBlank() }?.let(ids::add)
+        snapshot.params.keys.forEach { key ->
+            if (key.startsWith("w_") && key.endsWith("_bind")) {
+                ids += key.removePrefix("w_").removeSuffix("_bind")
+            }
+        }
+        return ids.toList()
+    }
 
     private fun refreshInternal(
         includeRuntime: Boolean = true,

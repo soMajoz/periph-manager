@@ -4,6 +4,7 @@ import com.periphmanager.android.state.DeviceRepository
 import com.periphmanager.android.state.DeviceSnapshot
 import com.periphmanager.android.state.ControllerArchiveCodec
 import com.periphmanager.android.state.ControllerMethodVault
+import com.periphmanager.android.state.ControllerProfileEditor
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.nio.charset.StandardCharsets
@@ -249,6 +250,38 @@ class Pm1BleContractTest {
             }
         }
     }
+
+    @Test
+    fun profileActivationCarriesAllModulesAndDuplicateBindNeverReachesController() {
+        Pm1MemoryRig().use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+
+                repository.setParameter("w_AK-47_bind", "Mouse 4")
+                assertTrue(rig.controller.awaitCommand("S w_AK-47_bind Mouse 4"))
+                snapshots.awaitSnapshot { it.params["w_AK-47_bind"] == "Mouse 4" }
+                repository.setParameter("w_LR-300_bind", "  Mouse 4 ")
+                snapshots.awaitSnapshot { it.lastError?.contains("already assigned") == true }
+                assertFalse(rig.controller.hasCommand("S w_LR-300_bind Mouse 4"))
+
+                repository.setProfileParameter("AK-47", "gas", "1")
+                snapshots.awaitSnapshot { it.params["w_AK-47_gas"] == "1" }
+                repository.selectProfile("AK-47")
+                assertTrue(rig.controller.awaitCommand("S active_weapon AK-47"))
+                for ((key, value) in ControllerProfileEditor.activationBatch(
+                    mapOf("w_AK-47_bind" to "Mouse 4", "w_AK-47_gas" to "1"),
+                    "AK-47",
+                ).drop(1)) {
+                    assertTrue(rig.controller.awaitCommand("S $key $value"), "missing activation field $key")
+                }
+            } finally {
+                repository.close()
+            }
+        }
+    }
 }
 
 private class Pm1MemoryRig(
@@ -362,6 +395,8 @@ private class DeterministicPm1Controller(
 
     fun awaitSubscribeCount(expected: Int, timeoutMs: Long = 1_000): Boolean =
         waitUntil(timeoutMs) { subscribeCount >= expected }
+
+    fun hasCommand(expected: String): Boolean = expected in commands
 
     fun awaitArchive(
         timeoutMs: Long = 2_000,
