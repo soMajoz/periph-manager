@@ -61,11 +61,21 @@ pub struct HostEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindCaptureEvent {
+    pub cursor: EventCursor,
+    pub token: u32,
+    pub usage: u8,
+    pub route: u8,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControllerEvent {
     Runtime(RuntimeEvent),
     ApexRuntime(ApexRuntimeEvent),
     Parameter(ParameterEvent),
     Host(HostEvent),
+    BindCapture(BindCaptureEvent),
     Metadata {
         cursor: EventCursor,
         changed: String,
@@ -83,6 +93,7 @@ impl ControllerEvent {
             Self::ApexRuntime(event) => event.cursor,
             Self::Parameter(event) => event.cursor,
             Self::Host(event) => event.cursor,
+            Self::BindCapture(event) => event.cursor,
             Self::Metadata { cursor, .. } | Self::Raw { cursor, .. } => *cursor,
         }
     }
@@ -93,7 +104,7 @@ impl ControllerEvent {
             Self::ApexRuntime(event) => Some(event.context),
             Self::Parameter(event) => event.context,
             Self::Metadata { context, game, .. } => context.or_else(|| game.map(game_to_context)),
-            Self::Host(_) | Self::Raw { .. } => None,
+            Self::Host(_) | Self::BindCapture(_) | Self::Raw { .. } => None,
         }
     }
 }
@@ -176,6 +187,13 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
             event_count: values.get("events").ok_or_else(|| "Missing events in controller event".to_string())?
                 .parse::<u32>().map_err(|_| "Invalid events in controller event".to_string())?,
         })),
+        "ZG" => Ok(ControllerEvent::BindCapture(BindCaptureEvent {
+            cursor,
+            token: parse_u32_value(values.get("a"), "a")?,
+            usage: parse_u8_value(values.get("b"), "b")?,
+            route: parse_u8_value(values.get("c"), "c")?,
+            label: decode_b64(values.get("d").copied().unwrap_or_default())?,
+        })),
         "metadata" => Ok(ControllerEvent::Metadata {
             cursor,
             changed: values.get("changed").copied().unwrap_or_default().to_string(),
@@ -191,15 +209,27 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
     }
 }
 
-pub fn subscribe_command(cursor: Option<EventCursor>) -> String {
-    match cursor {
-        Some(cursor) => format!("SUBSCRIBE EVENTS boot={} seq={}", cursor.boot_id, cursor.sequence),
-        None => "SUBSCRIBE EVENTS".to_string(),
-    }
+// Wire opcode table. The identifiers are intentionally opaque; their meaning
+// exists only in the controller and client source tables.
+pub const OP_EVENT_SUBSCRIBE: &str = "QS";
+pub const OP_EVENT_ACK: &str = "QX";
+pub const OP_BIND_CAPTURE_START: &str = "ZD";
+pub const OP_BIND_CAPTURE_CANCEL: &str = "ZF";
+
+pub fn subscribe_command(_cursor: Option<EventCursor>) -> String {
+    OP_EVENT_SUBSCRIBE.to_string()
 }
 
 pub fn event_ack_command(cursor: EventCursor) -> String {
-    format!("EVENT ACK {} {}", cursor.boot_id, cursor.sequence)
+    format!("{OP_EVENT_ACK} {} {}", cursor.boot_id, cursor.sequence)
+}
+
+pub fn bind_capture_start_command(token: u32) -> String {
+    format!("{OP_BIND_CAPTURE_START} {token}")
+}
+
+pub fn bind_capture_cancel_command() -> String {
+    OP_BIND_CAPTURE_CANCEL.to_string()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,6 +318,11 @@ fn parse_neutral_parameter_key(key: &str) -> (Option<ProtocolContext>, Option<u1
 fn parse_u8_value(value: Option<&&str>, key: &str) -> Result<u8, String> {
     value.ok_or_else(|| format!("Missing {key} in controller event"))?
         .parse::<u8>().map_err(|_| format!("Invalid {key} in controller event"))
+}
+
+fn parse_u32_value(value: Option<&&str>, key: &str) -> Result<u32, String> {
+    value.ok_or_else(|| format!("Missing {key} in controller event"))?
+        .parse::<u32>().map_err(|_| format!("Invalid {key} in controller event"))
 }
 
 fn decode_b64(value: &str) -> Result<String, String> {
@@ -391,10 +426,43 @@ mod tests {
     }
 
     #[test]
+    fn parses_host_event_with_appended_keyboard_fields_without_changing_legacy_values() {
+        let event = parse_event_line(
+            "PM1 EVENT boot=3 seq=9 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=42 kbd_active=1 kbd_addr=3 kbd_iface=0 kbd_reports=17",
+        )
+        .unwrap();
+        assert_eq!(event, ControllerEvent::Host(HostEvent {
+            cursor: EventCursor { boot_id: 3, sequence: 9 },
+            ready: true,
+            mouse_active: true,
+            address: 2,
+            interface_number: 1,
+            button_count: 8,
+            event_count: 42,
+        }));
+    }
+
+    #[test]
     fn formats_subscription_and_ack_commands() {
         let cursor = EventCursor { boot_id: 9, sequence: 22 };
-        assert_eq!(subscribe_command(None), "SUBSCRIBE EVENTS");
-        assert_eq!(subscribe_command(Some(cursor)), "SUBSCRIBE EVENTS boot=9 seq=22");
-        assert_eq!(event_ack_command(cursor), "EVENT ACK 9 22");
+        assert_eq!(subscribe_command(None), "QS");
+        assert_eq!(subscribe_command(Some(cursor)), "QS");
+        assert_eq!(event_ack_command(cursor), "QX 9 22");
+        assert_eq!(bind_capture_start_command(41), "ZD 41");
+        assert_eq!(bind_capture_cancel_command(), "ZF");
+    }
+
+    #[test]
+    fn parses_opaque_physical_bind_capture_event() {
+        let event = parse_event_line(
+            "PM1 EVENT boot=9 seq=23 type=ZG a=41 b=57 c=0 d=Q2FwcyBMb2Nr",
+        ).unwrap();
+        assert_eq!(event, ControllerEvent::BindCapture(BindCaptureEvent {
+            cursor: EventCursor { boot_id: 9, sequence: 23 },
+            token: 41,
+            usage: 57,
+            route: 0,
+            label: "Caps Lock".to_string(),
+        }));
     }
 }

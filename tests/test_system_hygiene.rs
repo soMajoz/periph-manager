@@ -125,44 +125,26 @@ fn desktop_uses_neutral_product_language_and_has_no_overlay_notifications() {
 }
 
 #[test]
-fn desktop_keyboard_actions_use_rawinput_with_capslock_only_suppression() {
+fn desktop_keyboard_actions_are_controller_owned_without_os_hooks() {
     let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
         .expect("event dispatcher source");
-    assert!(source.contains("usUsage: 0x06"), "keyboard RAWINPUT collection must be registered");
-    assert!(source.contains("RIM_TYPEKEYBOARD"), "RAWINPUT keyboard records must be handled");
-    assert!(source.contains("process_raw_keyboard_input"));
-    assert!(source.contains("keyboard_suppression_callback"));
-    assert!(!source.contains("Some(keystroke_callback)"), "low-level hook must not dispatch duplicate keyboard edges");
-    assert!(!source.contains("WH_MOUSE_LL"), "mouse buttons must remain controller-owned; desktop must not install a mouse hook");
-    assert!(!source.contains("pointer_callback"), "mouse button dispatch must not be duplicated in the desktop process");
+    for forbidden in [
+        "RAWINPUT", "RegisterRawInputDevices", "SetWindowsHookExW", "WH_KEYBOARD_LL",
+        "WH_MOUSE_LL", "GetAsyncKeyState", "process_raw_keyboard_input",
+    ] {
+        assert!(!source.contains(forbidden), "desktop must not contain {forbidden}");
+    }
+    assert!(source.contains("begin_bind_capture(token)"));
+    assert!(source.contains("accept_bind_capture"));
 }
 
 #[test]
-fn desktop_keyboard_rawinput_uses_a_hidden_top_level_sink() {
-    let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
-        .expect("event dispatcher source");
-    assert!(source.contains("WS_EX_TOOLWINDOW"), "RAWINPUT sink must be a hidden top-level window");
-    assert!(source.contains("WS_EX_NOACTIVATE"), "RAWINPUT sink must not steal focus");
-    assert!(!source.contains("HWND_MESSAGE"), "message-only windows are unreliable keyboard RAWINPUT sinks");
-}
-
-#[test]
-fn rawinput_device_notifications_do_not_reregister_the_collection() {
-    let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
-        .expect("event dispatcher source");
-    let start = source
-        .find("if msg.message == WM_INPUT_DEVICE_CHANGE")
-        .expect("device notification handler");
-    let end = source[start..]
-        .find("unsafe fn create_raw_input_window")
-        .map(|offset| start + offset)
-        .expect("raw input window helper");
-    let handler = &source[start..end];
-    assert!(handler.contains("KEYBOARD_BIND_STATES.lock().clear()"));
-    assert!(
-        !handler.contains("register_raw_input_collections"),
-        "re-registering from WM_INPUT_DEVICE_CHANGE recursively emits notifications and pegs a CPU core"
-    );
+fn desktop_binding_capture_has_no_local_egui_keyboard_fallback() {
+    let source = fs::read_to_string(workspace_file("src/main.rs"))
+        .expect("dashboard source");
+    assert!(!source.contains("capture_egui_keyboard_bind"));
+    assert!(!source.contains("GetAsyncKeyState"));
+    assert!(source.contains("ControllerEvent::BindCapture"));
 }
 
 #[test]

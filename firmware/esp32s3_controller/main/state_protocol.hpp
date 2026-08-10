@@ -11,6 +11,42 @@ struct HostBridgeStatus {
     uint8_t button_count;
     uint32_t event_count;
     uint32_t last_event;
+    bool keyboard_active;
+    uint8_t keyboard_address;
+    uint8_t keyboard_interface_number;
+    uint32_t keyboard_report_count;
+    uint8_t keyboard_source_count;
+    uint32_t bloody_boot_raw_report_count;
+    uint32_t bloody_nkro_raw_report_count;
+    uint32_t bloody_boot_transfer_error_count;
+    uint32_t bloody_nkro_transfer_error_count;
+    uint32_t device_attach_count;
+    uint32_t device_detach_count;
+    uint32_t open_failure_count;
+    uint32_t start_failure_count;
+    uint32_t transfer_error_count;
+    uint32_t transfer_recovery_success_count;
+    uint32_t transfer_recovery_failure_count;
+    uint32_t mouse_report_count;
+    uint32_t mouse_queue_drop_count;
+    uint32_t keyboard_queue_drop_count;
+    uint32_t mouse_queue_high_water;
+    uint32_t keyboard_queue_high_water;
+    uint32_t unsupported_report_count;
+    uint32_t unsupported_interface_count;
+    uint32_t maximum_report_age_us;
+    uint8_t startup_recovery_phase;
+    uint8_t startup_recovery_attempt_count;
+    uint32_t startup_recovery_failure_count;
+    bool dedicated_hid_tx_to_rp_ready;
+    bool dedicated_hid_link_ready;
+    uint32_t dedicated_hid_probe_attempt_count;
+    uint8_t keyboard_led_state;
+    uint8_t keyboard_led_out_endpoint;
+    uint32_t keyboard_led_update_count;
+    uint32_t keyboard_led_apply_count;
+    uint32_t keyboard_led_failure_count;
+    uint32_t reset_reason;
 };
 
 using LegacyMotionCallback = bool (*)(int32_t x, int32_t y);
@@ -19,13 +55,17 @@ using ProtocolOutputCallback = void (*)(const uint8_t *bytes, size_t length);
 enum class StateProtocolRoute : uint8_t {
     Rp2040,
     DirectUart,
+    Count,
 };
+
+constexpr size_t STATE_PROTOCOL_ROUTE_COUNT =
+    static_cast<size_t>(StateProtocolRoute::Count);
 
 // The PM1 protocol stores its canonical state on the ESP32 only and never
 // formats an existing LittleFS partition.
 bool state_protocol_init();
-// Commands can arrive through either the direct ESP32 UART/COM port
-// or the RP2040 link.  Replies always return through the originating route.
+// Commands can arrive through direct ESP32 UART/COM or the RP2040 link.
+// Replies always return through the origin.
 void state_protocol_start(LegacyMotionCallback legacy_motion_callback);
 void state_protocol_process_line(const uint8_t *bytes, size_t length,
                                  StateProtocolRoute route,
@@ -35,7 +75,7 @@ void state_protocol_process_line(const uint8_t *bytes, size_t length,
 void state_protocol_set_event_output(StateProtocolRoute route,
                                       ProtocolOutputCallback output_callback);
 // Drop a transport's subscription when the RP2040 link is reset.  The next
-// SUBSCRIBE EVENTS starts from the current cursor and receives one fresh
+// The opaque event-subscription opcode starts from the current cursor and receives one fresh
 // snapshot instead of replaying fragments queued for a dead HID session.
 void state_protocol_reset_route(StateProtocolRoute route);
 void state_protocol_cancel_route(StateProtocolRoute route);
@@ -45,6 +85,9 @@ void state_protocol_mark_runtime_changed();
 void state_protocol_mark_parameter_changed(const char *key, const char *value);
 void state_protocol_mark_metadata_changed(const char *changed);
 void state_protocol_mark_host_changed();
+// Offers a physical key-down edge to an armed controller-side binding
+// capture. The event is copied and emitted later by the background task.
+void state_protocol_capture_physical_binding(uint8_t usage, const char *label);
 void state_protocol_flush_events();
 // Profile files and their hot parameters can take seconds to parse on
 // LittleFS. Context commands only schedule the reload; a low-priority

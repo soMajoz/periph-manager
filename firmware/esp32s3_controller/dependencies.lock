@@ -1,22 +1,31 @@
 dependencies:
-  espressif/usb_host_hid:
-    component_hash: 9295f5fc8761aba10ff8ae6e734621bdf20f43b194c4d700b238ba320e59b176
+  espressif/usb:
+    component_hash: 6c2cff118141dbbca181d0d27d71801fdddfc78f7ac03ae43f6e5a8cbd89cb99
     dependencies:
     - name: idf
       require: private
-      version: '>=4.4'
+      version: '>=5.5.3'
     source:
       registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
     - esp32s3
+    - esp32s31
     - esp32p4
-    version: 1.0.2
+    - esp32h4
+    - linux
+    version: 1.5.0
+  espressif/usb_host_hid:
+    dependencies: []
+    source:
+      path: E:\PycharmProjects\periph_manager\firmware\esp32s3_controller\components\espressif__usb_host_hid
+      type: local
+    version: 1.2.0
   idf:
     source:
       type: idf
-    version: 5.3.0
+    version: 5.5.5
   joltwallet/littlefs:
     component_hash: 362f1f5beb5087b0c60169aff82676d2d0ffc991ead975212b0cba95959181c5
     dependencies:
@@ -28,9 +37,10 @@ dependencies:
       type: service
     version: 1.14.8
 direct_dependencies:
+- espressif/usb
 - espressif/usb_host_hid
 - idf
 - joltwallet/littlefs
-manifest_hash: bd5927981b55f83016d1ac1f009a66d0494eabdb9cb47929e57b42bec7c0d619
+manifest_hash: dc6c46c72c3fb6d5ad975b9c450b482d46de565e769fc20a8f9627bf371cb0aa
 target: esp32s3
 version: 2.0.0

@@ -13,8 +13,11 @@ fn composite_artifacts_keep_pm1_and_add_optional_input_interfaces() {
 
     let controller = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
         .expect("controller source");
-    assert!(controller.contains("strcmp(key, \"ACTIVE_GAME\")"));
+    assert!(controller.contains("strcmp(key, \"CTX\")"));
     assert!(controller.contains("strcmp(key, \"INPUT_MODE\")"));
+    assert!(controller.contains("OP_CONTEXT_SELECT"));
+    assert!(controller.contains("OP_INPUT_MODE_SELECT"));
+    assert!(!controller.contains("SET ACTIVE_GAME"));
     assert!(controller.contains("active_apex"));
     assert!(controller.contains("active_rust"));
 }

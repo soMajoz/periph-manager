@@ -7,6 +7,26 @@ sealed interface ControllerEvent {
     val sequence: Int
 }
 
+enum class ControllerContext(val wireId: Int) {
+    RUST(0),
+    APEX(1);
+
+    companion object {
+        fun from(fields: Map<String, String>): ControllerContext =
+            if (fields["ctx"] == "1" || fields["game"].equals("apex", true)) APEX else RUST
+    }
+}
+
+enum class ControllerInputMode(val wireValue: String) {
+    MOUSE("MOUSE"),
+    JOYSTICK("JOYSTICK");
+
+    companion object {
+        fun from(value: String?): ControllerInputMode =
+            if (value.equals("joystick", true)) JOYSTICK else MOUSE
+    }
+}
+
 data class RuntimeEvent(
     override val bootId: Int,
     override val sequence: Int,
@@ -17,6 +37,25 @@ data class RuntimeEvent(
     val crouching: Boolean,
     val keyboardCrouch: Boolean,
     val keyboardAds: Boolean,
+    val context: ControllerContext = ControllerContext.RUST,
+    val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
+) : ControllerEvent
+
+data class ApexRuntimeEvent(
+    override val bootId: Int,
+    override val sequence: Int,
+    val snapshot: Boolean,
+    val inputMode: ControllerInputMode,
+    val phase: Int,
+    val jitterActive: Boolean,
+    val armorArmed: Boolean,
+    val leftButton: Boolean,
+    val rightButton: Boolean,
+    val shift: Boolean,
+    val interact: Boolean,
+    val jump: Boolean,
+    val move: Boolean,
+    val keysReleased: Boolean,
 ) : ControllerEvent
 
 data class ParameterEvent(
@@ -24,12 +63,15 @@ data class ParameterEvent(
     override val sequence: Int,
     val key: String,
     val value: String,
+    val context: ControllerContext = ControllerContext.RUST,
 ) : ControllerEvent
 
 data class MetadataEvent(
     override val bootId: Int,
     override val sequence: Int,
     val changed: String,
+    val context: ControllerContext = ControllerContext.RUST,
+    val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
 ) : ControllerEvent
 
 data class HostEvent(
@@ -41,6 +83,15 @@ data class HostEvent(
     val interfaceNumber: Int,
     val buttonCount: Int,
     val eventCount: Long,
+) : ControllerEvent
+
+data class BindCaptureEvent(
+    override val bootId: Int,
+    override val sequence: Int,
+    val token: Long,
+    val usage: Int,
+    val route: Int,
+    val label: String,
 ) : ControllerEvent
 
 data class RawControllerEvent(
@@ -61,8 +112,26 @@ object ControllerEventParser {
             val separator = token.indexOf('=')
             if (separator <= 0) null else token.substring(0, separator) to token.substring(separator + 1)
         }.toMap()
-        return when (type) {
-            "runtime" -> RuntimeEvent(
+        val context = ControllerContext.from(values)
+        val inputMode = ControllerInputMode.from(values["input"])
+        return when {
+            type == "runtime" && context == ControllerContext.APEX -> ApexRuntimeEvent(
+                bootId = boot,
+                sequence = sequence,
+                snapshot = values["mode"] == "snapshot",
+                inputMode = inputMode,
+                phase = values["phase"]?.toIntOrNull() ?: 0,
+                jitterActive = values.bool("jitter"),
+                armorArmed = values.bool("armor_armed"),
+                leftButton = values.bool("lmb"),
+                rightButton = values.bool("rmb"),
+                shift = values.bool("shift"),
+                interact = values.bool("e"),
+                jump = values.bool("space"),
+                move = values.bool("w"),
+                keysReleased = values.bool("keys_released"),
+            )
+            type == "runtime" -> RuntimeEvent(
                 bootId = boot,
                 sequence = sequence,
                 snapshot = values["mode"] == "snapshot",
@@ -72,10 +141,17 @@ object ControllerEventParser {
                 crouching = values.bool("crouch"),
                 keyboardCrouch = values.bool("k_crouch"),
                 keyboardAds = values.bool("k_ads"),
+                context = context,
+                inputMode = inputMode,
             )
-            "param" -> ParameterEvent(boot, sequence, values["key_b64"].decodeBase64(), values["value_b64"].decodeBase64())
-            "metadata" -> MetadataEvent(boot, sequence, values["changed"].orEmpty())
-            "host" -> HostEvent(
+            type == "param" -> ParameterEvent(
+                boot, sequence, values["key_b64"].decodeBase64(),
+                values["value_b64"].decodeBase64(allowEmpty = true), context,
+            )
+            type == "metadata" -> MetadataEvent(
+                boot, sequence, values["changed"].orEmpty(), context, inputMode,
+            )
+            type == "host" -> HostEvent(
                 bootId = boot,
                 sequence = sequence,
                 ready = values.bool("ready"),
@@ -84,6 +160,14 @@ object ControllerEventParser {
                 interfaceNumber = values["iface"]?.toIntOrNull() ?: 0,
                 buttonCount = values["buttons"]?.toIntOrNull() ?: 0,
                 eventCount = values["events"]?.toLongOrNull() ?: 0,
+            )
+            type == "ZG" -> BindCaptureEvent(
+                bootId = boot,
+                sequence = sequence,
+                token = values["a"]?.toLongOrNull() ?: error("Invalid capture token"),
+                usage = values["b"]?.toIntOrNull() ?: error("Invalid capture usage"),
+                route = values["c"]?.toIntOrNull() ?: error("Invalid capture route"),
+                label = values["d"].decodeBase64(),
             )
             else -> RawControllerEvent(boot, sequence, type, values)
         }
@@ -99,8 +183,9 @@ object ControllerEventParser {
         else -> error("Invalid controller event boolean: $key")
     }
 
-    private fun String?.decodeBase64(): String {
-        require(!isNullOrEmpty()) { "Missing Base64 controller event field" }
+    private fun String?.decodeBase64(allowEmpty: Boolean = false): String {
+        require(this != null && (allowEmpty || isNotEmpty())) { "Missing Base64 controller event field" }
+        if (isEmpty()) return ""
         return String(decodeBase64Bytes(this), StandardCharsets.UTF_8)
     }
 
@@ -127,17 +212,15 @@ object ControllerEventParser {
     }
 }
 
-enum class SequenceObservation { FIRST, CONTIGUOUS, DUPLICATE, BOOT_CHANGED, GAP }
+enum class SequenceObservation { FIRST, CONTIGUOUS, DUPLICATE, STALE, BOOT_CHANGED, GAP }
 
 class EventSequenceTracker {
     private var bootId: Int? = null
     private var sequence: Int? = null
 
-    fun seedIfEmpty(nextBootId: Int, nextSequence: Int) {
-        if (bootId == null) {
-            bootId = nextBootId
-            sequence = nextSequence
-        }
+    fun seed(nextBootId: Int, nextSequence: Int) {
+        bootId = nextBootId
+        sequence = nextSequence
     }
 
     fun observe(nextBootId: Int, nextSequence: Int): SequenceObservation {
@@ -146,9 +229,11 @@ class EventSequenceTracker {
             bootId != nextBootId -> SequenceObservation.BOOT_CHANGED
             sequence == nextSequence -> SequenceObservation.DUPLICATE
             sequence != null && nextSequence == sequence!! + 1 -> SequenceObservation.CONTIGUOUS
+            sequence != null && (nextSequence - sequence!!).toUInt() > Int.MAX_VALUE.toUInt() ->
+                SequenceObservation.STALE
             else -> SequenceObservation.GAP
         }
-        if (observation != SequenceObservation.DUPLICATE) {
+        if (observation != SequenceObservation.DUPLICATE && observation != SequenceObservation.STALE) {
             bootId = nextBootId
             sequence = nextSequence
         }

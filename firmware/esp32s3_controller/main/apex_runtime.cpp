@@ -15,13 +15,17 @@ enum ApexPhase : uint8_t {
     PHASE_ARMOR = 5,
 };
 
-constexpr uint8_t BUTTON_X1 = 1u << 3;
-constexpr uint8_t BUTTON_X2 = 1u << 4;
+constexpr size_t MAX_BIND_BYTES = 48;
+constexpr size_t BINDING_COUNT = 9;
 constexpr uint8_t KEY_E = 0x08;
 constexpr uint8_t KEY_W = 0x1A;
 constexpr uint8_t KEY_C = 0x06;
 constexpr uint8_t KEY_SPACE = 0x2C;
 constexpr uint8_t MOD_LSHIFT = 0x02;
+// 1 kHz keyboards poll every millisecond, but the ESP->RP link and the host IN
+// poll are not phase locked.  Six milliseconds gives every generated state a
+// safe observation window without making Apex actions feel sluggish.
+constexpr int64_t GENERATED_KEY_DWELL_US = 6000;
 
 struct ApexState {
     uint8_t previous_buttons = 0;
@@ -53,8 +57,11 @@ struct ApexState {
     bool mouse_pending = false;
     uint8_t keyboard_report[8] = {};
     bool keyboard_pending = false;
+    int64_t next_phase_step_us = 0;
     bool changed = true;
     bool keys_released = true;
+    // Fields 12..20 map to neutral runtime bind IDs 1..9.
+    char bindings[BINDING_COUNT][MAX_BIND_BYTES + 1] = {};
 };
 
 ApexState state;
@@ -65,6 +72,60 @@ bool parse_bool_value(const char *value, bool fallback)
     if (strcmp(value, "1") == 0 || strcmp(value, "true") == 0 || strcmp(value, "on") == 0) return true;
     if (strcmp(value, "0") == 0 || strcmp(value, "false") == 0 || strcmp(value, "off") == 0) return false;
     return fallback;
+}
+
+void copy_binding(size_t index, const char *value)
+{
+    if (index >= BINDING_COUNT || value == nullptr) return;
+    strncpy(state.bindings[index], value, MAX_BIND_BYTES);
+    state.bindings[index][MAX_BIND_BYTES] = '\0';
+}
+
+void set_default_bindings()
+{
+    static const char *const defaults[BINDING_COUNT] = {
+        "Mouse 4", "Mouse 5", "Caps Lock", "Scroll Lock", "Left Shift",
+        "E", "Space", "W", "Wheel Up",
+    };
+    for (size_t index = 0; index < BINDING_COUNT; ++index) {
+        copy_binding(index, defaults[index]);
+    }
+}
+
+bool bind_matches(const char *received, const char *configured)
+{
+    const auto equals_ignore_case = [](const char *left, const char *right) {
+        if (left == nullptr || right == nullptr) return false;
+        while (*left != '\0' && *right != '\0') {
+            char l = *left++;
+            char r = *right++;
+            if (l >= 'A' && l <= 'Z') l = static_cast<char>(l - 'A' + 'a');
+            if (r >= 'A' && r <= 'Z') r = static_cast<char>(r - 'A' + 'a');
+            if (l != r) return false;
+        }
+        return *left == '\0' && *right == '\0';
+    };
+    if (received == nullptr || configured == nullptr || *configured == '\0' ||
+        equals_ignore_case(configured, "Unbound")) {
+        return false;
+    }
+    if (equals_ignore_case(received, configured)) return true;
+    if ((equals_ignore_case(received, "Left Ctrl") &&
+         (equals_ignore_case(configured, "Left Control") || equals_ignore_case(configured, "LCtrl"))) ||
+        (equals_ignore_case(received, "Right Ctrl") &&
+         (equals_ignore_case(configured, "Right Control") || equals_ignore_case(configured, "RCtrl")))) {
+        return true;
+    }
+    return false;
+}
+
+const char *mouse_button_label(uint8_t button)
+{
+    static const char *const labels[] = {
+        "Mouse Left", "Mouse Right", "Mouse Middle", "Mouse 4",
+        "Mouse 5", "Mouse 6", "Mouse 7", "Mouse 8",
+    };
+    return button < sizeof(labels) / sizeof(labels[0]) ? labels[button] : nullptr;
 }
 
 void mark_changed() { state.changed = true; }
@@ -80,7 +141,6 @@ void clear_keyboard_report()
     state.space = false;
     state.w = false;
     state.keys_released = true;
-    mark_changed();
 }
 
 void set_keyboard_report(uint8_t modifiers, uint8_t first, uint8_t second = 0)
@@ -95,13 +155,13 @@ void set_keyboard_report(uint8_t modifiers, uint8_t first, uint8_t second = 0)
     state.e = first == KEY_E || second == KEY_E;
     state.space = first == KEY_SPACE || second == KEY_SPACE;
     state.w = first == KEY_W || second == KEY_W;
-    mark_changed();
 }
 
 void begin_phase(ApexPhase phase)
 {
     state.phase = phase;
     state.phase_step = 0;
+    state.next_phase_step_us = 0;
     mark_changed();
 }
 
@@ -149,6 +209,7 @@ void advance_phase()
 void apex_runtime_reset()
 {
     state = ApexState{};
+    set_default_bindings();
     mark_changed();
 }
 
@@ -177,12 +238,9 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
             else if (strcmp(value, "2560x1440") == 0) state.resolution = 1;
             else return false;
             break;
-        // Bind labels are persisted by the state protocol.  Physical mouse
-        // edges are still decoded as X1/X2 and keyboard edges arrive as the
-        // neutral numeric bind IDs, so accepting these fields must not reset
-        // the action state machine.
         case 12: case 13: case 14: case 15: case 16:
         case 17: case 18: case 19: case 20:
+            copy_binding(static_cast<size_t>(field_id - 12), value);
             break;
         default:
             return false;
@@ -193,6 +251,8 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
 
 void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_t wheel)
 {
+    const bool previous_lmb = state.lmb;
+    const bool previous_rmb = state.rmb;
     const uint8_t pressed = buttons & static_cast<uint8_t>(~state.previous_buttons);
     const uint8_t released = state.previous_buttons & static_cast<uint8_t>(~buttons);
     state.lmb = (buttons & 1u) != 0;
@@ -208,17 +268,31 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_
         state.pending_y = static_cast<int16_t>(state.pending_y - overlay);
         state.mouse_pending = true;
     }
-    if ((pressed & BUTTON_X1) != 0 && state.e_action_enabled) begin_phase(PHASE_E);
-    if ((released & BUTTON_X1) != 0 && state.phase == PHASE_E) {
-        clear_keyboard_report();
-        begin_phase(PHASE_IDLE);
+    for (uint8_t button = 0; button < 8; ++button) {
+        const uint8_t mask = static_cast<uint8_t>(1u << button);
+        const char *label = mouse_button_label(button);
+        if (label == nullptr) continue;
+        for (uint16_t bind_id = 1; bind_id <= 2; ++bind_id) {
+            if (!bind_matches(label, state.bindings[bind_id - 1])) continue;
+            if ((pressed & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, true);
+            if ((released & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, false);
+        }
     }
-    if ((pressed & BUTTON_X2) != 0 && state.sequence_enabled) begin_phase(PHASE_SEQUENCE);
-    if (wheel > 0 && state.superglide_enabled) begin_phase(PHASE_SUPERGLIDE);
+    if (wheel > 0 && bind_matches("Wheel Up", state.bindings[8])) {
+        apex_runtime_on_keyboard_binding(9, true);
+        apex_runtime_on_keyboard_binding(9, false);
+    }
     if (state.armor_enabled && state.armor_armed && (released & (1u << 5)) != 0 &&
         state.stationary_reports >= state.armor_idle_reports) begin_phase(PHASE_ARMOR);
     state.previous_buttons = buttons;
-    mark_changed();
+    // Coordinates and stationary-report accounting belong to the 1000 Hz HID
+    // fast path, not to controller state telemetry. Publishing them as a
+    // runtime change can overrun the reliable PM1 event window before the PC
+    // has time to ACK it. Only button state that is actually present in the
+    // public runtime snapshot is an event-worthy transition here.
+    if (state.lmb != previous_lmb || state.rmb != previous_rmb) {
+        mark_changed();
+    }
 }
 
 void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed)
@@ -247,15 +321,32 @@ void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed)
             break;
         case 7: state.space = pressed; break;
         case 8: state.w = pressed; break;
+        case 9: if (pressed && state.superglide_enabled) begin_phase(PHASE_SUPERGLIDE); break;
         default: break;
     }
-    if (!pressed && (bind_id == 1 || bind_id == 2)) clear_keyboard_report();
+    if (!pressed && (bind_id == 1 || bind_id == 2)) {
+        clear_keyboard_report();
+        begin_phase(PHASE_IDLE);
+    }
     mark_changed();
 }
 
-void apex_runtime_tick()
+void apex_runtime_on_physical_keyboard_binding(const char *label, bool pressed)
 {
-    if (state.phase != PHASE_IDLE) advance_phase();
+    if (label == nullptr || *label == '\0') return;
+    for (uint16_t bind_id = 1; bind_id <= BINDING_COUNT; ++bind_id) {
+        if (bind_matches(label, state.bindings[bind_id - 1])) {
+            apex_runtime_on_keyboard_binding(bind_id, pressed);
+        }
+    }
+}
+
+void apex_runtime_tick(int64_t now_us)
+{
+    if (state.phase == PHASE_IDLE || now_us < 0) return;
+    if (state.next_phase_step_us != 0 && now_us < state.next_phase_step_us) return;
+    advance_phase();
+    state.next_phase_step_us = now_us + GENERATED_KEY_DWELL_US;
 }
 
 bool apex_runtime_take_mouse_delta(int16_t *x, int16_t *y)
@@ -275,6 +366,11 @@ bool apex_runtime_take_keyboard_report(uint8_t report[8])
     memcpy(report, state.keyboard_report, 8);
     state.keyboard_pending = false;
     return true;
+}
+
+bool apex_runtime_has_runtime_change()
+{
+    return state.changed;
 }
 
 bool apex_runtime_take_runtime_change(ApexRuntimeSnapshot *snapshot)

@@ -14,6 +14,8 @@ project(rp2040_mouse_bridge C CXX ASM)
 pico_sdk_init()
 
 add_executable(rp2040_mouse_bridge
+    ../common/hid_keyboard_state.c
+    ../common/hid_keyboard_led_protocol.c
     src/aux_interfaces.c
     src/main.c
     src/mouse_protocol.c
@@ -27,10 +29,11 @@ pico_generate_pio_header(rp2040_mouse_bridge
     ${CMAKE_CURRENT_LIST_DIR}/src/uart_tx.pio
 )
 
-target_include_directories(rp2040_mouse_bridge PRIVATE src)
+target_include_directories(rp2040_mouse_bridge PRIVATE src ../common)
 target_link_libraries(rp2040_mouse_bridge
     pico_stdlib
     hardware_pio
+    hardware_uart
     tinyusb_device
     tinyusb_board
 )

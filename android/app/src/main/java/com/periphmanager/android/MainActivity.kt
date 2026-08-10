@@ -6,29 +6,30 @@ import android.content.Intent
 import android.hardware.usb.UsbDevice
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
-import android.text.Editable
-import android.text.TextWatcher
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
 import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.Toast
 import com.periphmanager.android.state.DeviceRepository
 import com.periphmanager.android.transport.Pm1Client
 import com.periphmanager.android.transport.ProfileFirmwareParser
+import com.periphmanager.android.transport.SessionConsole
 import com.periphmanager.android.transport.UsbCh343Transport
+import com.periphmanager.android.transport.WifiPm1Transport
 import com.periphmanager.android.ui.DashboardView
 import java.io.IOException
 import java.util.Locale
 
-class MainActivity : Activity(), UsbCh343Transport.Listener {
+class MainActivity : Activity(), UsbCh343Transport.Listener, WifiPm1Transport.Listener {
     private lateinit var dashboard: DashboardView
     private lateinit var repository: DeviceRepository
     private lateinit var usbTransport: UsbCh343Transport
     private lateinit var localStore: LocalStore
+    private lateinit var connectionStore: ConnectionStore
+    private lateinit var wifiTransport: WifiPm1Transport
+    private lateinit var sessionConsole: SessionConsole
 
     private var pendingFirmware: ByteArray? = null
     private var pendingDocumentBytes: ByteArray? = null
@@ -38,8 +39,11 @@ class MainActivity : Activity(), UsbCh343Transport.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         localStore = LocalStore(this)
+        connectionStore = ConnectionStore(this)
         dashboard = DashboardView(this)
         dashboard.setLocalSummary(localStore.latestPresetName())
+        dashboard.setConnectionMode(connectionStore.mode())
+        dashboard.setWifiAccess(connectionStore.load())
         dashboard.onAction = { action -> handleAction(action) }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -48,22 +52,37 @@ class MainActivity : Activity(), UsbCh343Transport.Listener {
             addView(dashboard, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         setContentView(scroll)
-        repository = DeviceRepository { snapshot -> runOnUiThread { dashboard.render(snapshot) } }
+        sessionConsole = SessionConsole().also { log ->
+            log.onChanged = { entries -> runOnUiThread { dashboard.setConsoleEntries(entries) } }
+        }
+        repository = DeviceRepository(sessionConsole) { snapshot ->
+            snapshot.wifiAccess?.let {
+                connectionStore.save(it)
+                dashboard.setWifiAccess(it)
+            }
+            runOnUiThread { dashboard.render(snapshot) }
+        }
         usbTransport = UsbCh343Transport(this, this)
+        wifiTransport = WifiPm1Transport(this)
     }
 
     override fun onStart() {
         super.onStart()
-        usbTransport.start()
+        startSelectedTransport()
     }
 
-    override fun onStop() {
-        usbTransport.stop()
-        repository.detach("USB session closed")
-        super.onStop()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // USB_DEVICE_ATTACHED must reuse this Activity. Starting a second
+        // transport instance closes the first CH343 connection while its PM1
+        // subscription is still waiting for a reply.
+        if (connectionStore.mode() == ConnectionMode.USB) usbTransport.discover()
     }
 
     override fun onDestroy() {
+        usbTransport.stop()
+        wifiTransport.stop()
         repository.close()
         super.onDestroy()
     }
@@ -74,6 +93,10 @@ class MainActivity : Activity(), UsbCh343Transport.Listener {
 
     override fun onDisconnected(message: String) = repository.detach(message)
 
+    override fun onWifiConnected(client: Pm1Client) = repository.attach(client)
+
+    override fun onWifiDisconnected(message: String) = repository.detach(message)
+
     override fun onTransportError(message: String) =
         runOnUiThread { toast(message, true) }
 
@@ -82,16 +105,24 @@ class MainActivity : Activity(), UsbCh343Transport.Listener {
             DashboardView.Action.Refresh -> repository.refresh()
             DashboardView.Action.ToggleMacro -> repository.toggleMacro()
             is DashboardView.Action.Adjust -> nudge(action.key, action.amount)
-            is DashboardView.Action.SetParam -> if (BindingCatalog.isBindingKey(action.key)) {
-                chooseBinding(action.title, action.key, action.current)
+            is DashboardView.Action.SetParam -> if (isBindingKey(action.key)) {
+                chooseBinding(action.title, action.key)
             } else editValue(action.title, action.current) { value ->
                 sendParameter(action.key, value)
             }
             is DashboardView.Action.ToggleParam -> repository.toggleParameter(action.key)
             is DashboardView.Action.SelectProfile -> repository.selectProfile(action.profileId)
             is DashboardView.Action.ChooseProfileParam -> chooseProfileValue(action)
+            is DashboardView.Action.ChooseParam -> chooseValue(action)
             is DashboardView.Action.ToggleProfileParam -> repository.toggleProfileParameter(action.profileId, action.field)
             is DashboardView.Action.Tab -> Unit
+            is DashboardView.Action.Connection -> selectConnectionMode(action.mode)
+            is DashboardView.Action.Context -> repository.selectContext(action.context)
+            is DashboardView.Action.InputMode -> repository.selectInputMode(action.mode)
+            DashboardView.Action.WifiSystemSettings ->
+                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            DashboardView.Action.ClearConsole -> sessionConsole.clear()
+            is DashboardView.Action.ConsoleFilter -> Unit
             DashboardView.Action.ImportFirmware -> openFile(REQUEST_IMPORT_FIRMWARE, "application/octet-stream")
             DashboardView.Action.UploadFirmware -> {
                 val bytes = pendingFirmware
@@ -134,57 +165,57 @@ class MainActivity : Activity(), UsbCh343Transport.Listener {
             .show()
     }
 
-    private fun chooseBinding(title: String, key: String, current: String) {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20f).toInt(), dp(8f).toInt(), dp(20f).toInt(), 0)
-        }
-        val input = EditText(this).apply {
-            hint = "Type a key, e.g. left control"
-            setText(current.takeUnless { it == "Unbound" || it == "вЂ”" } ?: "")
-            selectAll()
-            inputType = InputType.TYPE_CLASS_TEXT
-            isSingleLine = true
-        }
-        val list = ListView(this)
-        val mouseButtonCount = dashboard.availableMouseButtonCount()
-        val values = BindingCatalog.filter(input.text.toString(), mouseButtonCount).toMutableList()
-        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, values)
-        list.adapter = adapter
-        container.addView(input, LinearLayout.LayoutParams.MATCH_PARENT, dp(52f).toInt())
-        container.addView(list, LinearLayout.LayoutParams.MATCH_PARENT, dp(360f).toInt())
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("$title  ·  choose key")
-            .setView(container)
-            .setPositiveButton("USE", null)
-            .setNegativeButton("CANCEL", null)
-            .create()
-        list.setOnItemClickListener { _, _, position, _ ->
-            sendParameter(key, values[position])
-            dialog.dismiss()
-        }
-        input.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                values.clear()
-                values.addAll(BindingCatalog.filter(s?.toString().orEmpty(), mouseButtonCount))
-                adapter.notifyDataSetChanged()
+    private fun chooseValue(action: DashboardView.Action.ChooseParam) {
+        val selected = action.options.indexOf(action.current).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle(action.title)
+            .setSingleChoiceItems(action.options.toTypedArray(), selected) { dialog, which ->
+                sendParameter(action.key, action.options[which])
+                dialog.dismiss()
             }
-            override fun afterTextChanged(s: Editable?) = Unit
-        })
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val normalized = BindingCatalog.normalize(input.text.toString())
-                if (normalized == null) {
-                    toast("No matching keyboard or mouse button", true)
-                } else {
-                    sendParameter(key, normalized)
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    private fun isBindingKey(key: String): Boolean =
+        key.endsWith("_bind") || key == "crouch_bind" || key == "ads_bind" ||
+            key == "cycle_bind" || key == "toggle_bind" ||
+            key.matches(Regex("c1\\.f(1[2-9]|20)"))
+
+    private fun chooseBinding(title: String, key: String) {
+        var completed = false
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("Press a key on the physical keyboard connected to the controller USB hub.")
+            .setNeutralButton("CLEAR") { _, _ ->
+                completed = true
+                repository.cancelBindCapture()
+                sendParameter(key, "Unbound")
+            }
+            .setNegativeButton("CANCEL") { _, _ ->
+                completed = true
+                repository.cancelBindCapture()
+            }
+            .create()
+        dialog.setOnCancelListener {
+            completed = true
+            repository.cancelBindCapture()
+        }
+        dialog.show()
+        repository.beginBindCapture { result ->
+            runOnUiThread {
+                if (completed) return@runOnUiThread
+                result.onSuccess { label ->
+                    completed = true
+                    sendParameter(key, label)
+                    dialog.dismiss()
+                }.onFailure { error ->
+                    completed = true
+                    toast(error.message ?: "Unable to capture the physical key", true)
                     dialog.dismiss()
                 }
             }
         }
-        dialog.show()
     }
 
     private fun editValue(title: String, current: String, onValue: (String) -> Unit) {
@@ -215,6 +246,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener {
             "humanizer_strength" -> 0.1..2.0
             "hipfire_mult" -> 0.1..3.0
             "stp_crouch", "stp_stand" -> 0.0..100.0
+            "c1.f21" -> 1.0..1000.0
             else -> null
         }
         if (numericRange == null) {
@@ -257,6 +289,23 @@ class MainActivity : Activity(), UsbCh343Transport.Listener {
             },
         )
         repository.setParameter(key, String.format(Locale.US, "%.2f", next).trimEnd('0').trimEnd('.'))
+    }
+
+    private fun startSelectedTransport() {
+        when (connectionStore.mode()) {
+            ConnectionMode.USB -> usbTransport.start()
+            ConnectionMode.WIFI -> wifiTransport.start(connectionStore.endpoint())
+        }
+    }
+
+    private fun selectConnectionMode(mode: ConnectionMode) {
+        if (connectionStore.mode() == mode) return
+        usbTransport.stop()
+        wifiTransport.stop()
+        repository.detach("Switching controller transport")
+        connectionStore.setMode(mode)
+        dashboard.setConnectionMode(mode)
+        startSelectedTransport()
     }
 
     private fun openFile(requestCode: Int, mime: String) {

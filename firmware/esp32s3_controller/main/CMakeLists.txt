@@ -1,5 +1,14 @@
+set(COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/../../common")
+
 idf_component_register(
     SRCS "main.cpp" "state_protocol.cpp" "profile_runtime.cpp" "apex_runtime.cpp"
-    INCLUDE_DIRS "."
+         "${COMMON_DIR}/hid_keyboard_state.c"
+         "${COMMON_DIR}/hid_keyboard_led_protocol.c"
+         "${COMMON_DIR}/hid_keyboard_led_mailbox.c"
+         "${COMMON_DIR}/hid_keyboard_report_descriptor.c"
+         "${COMMON_DIR}/hid_keyboard_bindings.c"
+         "${COMMON_DIR}/hid_lifecycle_state.c"
+         "${COMMON_DIR}/usb_startup_recovery_state.c"
+    INCLUDE_DIRS "." "${COMMON_DIR}"
     PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer
 )

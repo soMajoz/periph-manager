@@ -21,9 +21,9 @@ fn rp2040_keeps_pm1_before_new_interfaces() {
 }
 
 #[test]
-fn controller_commands_are_explicit() {
-    assert_eq!(format!("SET ACTIVE_GAME {}", GameId::Apex.as_wire()), "SET ACTIVE_GAME APEX");
-    assert_eq!(format!("SET INPUT_MODE {}", InputMode::Joystick.as_wire()), "SET INPUT_MODE JOYSTICK");
+fn controller_command_opcodes_are_opaque() {
+    assert_eq!(format!("RV {}", InputMode::Joystick.as_wire()), "RV JOYSTICK");
+    assert!(!format!("RV {}", InputMode::Joystick.as_wire()).contains("INPUT_MODE"));
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn new_interfaces_have_unique_interrupt_in_endpoints() {
 fn event_transport_queue_can_hold_a_maximum_pm1_event() {
     let source = std::fs::read_to_string("firmware/esp32s3_controller/main/main.cpp")
         .expect("ESP32 controller source should be readable");
-    assert!(source.contains("RP_EVENT_QUEUE_LENGTH = 32"));
+    assert!(source.contains("RP_EVENT_QUEUE_LENGTH = 64"));
     assert!(source.contains("xQueueCreate(RP_EVENT_QUEUE_LENGTH, sizeof(ResponseFragment))"));
     assert!(source.contains("bool prefer_event = false;"));
 }

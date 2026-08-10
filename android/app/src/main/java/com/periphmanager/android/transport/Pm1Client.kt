@@ -21,7 +21,10 @@ import java.util.zip.CRC32
  * The ESP32 response is the authority; this class deliberately has no local
  * persistence layer.
  */
-class Pm1Client(private val port: UsbSerialPort) : Closeable {
+class Pm1Client(private val port: Pm1Duplex) : Closeable {
+    constructor(port: UsbSerialPort) : this(UsbPm1Duplex(port))
+
+    val transportLabel: String get() = port.label
     private val readBuffer = ByteArray(512)
     // UsbSerialPort.read() is allowed to return a whole burst. Keep bytes
     // after the first newline so a multi-line `L` reply is not truncated.
@@ -39,6 +42,11 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
     private var eventListener: ((ControllerEvent) -> Unit)? = null
     private var transportErrorListener: ((Throwable) -> Unit)? = null
     private var eventTracker = EventSequenceTracker()
+    @Volatile private var console: SessionConsole? = null
+
+    fun setConsole(next: SessionConsole) {
+        console = next
+    }
 
     /**
      * Starts the one long-lived reader and subscribes to ESP32 events.  The
@@ -57,30 +65,103 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
             if (readerRunning.compareAndSet(false, true)) {
                 readerExecutor.execute { readerLoop() }
             }
-            val response = requestLocked("SUBSCRIBE EVENTS")
+            // CH343/ESP32 keep running when the Android process is replaced.
+            // A fresh token makes this a true stream barrier: an identical
+            // response left by an older process cannot satisfy it.
+            val streamToken = streamSyncToken()
+            val streamResponse = requestLockedUntil(
+                "$OP_BIND_CAPTURE_START $streamToken",
+                MAX_STREAM_RESYNC_LINES,
+                MAX_STREAM_IDLE_TIMEOUTS,
+                resendOnIdle = true,
+            ) { line ->
+                line == "PM1 $OP_BIND_CAPTURE_START $streamToken" || line.startsWith("PM1 ERROR")
+            }
+            if (streamResponse != "PM1 $OP_BIND_CAPTURE_START $streamToken") {
+                throw IOException("Controller rejected PM1 stream synchronization: $streamResponse")
+            }
+            val cancelResponse = requestLockedUntil(OP_BIND_CAPTURE_CANCEL) { line ->
+                line == "PM1 $OP_BIND_CAPTURE_CANCEL" || line.startsWith("PM1 ERROR")
+            }
+            if (cancelResponse != "PM1 $OP_BIND_CAPTURE_CANCEL") {
+                throw IOException("Controller rejected PM1 stream cleanup: $cancelResponse")
+            }
+            val response = requestLockedUntil(OP_EVENT_SUBSCRIBE) { line ->
+                line.startsWith("PM1 EVENTS READY") || line.startsWith("PM1 ERROR")
+            }
             if (!response.startsWith("PM1 EVENTS READY")) {
                 Log.i(TAG, "Controller does not support event mode: $response")
                 return false
             }
-            parseReadyCursor(response)?.let { eventTracker.seedIfEmpty(it.first, it.second) }
+            parseReadyCursor(response)?.let { eventTracker.seed(it.first, it.second) }
+            Log.i(TAG, "PM1 event session synchronized")
+            console?.push(SessionConsoleKind.INFO, "event session synchronized")
             return true
         }
     }
 
     /** Re-subscribes after a sequence gap or a controller reboot. */
     @Throws(IOException::class)
-    fun resubscribeEvents(): Boolean = synchronized(commandLock) {
-        val response = requestLocked("SUBSCRIBE EVENTS")
-        parseReadyCursor(response)?.let { eventTracker.seedIfEmpty(it.first, it.second) }
-        response.startsWith("PM1 EVENTS READY")
+    fun resubscribeEvents(): Pair<Int, Int>? = synchronized(commandLock) {
+        val response = requestLockedUntil(OP_EVENT_SUBSCRIBE) { line ->
+            line.startsWith("PM1 EVENTS READY") || line.startsWith("PM1 ERROR")
+        }
+        if (!response.startsWith("PM1 EVENTS READY")) return@synchronized null
+        parseReadyCursor(response)?.also { eventTracker.seed(it.first, it.second) }
     }
 
     @Throws(IOException::class)
-    fun ping(): String = request("P")
+    fun ping(): String = requestExpected(OP_PING) { line ->
+        line == "OK" || line == "OK_SAKURA_V2" || line.startsWith("PM1 ERROR")
+    }
+
+    @Throws(IOException::class)
+    fun beginBindCapture(token: Long) {
+        require(token in 1..0xffff_ffffL) { "Binding capture token must be nonzero UInt32" }
+        val response = requestExpected("$OP_BIND_CAPTURE_START $token", resendOnIdle = false) { line ->
+            line == "PM1 $OP_BIND_CAPTURE_START $token" || line.startsWith("PM1 ERROR")
+        }
+        if (response != "PM1 $OP_BIND_CAPTURE_START $token") {
+            throw IOException("Controller rejected binding capture: $response")
+        }
+    }
+
+    @Throws(IOException::class)
+    fun cancelBindCapture() {
+        val response = requestExpected(OP_BIND_CAPTURE_CANCEL) { line ->
+            line == "PM1 $OP_BIND_CAPTURE_CANCEL" || line.startsWith("PM1 ERROR")
+        }
+        if (response != "PM1 $OP_BIND_CAPTURE_CANCEL") {
+            throw IOException("Controller rejected binding capture cancel: $response")
+        }
+    }
+
+    @Throws(IOException::class)
+    fun selectContext(context: ControllerContext) {
+        val value = context.wireId.toString()
+        val response = requestExpected("$OP_CONTEXT_SELECT $value") { line ->
+            line == "PM1 PARAM_OK ctx $value" || line.startsWith("PM1 ERROR")
+        }
+        if (response != "PM1 PARAM_OK ctx $value") {
+            throw IOException("Controller rejected context selection: $response")
+        }
+    }
+
+    @Throws(IOException::class)
+    fun selectInputMode(mode: ControllerInputMode) {
+        val response = requestExpected("$OP_INPUT_MODE_SELECT ${mode.wireValue}") { line ->
+            line == "PM1 PARAM_OK input_mode ${mode.wireValue}" || line.startsWith("PM1 ERROR")
+        }
+        if (response != "PM1 PARAM_OK input_mode ${mode.wireValue}") {
+            throw IOException("Controller rejected input mode: $response")
+        }
+    }
 
     @Throws(IOException::class)
     fun runtime(): RuntimeState {
-        val line = request("T")
+        val line = requestExpected("T") { value ->
+            value.startsWith("PM1 RUNTIME ") || value.startsWith("PM1 ERROR")
+        }
         if (!line.startsWith("PM1 RUNTIME ")) throw IOException("Unexpected runtime reply: $line")
         val fields = line.removePrefix("PM1 RUNTIME ").split(' ')
             .filter { it.contains('=') }
@@ -94,12 +175,16 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
             crouching = fields["crouch"] == "1",
             keyboardCrouch = fields["k_crouch"] == "1",
             keyboardAds = fields["k_ads"] == "1",
+            context = if (fields["game"].equals("APEX", true)) ControllerContext.APEX else ControllerContext.RUST,
+            inputMode = ControllerInputMode.from(fields["input"]),
         )
     }
 
     @Throws(IOException::class)
     fun hostStatus(): HostStatus {
-        val line = request("H")
+        val line = requestExpected("H") { value ->
+            value.startsWith("USBH STATUS ") || value.startsWith("PM1 ERROR")
+        }
         if (!line.startsWith("USBH STATUS ")) throw IOException("Unexpected host reply: $line")
         val fields = line.removePrefix("USBH STATUS ").split(' ')
             .filter { it.contains('=') }
@@ -116,7 +201,9 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
 
     @Throws(IOException::class)
     fun capabilities(): Capabilities {
-        val values = request("Q").split(' ')
+        val values = requestExpected("Q") { value ->
+            value.startsWith("PM1 CAPS ") || value.startsWith("PM1 ERROR")
+        }.split(' ')
         if (values.size != 6 || values[0] != "PM1" || values[1] != "CAPS") {
             throw IOException("Unexpected capability reply: ${values.joinToString(" ")}")
         }
@@ -129,123 +216,196 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
     }
 
     @Throws(IOException::class)
-    fun hotParams(): Map<String, String> {
-        var header = request("L")
-        // A controller reset can leave a tail of the previous multi-line L
-        // response in the CDC FIFO. Resynchronise on the next framed header
-        // instead of presenting that tail as a fatal protocol error.
-        var discarded = 0
-        var announcedCount: Int? = null
-        while (announcedCount == null) {
-            if (header.startsWith("PM1 PARAMS ")) {
-                announcedCount = header.trim().split(Regex("\\s+")).getOrNull(2)?.toIntOrNull()
-            }
-            if (announcedCount != null) break
-            if (++discarded > MAX_PARAM_RESYNC_LINES) throw IOException("Could not resynchronize parameter stream: $header")
-            header = readProtocolLine()
+    fun hotParams(): Map<String, String> = synchronized(commandLock) {
+        // Reopening CH343 does not restart ESP32. The first bytes can therefore
+        // be the tail of an event or response emitted for the previous host.
+        val header = requestLockedUntil(
+            "L",
+            MAX_PARAM_LINES + MAX_COMMAND_RESYNC_LINES,
+            MAX_BACKGROUND_IDLE_TIMEOUTS,
+            resendOnIdle = true,
+        ) { line ->
+            parameterCount(line) != null || line.startsWith("PM1 ERROR")
         }
-        val parts = header.trim().split(Regex("\\s+"))
-        if (parts.size != 3 || parts[0] != "PM1" || parts[1] != "PARAMS") {
-            throw IOException("Unexpected parameter header: $header")
-        }
-        val expectedCount = announcedCount!!
+        if (header.startsWith("PM1 ERROR")) throw IOException("Controller rejected parameter listing: $header")
+        val expectedCount = parameterCount(header) ?: throw IOException("Invalid parameter count: $header")
         if (expectedCount < 0 || expectedCount > MAX_PARAM_LINES) throw IOException("Unsafe parameter count")
         val result = LinkedHashMap<String, String>()
         // Consume through the explicit END marker. Some older controller
         // builds under-count legacy NVS keys, and trusting the count would
         // leave a parameter line in the stream for the next T/H/Q command.
         while (true) {
-            val line = readProtocolLine()
+            val line = readSessionLineLocked()
             if (line == "PM1 PARAMS END") break
             val separator = line.indexOf(' ')
             if (separator <= 0) throw IOException("Malformed parameter line: $line")
             result[line.substring(0, separator)] = line.substring(separator + 1)
             if (result.size > MAX_PARAM_LINES) throw IOException("Too many parameter lines")
         }
-        return result
+        return@synchronized result
     }
 
     @Throws(IOException::class)
     fun setHotParam(key: String, value: String) {
-        val response = request("S $key $value")
+        val response = requestExpected("S $key $value") { line ->
+            line == "PM1 PARAM_OK $key" || line.startsWith("PM1 ERROR")
+        }
         if (response != "PM1 PARAM_OK $key") {
             Log.w(TAG, "Unexpected PM1 response for S $key: [$response]")
             throw IOException("ESP32 rejected $key: $response")
         }
     }
 
-    fun loadProfileFirmware(): ProfileFirmware? {
-        val header = request("F")
-        if (header == "PM1 FW_EMPTY") return null
+    fun loadProfileFirmware(): ProfileFirmware? = synchronized(commandLock) {
+        val header = requestLockedUntil(
+            "F",
+            MAX_STREAM_RESYNC_LINES,
+            MAX_BACKGROUND_IDLE_TIMEOUTS,
+            resendOnIdle = true,
+        ) { line ->
+            line == "PM1 FW_EMPTY" || line.startsWith("PM1 FWDATA ") || line.startsWith("PM1 ERROR")
+        }
+        if (header == "PM1 FW_EMPTY") return@synchronized null
         val fields = header.split(' ')
         if (fields.size != 4 || fields[0] != "PM1" || fields[1] != "FWDATA") {
             throw IOException("Unexpected profile firmware header: $header")
         }
         val expectedLength = fields[2].toIntOrNull() ?: throw IOException("Invalid profile firmware length")
         val expectedCrc = fields[3].toLongOrNull() ?: throw IOException("Invalid profile firmware CRC")
-        val bytes = readTransfer("FWEND", "F ", expectedLength)
+        val bytes = readTransferLocked("FWEND", "F ", expectedLength)
         verifyCrc(bytes, expectedCrc, "profile firmware")
-        return try {
+        return@synchronized try {
             ProfileFirmwareParser.parse(bytes)
         } catch (error: IllegalArgumentException) {
             throw IOException(error.message ?: "Invalid profile firmware")
         }
     }
 
-    fun saveProfileFirmware(bytes: ByteArray, progress: (Int, Int) -> Unit = { _, _ -> }) {
+    fun saveProfileFirmware(bytes: ByteArray, progress: (Int, Int) -> Unit = { _, _ -> }) = synchronized(commandLock) {
         require(bytes.isNotEmpty()) { "Profile firmware is empty" }
         ProfileFirmwareParser.parse(bytes)
         val crc = crc32(bytes)
-        val ready = request("U ${bytes.size} $crc")
+        val ready = requestLocked("U ${bytes.size} $crc")
         if (!ready.startsWith("PM1 FW_READY")) throw IOException("ESP32 rejected profile firmware: $ready")
-        writeTransfer(bytes, "X", "PM1 FW_NEXT", progress)
-        val saved = request("Y")
+        writeTransferLocked(bytes, "X", "PM1 FW_NEXT", progress)
+        val saved = requestLocked("Y")
         if (saved != "PM1 FW_SAVED ${bytes.size} $crc") throw IOException("ESP32 did not confirm firmware save: $saved")
     }
 
-    fun loadDeviceArchive(progress: (Int, Int) -> Unit = { _, _ -> }): ByteArray? {
-        val header = request("G")
-        if (header == "PM1 EMPTY") return null
+    fun loadDeviceArchive(progress: (Int, Int) -> Unit = { _, _ -> }): ByteArray? = synchronized(commandLock) {
+        val header = requestLocked("G")
+        if (header == "PM1 EMPTY") return@synchronized null
         val fields = header.split(' ')
         if (fields.size != 4 || fields[0] != "PM1" || fields[1] != "DATA") {
             throw IOException("Unexpected archive header: $header")
         }
         val expectedLength = fields[2].toIntOrNull() ?: throw IOException("Invalid archive length")
         val expectedCrc = fields[3].toLongOrNull() ?: throw IOException("Invalid archive CRC")
-        val bytes = readTransfer("END", "D ", expectedLength, progress)
+        val bytes = readTransferLocked("END", "D ", expectedLength, progress)
         verifyCrc(bytes, expectedCrc, "device archive")
-        return bytes
+        return@synchronized bytes
     }
 
-    fun saveDeviceArchive(bytes: ByteArray, progress: (Int, Int) -> Unit = { _, _ -> }) {
+    fun saveDeviceArchive(bytes: ByteArray, progress: (Int, Int) -> Unit = { _, _ -> }) = synchronized(commandLock) {
         require(bytes.isNotEmpty()) { "Device archive is empty" }
         val crc = crc32(bytes)
-        val ready = request("W ${bytes.size} $crc")
+        val ready = requestLocked("W ${bytes.size} $crc")
         if (!ready.startsWith("PM1 READY")) throw IOException("ESP32 rejected archive: $ready")
-        writeTransfer(bytes, "D", "PM1 NEXT", progress)
-        val saved = request("E")
+        writeTransferLocked(bytes, "D", "PM1 NEXT", progress)
+        val saved = requestLocked("E")
         if (saved != "PM1 SAVED ${bytes.size} $crc") throw IOException("ESP32 did not confirm archive save: $saved")
     }
 
     @Throws(IOException::class)
-    private fun request(command: String): String = synchronized(commandLock) {
-        requestLocked(command)
+    private fun requestExpected(
+        command: String,
+        resendOnIdle: Boolean = true,
+        accepts: (String) -> Boolean,
+    ): String = synchronized(commandLock) {
+        requestLockedUntil(
+            command,
+            MAX_STREAM_RESYNC_LINES,
+            MAX_BACKGROUND_IDLE_TIMEOUTS,
+            resendOnIdle,
+            accepts,
+        )
+    }
+
+    @Throws(IOException::class)
+    fun networkAccessInfo(): NetworkAccessInfo {
+        val values = requestExpected(OP_NETWORK_ACCESS_INFO) { value ->
+            value.startsWith("PM1 $OP_NETWORK_ACCESS_INFO ") || value.startsWith("PM1 ERROR")
+        }.split(' ')
+        if (values.size != 5 || values[0] != "PM1" || values[1] != OP_NETWORK_ACCESS_INFO) {
+            throw IOException("Unexpected network access reply")
+        }
+        val ssid = String(Base64.decode(values[2], Base64.DEFAULT), StandardCharsets.UTF_8)
+        val password = String(Base64.decode(values[3], Base64.DEFAULT), StandardCharsets.UTF_8)
+        val port = values[4].toIntOrNull() ?: throw IOException("Invalid network control port")
+        if (ssid.isBlank() || password.length < 8 || port !in 1..65535) {
+            throw IOException("Invalid network access configuration")
+        }
+        return NetworkAccessInfo(ssid, password, "192.168.4.1", port)
     }
 
     private fun requestLocked(command: String): String {
         check(!closed.get()) { "PM1 client is closed" }
-        port.write((command.trimEnd() + "\n").toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
-        return if (readerRunning.get()) takeResponseLine() else readProtocolLine()
+        writeCommand(command)
+        return readSessionLineLocked().also { logResponse(it) }
     }
 
-    private fun writeTransfer(bytes: ByteArray, command: String, responsePrefix: String, progress: (Int, Int) -> Unit) {
+    private fun requestLockedUntil(
+        command: String,
+        maxDiscardedLines: Int = MAX_COMMAND_RESYNC_LINES,
+        maxIdleTimeouts: Int = 0,
+        resendOnIdle: Boolean = false,
+        accepts: (String) -> Boolean,
+    ): String {
+        check(!closed.get()) { "PM1 client is closed" }
+        writeCommand(command)
+        var discarded = 0
+        var idleTimeouts = 0
+        while (discarded <= maxDiscardedLines) {
+            val line = try {
+                readSessionLineLocked()
+            } catch (error: IOException) {
+                if (error.message == READ_TIMEOUT_MESSAGE && idleTimeouts < maxIdleTimeouts) {
+                    ++idleTimeouts
+                    if (resendOnIdle) {
+                        writeCommand(command, retry = true)
+                    }
+                    continue
+                }
+                throw error
+            }
+            if (accepts(line)) {
+                if (discarded > 0 || idleTimeouts > 0) {
+                    Log.i(TAG, "PM1 stream recovered after $discarded stale line(s) and $idleTimeouts idle interval(s)")
+                }
+                logResponse(line)
+                return line
+            }
+            ++discarded
+        }
+        throw IOException("Could not synchronize the PM1 command stream")
+    }
+
+    /**
+     * Once event mode starts, readerLoop is the only code allowed to touch the
+     * USB input stream and pendingBytes. Multi-line replies are consumed from
+     * its response queue while their caller holds commandLock.
+     */
+    private fun readSessionLineLocked(): String =
+        if (readerRunning.get()) takeResponseLine() else readProtocolLine()
+
+    private fun writeTransferLocked(bytes: ByteArray, command: String, responsePrefix: String, progress: (Int, Int) -> Unit) {
         var completed = 0
         progress(0, bytes.size)
         var offset = 0
         while (offset < bytes.size) {
             val end = minOf(offset + CHUNK_RAW_BYTES, bytes.size)
             val chunk = bytes.copyOfRange(offset, end)
-            val response = request("$command ${Base64.encodeToString(chunk, Base64.NO_WRAP)}")
+            val response = requestLocked("$command ${Base64.encodeToString(chunk, Base64.NO_WRAP)}")
             if (!response.startsWith(responsePrefix)) throw IOException("Unexpected transfer response: $response")
             completed += chunk.size
             progress(completed, bytes.size)
@@ -253,12 +413,12 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
         }
     }
 
-    private fun readTransfer(endMarker: String, prefix: String, expectedLength: Int, progress: (Int, Int) -> Unit = { _, _ -> }): ByteArray {
+    private fun readTransferLocked(endMarker: String, prefix: String, expectedLength: Int, progress: (Int, Int) -> Unit = { _, _ -> }): ByteArray {
         require(expectedLength >= 0 && expectedLength <= MAX_TRANSFER_BYTES) { "Transfer length is unsafe: $expectedLength" }
         val output = ByteArrayOutputStream(expectedLength)
         progress(0, expectedLength)
         while (true) {
-            val line = readProtocolLine()
+            val line = readSessionLineLocked()
             if (line == "PM1 $endMarker") break
             if (!line.startsWith(prefix)) throw IOException("Unexpected transfer line: $line")
             val encoded = line.removePrefix(prefix)
@@ -295,10 +455,10 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
         while (System.nanoTime() < deadline) {
             val remaining = deadline - System.nanoTime()
             val line = responseLines.poll(remaining.coerceAtLeast(1L), TimeUnit.NANOSECONDS)
-                ?: throw IOException("ESP32 did not answer in time")
+                ?: throw IOException(READ_TIMEOUT_MESSAGE)
             if (!isEspLogLine(line)) return line
         }
-        throw IOException("ESP32 did not answer in time")
+        throw IOException(READ_TIMEOUT_MESSAGE)
     }
 
     private fun readerLoop() {
@@ -311,7 +471,7 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
                     // controller simply wakes periodically without a busy
                     // loop.  Transport exceptions after close are expected.
                     if (closed.get() || !readerRunning.get()) break
-                    if (error.message == "ESP32 did not answer in time") continue
+                    if (error.message == READ_TIMEOUT_MESSAGE) continue
                     throw error
                 }
                 if (line.startsWith("PM1 EVENT ")) {
@@ -334,6 +494,7 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
         } catch (error: Throwable) {
             if (!closed.get() && readerRunning.get()) {
                 Log.e(TAG, "PM1 event reader stopped", error)
+                console?.push(SessionConsoleKind.ERROR, error.message ?: "event reader stopped")
                 runCatching { transportErrorListener?.invoke(error) }
             }
         } finally {
@@ -350,11 +511,33 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
             synchronized(commandLock) {
                 if (closed.get()) return@synchronized
                 runCatching {
-                    val command = "EVENT ACK ${event.bootId} ${event.sequence}\n"
+                    val command = "$OP_EVENT_ACK ${event.bootId} ${event.sequence}\n"
                     port.write(command.toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
                 }.onFailure { Log.w(TAG, "Unable to ACK PM1 event", it) }
             }
         }
+    }
+
+    private fun writeCommand(command: String, retry: Boolean = false) {
+        val trimmed = command.trimEnd()
+        val opcode = trimmed.substringBefore(' ')
+        val summary = when (opcode) {
+            "D", "X" -> "$opcode <chunk>"
+            "S" -> "$opcode <field>"
+            OP_NETWORK_ACCESS_INFO -> opcode
+            else -> if (trimmed.length <= 80) trimmed else "$opcode <${trimmed.length} bytes>"
+        }
+        console?.push(SessionConsoleKind.TX, if (retry) "$summary (retry)" else summary)
+        port.write((trimmed + "\n").toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
+    }
+
+    private fun logResponse(line: String) {
+        val safe = when {
+            line.startsWith("PM1 $OP_NETWORK_ACCESS_INFO ") -> "PM1 $OP_NETWORK_ACCESS_INFO <protected>"
+            line.length > 240 -> line.substringBefore(' ') + " <${line.length} bytes>"
+            else -> line
+        }
+        console?.push(SessionConsoleKind.RX, safe)
     }
 
     private fun parseReadyCursor(line: String): Pair<Int, Int>? {
@@ -363,6 +546,16 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
         val boot = fields.firstOrNull { it.startsWith("boot=") }?.substringAfter('=')?.toIntOrNull() ?: return null
         val sequence = fields.firstOrNull { it.startsWith("seq=") }?.substringAfter('=')?.toIntOrNull() ?: return null
         return boot to sequence
+    }
+
+    private fun streamSyncToken(): Long {
+        val token = System.nanoTime() and 0xffff_ffffL
+        return if (token == 0L) 1L else token
+    }
+
+    private fun parameterCount(line: String): Int? {
+        if (!line.startsWith("PM1 PARAMS ")) return null
+        return line.removePrefix("PM1 PARAMS ").trim().toIntOrNull()
     }
 
     private fun isEspLogLine(line: String): Boolean {
@@ -391,7 +584,7 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
             val count = port.read(readBuffer, READ_TIMEOUT_MS)
             if (count > 0) pendingBytes.write(readBuffer, 0, count)
         }
-        throw IOException("ESP32 did not answer in time")
+        throw IOException(READ_TIMEOUT_MESSAGE)
     }
 
     override fun close() {
@@ -404,16 +597,33 @@ class Pm1Client(private val port: UsbSerialPort) : Closeable {
     }
 
     companion object {
+        // Opaque wire opcode table. Meanings live only in client/controller source.
+        private const val OP_PING = "P"
+        private const val OP_EVENT_SUBSCRIBE = "QS"
+        private const val OP_EVENT_ACK = "QX"
+        private const val OP_BIND_CAPTURE_START = "ZD"
+        private const val OP_BIND_CAPTURE_CANCEL = "ZF"
+        private const val OP_CONTEXT_SELECT = "RT"
+        private const val OP_INPUT_MODE_SELECT = "RV"
+        private const val OP_NETWORK_ACCESS_INFO = "NB"
         private const val TAG = "Pm1Client"
         private const val READ_TIMEOUT_MS = 250
-        private const val RESPONSE_TIMEOUT_MS = 3_000L
+        // Full state listing is deliberately yielded by ESP32 so physical HID
+        // keeps priority. Allow that background operation to finish.
+        private const val RESPONSE_TIMEOUT_MS = 5_000L
         private const val WRITE_TIMEOUT_MS = 3_000
-        private const val MAX_LINE_BYTES = 512
+        // ESP32 PM1 event frames may be just under 1024 bytes. Keep a finite
+        // corruption guard without rejecting a valid controller frame.
+        private const val MAX_LINE_BYTES = 2048
         private const val CHUNK_RAW_BYTES = 180
         private const val MAX_TRANSFER_BYTES = 3_500_000
         private const val MAX_PARAM_LINES = 2048
-        private const val MAX_PARAM_RESYNC_LINES = 512
+        private const val MAX_COMMAND_RESYNC_LINES = 64
+        private const val MAX_STREAM_RESYNC_LINES = MAX_TRANSFER_BYTES / CHUNK_RAW_BYTES + MAX_PARAM_LINES + 128
+        private const val MAX_STREAM_IDLE_TIMEOUTS = 6
+        private const val MAX_BACKGROUND_IDLE_TIMEOUTS = 2
         private const val MAX_INTERLEAVED_LOG_LINES = 32
+        private const val READ_TIMEOUT_MESSAGE = "ESP32 did not answer in time"
         private val ANSI_COLOR = Regex("\\u001B\\[[;\\d]*m")
         private val ESP_LOG_LINE = Regex("[IEWDV]\\s+\\(\\d+\\)\\s+[^:]+:.*")
 
@@ -428,6 +638,8 @@ data class RuntimeState(
     val crouching: Boolean,
     val keyboardCrouch: Boolean,
     val keyboardAds: Boolean,
+    val context: ControllerContext = ControllerContext.RUST,
+    val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
 )
 
 data class HostStatus(
@@ -444,4 +656,11 @@ data class Capabilities(
     val freeBytes: Long,
     val activeBytes: Long,
     val activeCrc: Long,
+)
+
+data class NetworkAccessInfo(
+    val ssid: String,
+    val password: String,
+    val host: String,
+    val port: Int,
 )

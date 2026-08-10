@@ -59,6 +59,17 @@ constexpr size_t EVENT_RING_DEPTH = 32;
 constexpr size_t EVENT_LINE_MAX = 1024;
 constexpr uint32_t EVENT_RETRY_MS = 200;
 constexpr size_t PENDING_HOT_COMMIT_DEPTH = 32;
+constexpr size_t BIND_LABEL_MAX_LEN = 48;
+// Opaque wire opcode table. Meanings exist only in controller/client source.
+constexpr char OP_EVENT_SUBSCRIBE[] = "QS";
+constexpr char OP_EVENT_UNSUBSCRIBE[] = "QW";
+constexpr char OP_EVENT_ACK[] = "QX";
+constexpr char OP_BIND_CAPTURE_START[] = "ZD";
+constexpr char OP_BIND_CAPTURE_CANCEL[] = "ZF";
+constexpr char OP_CONTEXT_SELECT[] = "RT";
+constexpr char OP_INPUT_MODE_SELECT[] = "RV";
+constexpr char OP_KINEMATIC_BENCH[] = "WK";
+constexpr char EVENT_BIND_CAPTURE[] = "ZG";
 
 const char *const PARAM_KEYS[] = {
     "sensitivity", "ads_sensitivity", "fov", "crouch_enabled", "crouch_bind",
@@ -90,12 +101,14 @@ enum class UploadState : uint8_t { Idle, Receiving };
 nvs_handle_t preferences = 0;
 bool storage_ready = false;
 UploadState upload_state = UploadState::Idle;
+StateProtocolRoute upload_owner = StateProtocolRoute::Rp2040;
 FILE *upload_file = nullptr;
 char upload_slot = 'a';
 uint32_t upload_expected_length = 0;
 uint32_t upload_expected_crc = 0;
 uint32_t upload_received = 0;
 UploadState firmware_upload_state = UploadState::Idle;
+StateProtocolRoute firmware_upload_owner = StateProtocolRoute::Rp2040;
 FILE *firmware_upload_file = nullptr;
 char firmware_upload_slot = 'a';
 uint32_t firmware_upload_expected_length = 0;
@@ -104,8 +117,8 @@ uint32_t firmware_upload_received = 0;
 LegacyMotionCallback legacy_motion = nullptr;
 ProtocolOutputCallback protocol_output = nullptr;
 StateProtocolRoute current_route = StateProtocolRoute::DirectUart;
-std::atomic<uint32_t> route_generations[2] = {};
-std::atomic<bool> route_stream_active[2] = {};
+std::atomic<uint32_t> route_generations[STATE_PROTOCOL_ROUTE_COUNT] = {};
+std::atomic<bool> route_stream_active[STATE_PROTOCOL_ROUTE_COUNT] = {};
 StateProtocolRoute command_route = StateProtocolRoute::DirectUart;
 uint32_t command_generation = 0;
 
@@ -130,8 +143,23 @@ struct EventSubscriber {
     bool needs_snapshot = false;
 };
 
-EventSubscriber event_subscribers[2] = {};
-ProtocolOutputCallback event_outputs[2] = {};
+struct BindCaptureState {
+    bool armed = false;
+    uint32_t token = 0;
+};
+
+struct PendingBindEvent {
+    bool valid = false;
+    uint32_t token = 0;
+    uint8_t usage = 0;
+    uint8_t route = 0;
+    char label[BIND_LABEL_MAX_LEN + 1] = {};
+};
+
+EventSubscriber event_subscribers[STATE_PROTOCOL_ROUTE_COUNT] = {};
+ProtocolOutputCallback event_outputs[STATE_PROTOCOL_ROUTE_COUNT] = {};
+BindCaptureState bind_captures[STATE_PROTOCOL_ROUTE_COUNT] = {};
+PendingBindEvent pending_bind_events[STATE_PROTOCOL_ROUTE_COUNT] = {};
 EventRecord event_ring[EVENT_RING_DEPTH] = {};
 size_t event_ring_head = 0;
 size_t event_ring_count = 0;
@@ -181,6 +209,7 @@ HotParameterCacheEntry hot_parameter_cache[HOT_PARAMETER_CACHE_CAPACITY] = {};
 char hot_parameter_cache_game[8] = {};
 portMUX_TYPE profile_reload_mux = portMUX_INITIALIZER_UNLOCKED;
 bool profile_reload_pending = false;
+bool profile_reload_in_progress = false;
 
 void schedule_profile_reload()
 {
@@ -189,14 +218,33 @@ void schedule_profile_reload()
     portEXIT_CRITICAL(&profile_reload_mux);
 }
 
-bool take_profile_reload_request()
+bool begin_profile_reload()
 {
     bool pending = false;
     portENTER_CRITICAL(&profile_reload_mux);
     pending = profile_reload_pending;
-    profile_reload_pending = false;
+    if (pending) {
+        profile_reload_pending = false;
+        profile_reload_in_progress = true;
+    }
     portEXIT_CRITICAL(&profile_reload_mux);
     return pending;
+}
+
+void finish_profile_reload()
+{
+    portENTER_CRITICAL(&profile_reload_mux);
+    profile_reload_in_progress = false;
+    portEXIT_CRITICAL(&profile_reload_mux);
+}
+
+bool profile_reload_blocks_events()
+{
+    bool blocked = false;
+    portENTER_CRITICAL(&profile_reload_mux);
+    blocked = profile_reload_pending || profile_reload_in_progress;
+    portEXIT_CRITICAL(&profile_reload_mux);
+    return blocked;
 }
 
 void protocol_print(const char *format, ...)
@@ -219,7 +267,8 @@ void protocol_print(const char *format, ...)
 }
 
 size_t route_index(StateProtocolRoute route) {
-    return route == StateProtocolRoute::DirectUart ? 1u : 0u;
+    const size_t index = static_cast<size_t>(route);
+    return index < STATE_PROTOCOL_ROUTE_COUNT ? index : 0u;
 }
 
 void encode_event_field(const char *value, char *output, size_t output_size)
@@ -246,8 +295,10 @@ bool command_route_cancelled()
 
 bool any_command_stream_active()
 {
-    return route_stream_active[0].load(std::memory_order_acquire) ||
-        route_stream_active[1].load(std::memory_order_acquire);
+    for (size_t index = 0; index < STATE_PROTOCOL_ROUTE_COUNT; ++index) {
+        if (route_stream_active[index].load(std::memory_order_acquire)) return true;
+    }
+    return false;
 }
 
 const EventRecord *find_event(uint32_t sequence) {
@@ -341,8 +392,9 @@ void append_event_line(const char *line, size_t length)
     ++event_ring_count;
     portEXIT_CRITICAL(&event_mux);
 
-    pump_subscriber(StateProtocolRoute::Rp2040);
-    pump_subscriber(StateProtocolRoute::DirectUart);
+    for (size_t index = 0; index < STATE_PROTOCOL_ROUTE_COUNT; ++index) {
+        pump_subscriber(static_cast<StateProtocolRoute>(index));
+    }
 }
 
 void emit_runtime_event(bool snapshot)
@@ -415,9 +467,25 @@ void emit_parameter_event(const char *key, const char *value)
     encode_event_field(value, value_b64, sizeof(value_b64));
     char line[EVENT_LINE_MAX] = {};
     const int written = snprintf(line, sizeof(line),
-        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=param key_b64=%s value_b64=%s\n",
-        event_boot_id, event_sequence + 1, key_b64, value_b64);
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=param ctx=%u key_b64=%s value_b64=%s\n",
+        event_boot_id, event_sequence + 1, active_game[0] == 'A' ? 1u : 0u,
+        key_b64, value_b64);
     if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
+}
+
+void emit_bind_capture_event(const PendingBindEvent &event)
+{
+    char label_b64[128] = {};
+    encode_event_field(event.label, label_b64, sizeof(label_b64));
+    char line[EVENT_LINE_MAX] = {};
+    const int written = snprintf(line, sizeof(line),
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32
+        " type=%s a=%" PRIu32 " b=%u c=%u d=%s\n",
+        event_boot_id, event_sequence + 1, EVENT_BIND_CAPTURE, event.token, event.usage,
+        event.route, label_b64);
+    if (written > 0 && static_cast<size_t>(written) < sizeof(line)) {
+        append_event_line(line, static_cast<size_t>(written));
+    }
 }
 
 void emit_metadata_event(const char *changed)
@@ -436,9 +504,17 @@ void emit_host_event()
     const HostBridgeStatus status = host_bridge_status();
     char line[EVENT_LINE_MAX] = {};
     const int written = snprintf(line, sizeof(line),
-        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=host ready=%u active=%u addr=%u iface=%u buttons=%u events=%" PRIu32 "\n",
+        // Unsolicited host state is latency-sensitive and consumed by the UI.
+        // Keep high-volume counters in the on-demand H diagnostic response;
+        // streaming that full line delays ACKs and used to exceed the bridge's
+        // all-or-nothing fragment window.
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=host ready=%u active=%u addr=%u iface=%u buttons=%u events=%" PRIu32
+        " kbd_active=%u kbd_addr=%u kbd_iface=%u kbd_reports=%" PRIu32 " kbd_sources=%u reset_reason=%" PRIu32 "\n",
         event_boot_id, event_sequence + 1, status.ready ? 1u : 0u, status.mouse_active ? 1u : 0u,
-        status.address, status.interface_number, status.button_count, status.event_count);
+        status.address, status.interface_number, status.button_count, status.event_count,
+        status.keyboard_active ? 1u : 0u, status.keyboard_address,
+        status.keyboard_interface_number, status.keyboard_report_count,
+        status.keyboard_source_count, status.reset_reason);
     if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
 }
 
@@ -967,6 +1043,7 @@ void reset_upload(bool remove_file)
         remove(path_for_slot(upload_slot));
     }
     upload_state = UploadState::Idle;
+    upload_owner = StateProtocolRoute::Rp2040;
     upload_expected_length = 0;
     upload_expected_crc = 0;
     upload_received = 0;
@@ -982,6 +1059,7 @@ void reset_firmware_upload(bool remove_file)
         remove(firmware_path_for_slot(firmware_upload_slot));
     }
     firmware_upload_state = UploadState::Idle;
+    firmware_upload_owner = StateProtocolRoute::Rp2040;
     firmware_upload_expected_length = 0;
     firmware_upload_expected_crc = 0;
     firmware_upload_received = 0;
@@ -1038,7 +1116,13 @@ void start_upload(char *payload)
     // A desktop HID timeout may happen after W was accepted but before the
     // final E response reached the host. The next save is authoritative and
     // replaces that incomplete transaction instead of getting stuck forever.
-    if (upload_state != UploadState::Idle) reset_upload(true);
+    if (upload_state != UploadState::Idle) {
+        if (upload_owner != current_route) {
+            send_error("BUSY", "archive upload belongs to another route");
+            return;
+        }
+        reset_upload(true);
+    }
     uint32_t length = 0;
     uint32_t crc = 0;
     if (!parse_uint32(payload, length) || !parse_uint32(payload, crc)) {
@@ -1064,13 +1148,15 @@ void start_upload(char *payload)
     upload_expected_length = length;
     upload_expected_crc = crc;
     upload_received = 0;
+    upload_owner = current_route;
     upload_state = UploadState::Receiving;
     protocol_print("PM1 READY %c\n", upload_slot);
 }
 
 void append_upload(char *payload)
 {
-    if (upload_state != UploadState::Receiving || upload_file == nullptr) {
+    if (upload_state != UploadState::Receiving || upload_file == nullptr ||
+        upload_owner != current_route) {
         send_error("STATE", "no upload active");
         return;
     }
@@ -1101,7 +1187,7 @@ void append_upload(char *payload)
 
 void finalize_upload()
 {
-    if (upload_state != UploadState::Receiving) {
+    if (upload_state != UploadState::Receiving || upload_owner != current_route) {
         send_error("STATE", "no upload active");
         return;
     }
@@ -1289,7 +1375,13 @@ void start_firmware_upload(char *payload)
         send_error("STORAGE", "LittleFS unavailable");
         return;
     }
-    if (firmware_upload_state != UploadState::Idle) reset_firmware_upload(true);
+    if (firmware_upload_state != UploadState::Idle) {
+        if (firmware_upload_owner != current_route) {
+            send_error("BUSY", "profile upload belongs to another route");
+            return;
+        }
+        reset_firmware_upload(true);
+    }
     uint32_t length = 0;
     uint32_t crc = 0;
     if (!parse_uint32(payload, length) || !parse_uint32(payload, crc)) {
@@ -1317,13 +1409,15 @@ void start_firmware_upload(char *payload)
     firmware_upload_expected_length = length;
     firmware_upload_expected_crc = crc;
     firmware_upload_received = 0;
+    firmware_upload_owner = current_route;
     firmware_upload_state = UploadState::Receiving;
     protocol_print("PM1 FW_READY %c\n", firmware_upload_slot);
 }
 
 void append_firmware_upload(char *payload)
 {
-    if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr) {
+    if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr ||
+        firmware_upload_owner != current_route) {
         send_error("STATE", "no profile firmware upload active");
         return;
     }
@@ -1351,7 +1445,8 @@ void append_firmware_upload(char *payload)
 
 void finalize_firmware_upload()
 {
-    if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr) {
+    if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr ||
+        firmware_upload_owner != current_route) {
         send_error("STATE", "no profile firmware upload active");
         return;
     }
@@ -1531,6 +1626,19 @@ void flush_pending_hot_parameter_commits()
     }
 }
 
+void apply_hot_parameter_to_runtime(bool neutral, uint8_t neutral_context,
+                                    uint16_t neutral_field, const char *key,
+                                    const char *value)
+{
+    if (active_game_is_apex()) {
+        if (neutral && neutral_context == 1) {
+            apex_runtime_apply_parameter(neutral_field, value);
+        }
+    } else {
+        profile_runtime_apply_parameter(key, value);
+    }
+}
+
 void set_hot_param(char *payload)
 {
     skip_spaces(payload);
@@ -1572,20 +1680,17 @@ void set_hot_param(char *payload)
         return;
     }
     if (hot_parameter_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
-        // A reconnect or a coalesced UI update may repeat the current value.
-        // Acknowledge it without another flash commit or duplicate event.
+        // The persisted value can already match while the volatile runtime
+        // has just been reset (for example after booting directly into the
+        // Apex context). Reapply it to RAM, but avoid another flash commit.
+        apply_hot_parameter_to_runtime(neutral, neutral_context, neutral_field, key, value);
+        state_protocol_mark_runtime_changed();
         protocol_print("PM1 PARAM_OK %s\n", wire_key);
         return;
     }
     hot_parameter_cache_store(active_hot_parameter_game(), key, value);
     schedule_hot_parameter_commit(key, value);
-    if (active_game_is_apex()) {
-        if (neutral && neutral_context == 1) {
-            apex_runtime_apply_parameter(neutral_field, value);
-        }
-    } else {
-        profile_runtime_apply_parameter(key, value);
-    }
+    apply_hot_parameter_to_runtime(neutral, neutral_context, neutral_field, key, value);
     state_protocol_mark_parameter_changed(wire_key, value);
     state_protocol_mark_runtime_changed();
     protocol_print("PM1 PARAM_OK %s\n", wire_key);
@@ -1668,9 +1773,43 @@ void send_hot_params()
 void send_host_status()
 {
     const HostBridgeStatus status = host_bridge_status();
-    protocol_print("USBH STATUS ready=%u active=%u addr=%u iface=%u buttons=%u events=%" PRIu32 " last=%" PRIu32 "\n",
+    protocol_print("USBH STATUS ready=%u active=%u addr=%u iface=%u buttons=%u events=%" PRIu32 " last=%" PRIu32 " kbd_active=%u kbd_addr=%u kbd_iface=%u kbd_reports=%" PRIu32 " kbd_sources=%u"
+                   " kbd_boot_raw=%" PRIu32 " kbd_nkro_raw=%" PRIu32
+                   " kbd_boot_err=%" PRIu32 " kbd_nkro_err=%" PRIu32
+                   " attaches=%" PRIu32 " detaches=%" PRIu32 " open_fail=%" PRIu32 " start_fail=%" PRIu32
+                   " transfer_err=%" PRIu32 " transfer_recover_ok=%" PRIu32 " transfer_recover_fail=%" PRIu32
+                   " mouse_reports=%" PRIu32 " mouse_q_drop=%" PRIu32
+                   " keyboard_q_drop=%" PRIu32 " mouse_q_high=%" PRIu32 " keyboard_q_high=%" PRIu32
+                   " unsupported_reports=%" PRIu32 " unsupported_ifaces=%" PRIu32 " max_age_us=%" PRIu32
+                   " boot_recovery=%u boot_retries=%u boot_recovery_fail=%" PRIu32
+                   " hid_tx_ready=%u hid_link_ready=%u hid_probe_attempts=%" PRIu32
+                   " kbd_led=%u kbd_led_out=%u kbd_led_rx=%" PRIu32 " kbd_led_ok=%" PRIu32 " kbd_led_fail=%" PRIu32
+                   " reset_reason=%" PRIu32 "\n",
                    status.ready ? 1u : 0u, status.mouse_active ? 1u : 0u, status.address,
-                   status.interface_number, status.button_count, status.event_count, status.last_event);
+                   status.interface_number, status.button_count, status.event_count, status.last_event,
+                   status.keyboard_active ? 1u : 0u, status.keyboard_address,
+                   status.keyboard_interface_number, status.keyboard_report_count,
+                   status.keyboard_source_count,
+                   status.bloody_boot_raw_report_count,
+                   status.bloody_nkro_raw_report_count,
+                   status.bloody_boot_transfer_error_count,
+                   status.bloody_nkro_transfer_error_count,
+                   status.device_attach_count, status.device_detach_count, status.open_failure_count,
+                   status.start_failure_count, status.transfer_error_count,
+                   status.transfer_recovery_success_count, status.transfer_recovery_failure_count,
+                   status.mouse_report_count,
+                   status.mouse_queue_drop_count, status.keyboard_queue_drop_count,
+                   status.mouse_queue_high_water, status.keyboard_queue_high_water,
+                   status.unsupported_report_count, status.unsupported_interface_count,
+                   status.maximum_report_age_us, status.startup_recovery_phase,
+                   status.startup_recovery_attempt_count, status.startup_recovery_failure_count,
+                   status.dedicated_hid_tx_to_rp_ready ? 1u : 0u,
+                   status.dedicated_hid_link_ready ? 1u : 0u,
+                   status.dedicated_hid_probe_attempt_count,
+                   status.keyboard_led_state, status.keyboard_led_out_endpoint,
+                   status.keyboard_led_update_count,
+                   status.keyboard_led_apply_count, status.keyboard_led_failure_count,
+                   status.reset_reason);
 }
 
 void send_runtime_status()
@@ -1700,6 +1839,11 @@ bool apply_context_value(const char *key, char *value)
         }
         const char *selected_game = value[0] == '1' ? "APEX" : "RUST";
         if (strcmp(active_game, selected_game) == 0) {
+            // An explicit context selection is also a recovery operation.
+            // Reload the controller-owned values even when the selected
+            // context did not change, so volatile state cannot remain at
+            // defaults after a reset or interrupted restore.
+            schedule_profile_reload();
             protocol_print("PM1 PARAM_OK ctx %s\n", value);
             return true;
         }
@@ -1716,34 +1860,7 @@ bool apply_context_value(const char *key, char *value)
         active_game[sizeof(active_game) - 1] = '\0';
         apex_runtime_reset();
         schedule_profile_reload();
-        state_protocol_mark_metadata_changed("context");
         protocol_print("PM1 PARAM_OK ctx %s\n", value);
-        return true;
-    }
-    if (strcmp(key, "ACTIVE_GAME") == 0) {
-        if (strcmp(value, "RUST") != 0 && strcmp(value, "APEX") != 0) {
-            send_error("ARGUMENT", "ACTIVE_GAME must be RUST or APEX");
-            return false;
-        }
-        if (strcmp(active_game, value) == 0) {
-            protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
-            return true;
-        }
-        if (upload_state != UploadState::Idle || firmware_upload_state != UploadState::Idle) {
-            send_error("BUSY", "cannot switch game during an upload");
-            return false;
-        }
-        state_protocol_flush_runtime_persistence();
-        if (nvs_set_str(preferences, "active_game", value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
-            send_error("WRITE", "cannot store active game");
-            return false;
-        }
-        strncpy(active_game, value, sizeof(active_game) - 1);
-        active_game[sizeof(active_game) - 1] = '\0';
-        apex_runtime_reset();
-        schedule_profile_reload();
-        state_protocol_mark_metadata_changed("game");
-        protocol_print("PM1 PARAM_OK active_game %s\n", active_game);
         return true;
     }
     if (strcmp(key, "INPUT_MODE") == 0) {
@@ -1771,51 +1888,52 @@ bool apply_context_value(const char *key, char *value)
     return false;
 }
 
-void process_set_command(char *payload)
+void arm_bind_capture(char *payload)
 {
     skip_spaces(payload);
-    char *key = payload;
-    while (*payload != '\0' && *payload != ' ' && *payload != '\t') ++payload;
-    if (*payload == '\0') {
-        send_error("ARGUMENT", "SET requires key and value");
+    const size_t route = route_index(current_route);
+    char *end = nullptr;
+    const unsigned long token = strtoul(payload, &end, 10);
+    if (end == payload || *end != '\0' || token == 0 || token > UINT32_MAX) {
+        send_error("ARGUMENT", "ZD requires nonzero token");
         return;
     }
-    *payload++ = '\0';
-    skip_spaces(payload);
-    apply_context_value(key, payload);
+    portENTER_CRITICAL(&event_mux);
+    bind_captures[route].armed = true;
+    bind_captures[route].token = static_cast<uint32_t>(token);
+    pending_bind_events[route] = {};
+    portEXIT_CRITICAL(&event_mux);
+    protocol_print("PM1 ZD %" PRIu32 "\n", static_cast<uint32_t>(token));
 }
 
-void apply_keyboard_event(char *payload)
+void cancel_bind_capture()
 {
-    skip_spaces(payload);
-    char *state = strrchr(payload, ' ');
-    if (state == nullptr) return;
-    *state++ = '\0';
-    skip_spaces(state);
-    skip_spaces(payload);
-    if (*payload == '\0' || (*state != '0' && *state != '1')) return;
-    if (active_game_is_apex()) {
-        char *end = nullptr;
-        const unsigned long bind_id = strtoul(payload, &end, 10);
-        if (end == payload || *end != '\0' || bind_id > UINT16_MAX) return;
-        apex_runtime_on_keyboard_binding(static_cast<uint16_t>(bind_id), *state == '1');
-    } else {
-        profile_runtime_on_keyboard_binding(payload, *state == '1');
-    }
-    state_protocol_mark_runtime_changed();
+    const size_t route = route_index(current_route);
+    portENTER_CRITICAL(&event_mux);
+    bind_captures[route] = {};
+    pending_bind_events[route] = {};
+    portEXIT_CRITICAL(&event_mux);
+    protocol_print("PM1 ZF\n");
 }
 
 void subscribe_events()
 {
+    uint32_t ready_sequence = 0;
+    portENTER_CRITICAL(&event_mux);
     EventSubscriber &subscriber = subscriber_for(current_route);
     subscriber.active = true;
     subscriber.output = event_outputs[route_index(current_route)] != nullptr
         ? event_outputs[route_index(current_route)] : protocol_output;
     subscriber.acknowledged = event_sequence;
     subscriber.in_flight = 0;
-    subscriber.needs_snapshot = false;
-    protocol_print("PM1 EVENTS READY boot=%" PRIu32 " seq=%" PRIu32 "\n", event_boot_id, event_sequence);
-    emit_runtime_event(true);
+    // Event records are formatted and appended only by background_flush_task.
+    // Keeping a single producer makes the sequence embedded in a frame match
+    // the ring record even when a command and a physical HID edge arrive in
+    // the same scheduler tick.
+    subscriber.needs_snapshot = true;
+    ready_sequence = event_sequence;
+    portEXIT_CRITICAL(&event_mux);
+    protocol_print("PM1 EVENTS READY boot=%" PRIu32 " seq=%" PRIu32 "\n", event_boot_id, ready_sequence);
 }
 
 void acknowledge_event(char *payload)
@@ -1840,17 +1958,23 @@ void process_command(char *command)
     if (command[0] == '\0') {
         return;
     }
-    if (strncmp(command, "SUBSCRIBE EVENTS", 16) == 0) {
+    if (strcmp(command, OP_EVENT_SUBSCRIBE) == 0) {
         subscribe_events();
-    } else if (strncmp(command, "UNSUBSCRIBE EVENTS", 18) == 0) {
+    } else if (strcmp(command, OP_EVENT_UNSUBSCRIBE) == 0) {
         EventSubscriber &subscriber = subscriber_for(current_route);
         subscriber.active = false;
         subscriber.output = nullptr;
         subscriber.in_flight = 0;
-    } else if (strncmp(command, "EVENT ACK", 9) == 0) {
-        acknowledge_event(&command[9]);
-    } else if (strncmp(command, "SET ", 4) == 0) {
-        process_set_command(&command[4]);
+    } else if (strncmp(command, OP_EVENT_ACK, 2) == 0 && command[2] == ' ') {
+        acknowledge_event(&command[3]);
+    } else if (strncmp(command, OP_BIND_CAPTURE_START, 2) == 0 && command[2] == ' ') {
+        arm_bind_capture(&command[3]);
+    } else if (strcmp(command, OP_BIND_CAPTURE_CANCEL) == 0) {
+        cancel_bind_capture();
+    } else if (strncmp(command, OP_CONTEXT_SELECT, 2) == 0 && command[2] == ' ') {
+        apply_context_value("CTX", &command[3]);
+    } else if (strncmp(command, OP_INPUT_MODE_SELECT, 2) == 0 && command[2] == ' ') {
+        apply_context_value("INPUT_MODE", &command[3]);
     } else if (command[0] == 'M' || command[0] == 'm') {
         char *value = &command[1];
         skip_spaces(value);
@@ -1868,8 +1992,9 @@ void process_command(char *command)
             return;
         }
         legacy_motion(static_cast<int32_t>(x), static_cast<int32_t>(y));
-    } else if (strncmp(command, "KIN BENCH", 9) == 0) {
-        char *payload = &command[9];
+    } else if (strncmp(command, OP_KINEMATIC_BENCH, 2) == 0 &&
+               (command[2] == '\0' || command[2] == ' ' || command[2] == '\t')) {
+        char *payload = &command[2];
         skip_spaces(payload);
         char *end = nullptr;
         const unsigned long requested = *payload == '\0' ? 512ul : strtoul(payload, &end, 10);
@@ -1913,10 +2038,6 @@ void process_command(char *command)
         finalize_firmware_upload();
     } else if (command[0] == 'S' || command[0] == 's') {
         set_hot_param(&command[1]);
-    } else if (command[0] == 'K' || command[0] == 'k') {
-        // Fire-and-forget keyboard state forwarded by the desktop. No reply
-        // is emitted because this path is intentionally latency-sensitive.
-        apply_keyboard_event(&command[1]);
     } else if (strcmp(command, "L") == 0 || strcmp(command, "l") == 0) {
         send_hot_params();
     } else if (strcmp(command, "Z") == 0 || strcmp(command, "z") == 0) {
@@ -1930,6 +2051,9 @@ void process_command(char *command)
 
 bool state_protocol_init()
 {
+    // Runtime defaults must exist before controller-owned storage is loaded.
+    // Resetting after load discards restored Apex bindings and feature flags.
+    apex_runtime_reset();
     event_boot_id = static_cast<uint32_t>(esp_timer_get_time());
     if (event_boot_id == 0) event_boot_id = 1;
     esp_err_t result = nvs_flash_init();
@@ -2055,6 +2179,7 @@ void state_protocol_set_event_output(StateProtocolRoute route,
 void state_protocol_reset_route(StateProtocolRoute route)
 {
     portENTER_CRITICAL(&event_mux);
+    const size_t route_slot = route_index(route);
     EventSubscriber &subscriber = subscriber_for(route);
     subscriber.active = false;
     subscriber.output = nullptr;
@@ -2062,11 +2187,22 @@ void state_protocol_reset_route(StateProtocolRoute route)
     subscriber.in_flight = 0;
     subscriber.last_sent_ms = 0;
     subscriber.needs_snapshot = false;
+    bind_captures[route_slot] = {};
+    pending_bind_events[route_slot] = {};
     portEXIT_CRITICAL(&event_mux);
+    if (upload_state != UploadState::Idle && upload_owner == route) reset_upload(true);
+    if (firmware_upload_state != UploadState::Idle && firmware_upload_owner == route) {
+        reset_firmware_upload(true);
+    }
 }
 
 void state_protocol_cancel_route(StateProtocolRoute route)
 {
+    portENTER_CRITICAL(&event_mux);
+    const size_t route_slot = route_index(route);
+    bind_captures[route_slot] = {};
+    pending_bind_events[route_slot] = {};
+    portEXIT_CRITICAL(&event_mux);
     route_generations[route_index(route)].fetch_add(1, std::memory_order_acq_rel);
 }
 
@@ -2098,6 +2234,25 @@ void state_protocol_mark_host_changed()
     portEXIT_CRITICAL(&event_mux);
 }
 
+void state_protocol_capture_physical_binding(uint8_t usage, const char *label)
+{
+    if (usage == 0 || label == nullptr || *label == '\0') return;
+    portENTER_CRITICAL(&event_mux);
+    for (size_t route = 0; route < STATE_PROTOCOL_ROUTE_COUNT; ++route) {
+        BindCaptureState &capture = bind_captures[route];
+        if (!capture.armed) continue;
+        PendingBindEvent &pending = pending_bind_events[route];
+        pending.valid = true;
+        pending.token = capture.token;
+        pending.usage = usage;
+        pending.route = static_cast<uint8_t>(route);
+        strncpy(pending.label, label, sizeof(pending.label) - 1);
+        pending.label[sizeof(pending.label) - 1] = '\0';
+        capture = {};
+    }
+    portEXIT_CRITICAL(&event_mux);
+}
+
 void state_protocol_flush_events()
 {
     // A multi-line command (L/G/F or an initial subscription snapshot) owns
@@ -2105,11 +2260,16 @@ void state_protocol_flush_events()
     // event emission here prevents a runtime line from being inserted into a
     // hot-parameter/archive response and shifting every subsequent field.
     if (any_command_stream_active()) return;
+    // Context selection is acknowledged immediately, but the authoritative
+    // runtime/metadata snapshot must not escape until the background worker
+    // has restored the selected controller-owned profile.
+    if (profile_reload_blocks_events()) return;
     bool runtime_dirty = false;
     bool parameter_dirty = false;
     bool metadata_dirty = false;
     bool host_dirty = false;
     bool snapshot_needed = false;
+    PendingBindEvent bind_events[STATE_PROTOCOL_ROUTE_COUNT] = {};
     char key[sizeof(pending_parameter_key)] = {};
     char value[sizeof(pending_parameter_value)] = {};
     char metadata[sizeof(pending_metadata_changed)] = {};
@@ -2127,6 +2287,10 @@ void state_protocol_flush_events()
     if (metadata_dirty) strncpy(metadata, pending_metadata_changed, sizeof(metadata) - 1);
     host_dirty = host_event_dirty;
     host_event_dirty = false;
+    for (size_t route = 0; route < STATE_PROTOCOL_ROUTE_COUNT; ++route) {
+        bind_events[route] = pending_bind_events[route];
+        pending_bind_events[route] = {};
+    }
     for (const auto &subscriber : event_subscribers) {
         snapshot_needed = snapshot_needed || (subscriber.active && subscriber.needs_snapshot);
     }
@@ -2135,17 +2299,27 @@ void state_protocol_flush_events()
     if (parameter_dirty) emit_parameter_event(key, value);
     if (metadata_dirty) emit_metadata_event(metadata);
     if (host_dirty) emit_host_event();
+    for (const auto &bind_event : bind_events) {
+        if (bind_event.valid) emit_bind_capture_event(bind_event);
+    }
     if (runtime_dirty) emit_runtime_event(false);
     if (snapshot_needed) emit_runtime_event(true);
-    pump_subscriber(StateProtocolRoute::Rp2040);
-    pump_subscriber(StateProtocolRoute::DirectUart);
+    for (size_t index = 0; index < STATE_PROTOCOL_ROUTE_COUNT; ++index) {
+        pump_subscriber(static_cast<StateProtocolRoute>(index));
+    }
 }
 
 void state_protocol_process_pending_profile_reload()
 {
-    if (!take_profile_reload_request()) return;
-    if (!load_active_profile_firmware()) {
+    if (!begin_profile_reload()) return;
+    const bool loaded = load_active_profile_firmware();
+    finish_profile_reload();
+    if (!loaded) {
         ESP_LOGE(TAG, "deferred profile reload failed for active game %s", active_game);
+        // Still release clients waiting on the confirmed context.  The event
+        // reason makes the failed restore distinguishable from a valid one.
+        state_protocol_mark_metadata_changed("context_reload_failed");
+        state_protocol_mark_runtime_changed();
     }
 }
 
@@ -2183,5 +2357,4 @@ void state_protocol_process_line(const uint8_t *bytes, size_t length,
     route_stream_active[route_index(route)].store(true, std::memory_order_release);
     process_command(command);
     route_stream_active[route_index(route)].store(false, std::memory_order_release);
-    state_protocol_flush_events();
 }

@@ -1,9 +1,10 @@
 // RP2040 bridge: USB HID mouse plus a private MI_01 Interrupt IN/OUT
 // transport.  The legacy Feature Report callbacks remain available for
 // compatibility, but the desktop client uses the isolated interrupt queues.
-// A PIO UART connects the user's fixed wiring: ESP32 GPIO17 TX -> RP2040 GP0
-// RX, and RP2040 GP1 TX -> ESP32 GPIO18 RX. Mouse reports travel ESP->RP as
-// 0xA5 frames; controller state travels in both directions as 0x5A frames.
+// A PIO UART on GP0/GP1 carries the existing bidirectional 0x5A control link.
+// A dedicated hardware UART1 carries latency-sensitive physical HID input:
+// ESP GPIO16 TX -> GP5 RX, ESP GPIO15 RX <- GP4 TX,
+// ESP GPIO14 RTS -> GP6 CTS, ESP GPIO13 CTS <- GP7 RTS.
 
 #include "tinyusb_api_check.h"
 
@@ -14,6 +15,7 @@
 
 #include "hardware/pio.h"
 #include "hardware/clocks.h"
+#include "hardware/uart.h"
 #include "pico/stdlib.h"
 #include "pico/time.h"
 #include "tusb.h"
@@ -22,6 +24,8 @@
 #include "uart_tx.pio.h"
 
 #include "aux_interfaces.h"
+#include "hid_keyboard_led_protocol.h"
+#include "hid_keyboard_state.h"
 #include "mouse_protocol.h"
 #include "ring_buffer.h"
 #include "usb_descriptors.h"
@@ -44,6 +48,7 @@ enum {
     LINK_TYPE_RESPONSE_ACK = 0x12,
     LINK_TYPE_RESET = 0x13,
     LINK_TYPE_RESET_ACK = 0x14,
+    LINK_TYPE_HID_UART_PROBE_ACK = 0x15,
     LINK_FLAG_START = 1u << 0,
     LINK_FLAG_END = 1u << 1,
     LINK_FRAGMENT_DATA = 17,
@@ -62,7 +67,15 @@ enum {
     HID_RESET_FLAG = 1u << 7,
     MOUSE_FLAG_JOYSTICK = 1u << 3,
     JOYSTICK_IDLE_TIMEOUT_MS = 10,
+    HID_UART_TX_PIN = 4,
+    HID_UART_RX_PIN = 5,
+    HID_UART_CTS_PIN = 6,
+    HID_UART_RTS_PIN = 7,
+    HID_UART_PROBE = 0xD3,
+    HID_UART_PROBE_ACK = 0x3D,
 };
+
+#define HID_UART uart1
 
 typedef struct {
     uint16_t buttons;
@@ -81,9 +94,15 @@ typedef struct {
     uint8_t data[LINK_FRAGMENT_DATA];
 } feature_fragment_t;
 
-static uint8_t input_packet[LINK_MAX_PACKET];
-static uint8_t input_length;
-static uint8_t input_expected_length;
+typedef struct {
+    uint8_t packet[LINK_MAX_PACKET];
+    uint8_t length;
+    uint8_t expected_length;
+    uint32_t last_rx_time_ms;
+} uart_parser_t;
+
+static uart_parser_t control_parser;
+static uart_parser_t hid_parser;
 static mouse_event_t event_queue[EVENT_QUEUE_LENGTH];
 static uint8_t queue_read;
 static uint8_t queue_write;
@@ -111,7 +130,13 @@ static uint16_t delivered_response_signature;
 static bool reset_ack_pending;
 static bool mi01_resync_required;
 static bool mi01_resync_marker_queued;
-static bool keyboard_idle_sent;
+static hid_keyboard_output_state_t keyboard_output_state;
+static uint8_t keyboard_led_pending_mask;
+static bool keyboard_led_update_pending;
+static uint8_t keyboard_led_tx_sequence;
+static uint8_t keyboard_led_tx_packet[PM_HID_KEYBOARD_LED_PACKET_SIZE];
+static uint8_t keyboard_led_tx_length;
+static uint8_t keyboard_led_tx_index;
 
 static pm1_ring_buffer_t mi01_rx_ring;
 static pm1_ring_buffer_t mi01_tx_ring;
@@ -159,15 +184,35 @@ static void pio_uart_init(void)
     pio_sm_set_enabled(link_pio, link_tx_sm, true);
 }
 
-static bool rx_buffer_pop(uint8_t *byte)
+static bool pio_rx_sm_buffer_pop(uint sm, uint8_t *byte)
 {
-    if (pio_sm_is_rx_fifo_empty(link_pio, link_rx_sm)) {
+    if (pio_sm_is_rx_fifo_empty(link_pio, sm)) {
         return false;
     }
     // With right-shift + autopush, the received byte is left-justified in
     // the 32-bit RX FIFO word.
-    *byte = (uint8_t)(pio_sm_get(link_pio, link_rx_sm) >> 24u);
+    *byte = (uint8_t)(pio_sm_get(link_pio, sm) >> 24u);
     return true;
+}
+
+static bool pio_rx_buffer_pop(uint8_t *byte)
+{
+    return pio_rx_sm_buffer_pop(link_rx_sm, byte);
+}
+
+static void hid_uart_init(void)
+{
+    // Select the pin mux first, as recommended by the Pico SDK, so an ESP
+    // that is already running cannot put bytes on an unconnected UART input
+    // between peripheral enable and GPIO routing.
+    gpio_set_function(HID_UART_TX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(HID_UART_RX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(HID_UART_CTS_PIN, GPIO_FUNC_UART);
+    gpio_set_function(HID_UART_RTS_PIN, GPIO_FUNC_UART);
+    uart_init(HID_UART, UART_BAUD);
+    uart_set_format(HID_UART, 8, 1, UART_PARITY_NONE);
+    uart_set_hw_flow(HID_UART, true, true);
+    uart_set_fifo_enabled(HID_UART, true);
 }
 
 static void pio_uart_write_byte(uint8_t byte)
@@ -287,8 +332,7 @@ static void reset_feature_state(void)
     mi01_resync_required = false;
     mi01_resync_marker_queued = false;
     clear_mouse_output_state();
-    bridge_flush_keyboard_reports();
-    keyboard_idle_sent = false;
+    hid_keyboard_output_force_neutral(&keyboard_output_state);
 }
 
 static void send_control_frame(uint8_t type, const uint8_t *payload, size_t payload_length)
@@ -401,7 +445,9 @@ static void process_keyboard_packet(const uint8_t *packet)
         ++malformed_packets;
         return;
     }
-    (void)bridge_queue_keyboard_report(&packet[3]);
+    pm_hid_keyboard_report_t report;
+    memcpy(report.bytes, &packet[3], sizeof(report.bytes));
+    (void)hid_keyboard_output_set(&keyboard_output_state, &report);
 }
 
 static void process_control_packet(const uint8_t *packet, size_t length)
@@ -486,59 +532,117 @@ static void process_control_packet(const uint8_t *packet, size_t length)
     }
 }
 
-static void receive_uart(void)
+static void consume_uart_byte(uart_parser_t *parser, uint8_t value,
+                              bool accept_control, bool accept_hid)
 {
-    static uint32_t last_rx_time_ms = 0;
-    uint8_t value = 0;
-    while (rx_buffer_pop(&value)) {
-        uint32_t now = to_ms_since_boot(get_absolute_time());
-        if (input_length > 0 && (now - last_rx_time_ms) > 10) {
-            input_length = 0;
-            input_expected_length = 0;
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (parser->length > 0 && (now - parser->last_rx_time_ms) > 10) {
+        parser->length = 0;
+        parser->expected_length = 0;
+    }
+    parser->last_rx_time_ms = now;
+
+    if (parser->length == 0) {
+        const bool hid_start = accept_hid &&
+            (value == MOUSE_PACKET_START || value == KEYBOARD_PACKET_START);
+        if (hid_start || (accept_control && value == LINK_PACKET_START)) {
+            parser->packet[parser->length++] = value;
+            parser->expected_length = 0;
         }
-        last_rx_time_ms = now;
-        if (input_length == 0) {
-            if (value == MOUSE_PACKET_START || value == KEYBOARD_PACKET_START || value == LINK_PACKET_START) {
-                input_packet[input_length++] = value;
-                input_expected_length = 0;
+        return;
+    }
+
+    parser->packet[parser->length++] = value;
+    if (parser->length == 2) {
+        if (parser->packet[0] == MOUSE_PACKET_START) {
+            if (parser->packet[1] != MOUSE_PACKET_PAYLOAD_LENGTH) {
+                parser->length = 0;
+                return;
             }
+            parser->expected_length = MOUSE_PACKET_SIZE;
+        } else if (parser->packet[0] == KEYBOARD_PACKET_START) {
+            if (parser->packet[1] != KEYBOARD_PACKET_PAYLOAD_LENGTH) {
+                parser->length = 0;
+                return;
+            }
+            parser->expected_length = KEYBOARD_PACKET_SIZE;
+        } else if (parser->packet[1] == 0 || parser->packet[1] > LINK_MAX_PAYLOAD) {
+            parser->length = 0;
+            return;
+        } else {
+            parser->expected_length = (uint8_t)(5 + parser->packet[1]);
+        }
+    }
+
+    if (parser->expected_length != 0 && parser->length == parser->expected_length) {
+        if (parser->packet[0] == MOUSE_PACKET_START) {
+            process_mouse_packet(parser->packet);
+        } else if (parser->packet[0] == KEYBOARD_PACKET_START) {
+            process_keyboard_packet(parser->packet);
+        } else {
+            process_control_packet(parser->packet, parser->length);
+        }
+        parser->length = 0;
+        parser->expected_length = 0;
+    } else if (parser->length >= sizeof(parser->packet)) {
+        parser->length = 0;
+        parser->expected_length = 0;
+    }
+}
+
+static void receive_control_uart(void)
+{
+    uint8_t value = 0;
+    while (pio_rx_buffer_pop(&value)) {
+        // Legacy A5/B5 input is accepted only to permit flashing RP2040
+        // before ESP32. New ESP firmware emits only 0x5A on GP0/GP1.
+        consume_uart_byte(&control_parser, value, true, true);
+    }
+}
+
+static void receive_hid_uart(void)
+{
+    while (uart_is_readable(HID_UART)) {
+        const uint8_t value = (uint8_t)uart_getc(HID_UART);
+        if (hid_parser.length == 0 && value == HID_UART_PROBE) {
+            const uint8_t received = 1;
+            // Report ESP->RP success over the already proven GP1->GPIO18
+            // control path. This remains observable even if GP4->GPIO15 is
+            // the half of the dedicated UART that is defective.
+            send_control_frame(LINK_TYPE_HID_UART_PROBE_ACK, &received,
+                               sizeof(received));
+            uart_putc_raw(HID_UART, HID_UART_PROBE_ACK);
             continue;
         }
-        input_packet[input_length++] = value;
-        if (input_length == 2) {
-            if (input_packet[0] == MOUSE_PACKET_START) {
-                if (input_packet[1] != MOUSE_PACKET_PAYLOAD_LENGTH) {
-                    input_length = 0;
-                    continue;
-                }
-                input_expected_length = MOUSE_PACKET_SIZE;
-            } else if (input_packet[0] == KEYBOARD_PACKET_START) {
-                if (input_packet[1] != KEYBOARD_PACKET_PAYLOAD_LENGTH) {
-                    input_length = 0;
-                    continue;
-                }
-                input_expected_length = KEYBOARD_PACKET_SIZE;
-            } else if (input_packet[1] == 0 || input_packet[1] > LINK_MAX_PAYLOAD) {
-                input_length = 0;
-                continue;
-            } else {
-                input_expected_length = (uint8_t)(5 + input_packet[1]);
-            }
-        }
-        if (input_expected_length != 0 && input_length == input_expected_length) {
-            if (input_packet[0] == MOUSE_PACKET_START) {
-                process_mouse_packet(input_packet);
-            } else if (input_packet[0] == KEYBOARD_PACKET_START) {
-                process_keyboard_packet(input_packet);
-            } else {
-                process_control_packet(input_packet, input_length);
-            }
-            input_length = 0;
-            input_expected_length = 0;
-        } else if (input_length >= sizeof(input_packet)) {
-            input_length = 0;
-            input_expected_length = 0;
-        }
+        consume_uart_byte(&hid_parser, value, false, true);
+    }
+}
+
+static void queue_keyboard_led_update(uint8_t led_mask)
+{
+    // SET_REPORT can be delivered while the dedicated UART is flow-stopped.
+    // Retain only the newest complete LED state; never block TinyUSB or the
+    // mouse loop waiting for CTS.
+    keyboard_led_pending_mask = led_mask & PM_HID_KEYBOARD_LED_MASK;
+    keyboard_led_update_pending = true;
+}
+
+static void flush_keyboard_led_uart(void)
+{
+    if (keyboard_led_tx_index == keyboard_led_tx_length &&
+        keyboard_led_update_pending) {
+        keyboard_led_tx_length = (uint8_t)pm_hid_keyboard_led_encode(
+            keyboard_led_tx_sequence++, keyboard_led_pending_mask,
+            keyboard_led_tx_packet, sizeof(keyboard_led_tx_packet));
+        keyboard_led_tx_index = 0;
+        keyboard_led_update_pending = false;
+    }
+
+    // uart_is_writable() prevents a broken/missing reverse wire or a
+    // deasserted CTS from ever freezing USB report servicing.
+    while (keyboard_led_tx_index < keyboard_led_tx_length &&
+           uart_is_writable(HID_UART)) {
+        uart_putc_raw(HID_UART, keyboard_led_tx_packet[keyboard_led_tx_index++]);
     }
 }
 
@@ -696,15 +800,11 @@ static void process_mi01_transport(void)
 
 static void flush_optional_hid_output(void)
 {
-    uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD] = {0};
+    pm_hid_keyboard_report_t report;
     if (tud_hid_n_ready(ITF_NUM_KEYBOARD)) {
-        if (bridge_take_keyboard_report(report)) {
-            if (tud_hid_n_report(ITF_NUM_KEYBOARD, 0, report, sizeof(report))) {
-                keyboard_idle_sent = false;
-            }
-        } else if (!keyboard_idle_sent &&
-                   tud_hid_n_report(ITF_NUM_KEYBOARD, 0, report, sizeof(report))) {
-            keyboard_idle_sent = true;
+        if (hid_keyboard_output_take(&keyboard_output_state, &report) &&
+            !tud_hid_n_report(ITF_NUM_KEYBOARD, 0, report.bytes, sizeof(report.bytes))) {
+            hid_keyboard_output_retry(&keyboard_output_state);
         }
     }
 
@@ -720,22 +820,36 @@ int main(void)
 {
     ring_init(&mi01_rx_ring);
     ring_init(&mi01_tx_ring);
+    hid_keyboard_output_init(&keyboard_output_state);
 
     pio_uart_init();
+    hid_uart_init();
 
     const tusb_rhport_init_t usb_config = {
         .role = TUSB_ROLE_DEVICE,
         .speed = TUSB_SPEED_AUTO,
     };
     tusb_init(0, &usb_config);
+    hid_keyboard_output_force_neutral(&keyboard_output_state);
 
     while (true) {
         tud_task();
-        receive_uart();
+        receive_control_uart();
+        receive_hid_uart();
+        flush_keyboard_led_uart();
         flush_hid_output();
         flush_optional_hid_output();
         process_mi01_transport();
     }
+}
+
+void tud_mount_cb(void)
+{
+    hid_keyboard_output_force_neutral(&keyboard_output_state);
+    // Establish the reverse RP->ESP path even if Windows does not emit an
+    // initial keyboard Output report for this composite device. Subsequent
+    // SET_REPORT callbacks replace this neutral value with the actual locks.
+    queue_keyboard_led_update(0);
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
@@ -787,6 +901,12 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            hid_report_type_t report_type, const uint8_t *buffer,
                            uint16_t buffer_size)
 {
+    if (instance == ITF_NUM_KEYBOARD && report_id == 0 &&
+        report_type == HID_REPORT_TYPE_OUTPUT && buffer != NULL &&
+        buffer_size >= 1) {
+        queue_keyboard_led_update(buffer[0]);
+        return;
+    }
     if (instance == ITF_NUM_VENDOR) {
         (void)report_type;
         (void)handle_aux_set_report(instance, report_id, buffer, buffer_size, &mi01_rx_ring);
@@ -809,10 +929,15 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
 
 void tud_umount_cb(void)
 {
+    // If the RP2040 remains powered while its upstream PC disappears, clear
+    // stale lock indicators on the still-powered physical keyboard.
+    queue_keyboard_led_update(0);
     ring_flush(&mi01_rx_ring);
     ring_flush(&mi01_tx_ring);
     reset_feature_state();
-    keyboard_idle_sent = false;
+    // Nothing can be delivered while unmounted. Clear the pending tail;
+    // tud_mount_cb() requests a fresh neutral report after enumeration.
+    hid_keyboard_output_init(&keyboard_output_state);
 }
 
 void tud_suspend_cb(bool remote_wakeup_en)

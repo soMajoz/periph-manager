@@ -1,14 +1,5 @@
-use periph_manager::device_sync::{DeviceSyncController, EdgeState};
 use periph_manager::controller_events::{parse_event_line, ControllerEvent};
 use periph_manager::game_context::ProtocolContext;
-
-#[test]
-fn repeated_key_reports_are_collapsed_to_edges() {
-    let mut state = EdgeState::default();
-    assert_eq!(state.transition(7, true), Some(true));
-    assert_eq!(state.transition(7, true), None);
-    assert_eq!(state.transition(7, false), Some(false));
-}
 
 #[test]
 fn apex_runtime_event_is_controller_owned() {
@@ -27,9 +18,20 @@ fn apex_runtime_event_is_controller_owned() {
 }
 
 #[test]
-fn key_edge_queue_does_not_toggle_local_runtime_state() {
-    let mut sync = DeviceSyncController::new();
-    sync.send_key_edge(7, true);
-    sync.send_key_edge(7, true);
-    assert_eq!(sync.pending_key_edge_count(), 1);
+fn physical_hid_marks_runtime_only_for_visible_state_edges() {
+    let bridge = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/main.cpp",
+    )
+    .unwrap();
+    let apex = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/apex_runtime.cpp",
+    )
+    .unwrap();
+
+    assert!(bridge.contains("rust_runtime_visible_state_changed(before, after)"));
+    assert!(bridge.contains("apex_runtime_has_runtime_change()"));
+    assert!(!bridge.contains(
+        "profile_runtime_on_keyboard_binding(label, pressed);\n    }\n    if (pressed)"
+    ));
+    assert!(apex.contains("Coordinates and stationary-report accounting belong to the 1000 Hz HID"));
 }

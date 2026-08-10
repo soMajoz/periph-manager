@@ -55,7 +55,12 @@ object ProfileFirmwareParser {
         var cursor = 0
         repeat(profileCount) {
             require(cursor + PROFILE_HEADER_BYTES <= payload.size) { "PMFW ended inside profile header" }
-            val profileHeader = ByteBuffer.wrap(payload, cursor, PROFILE_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+            // ByteBuffer absolute offsets are relative to the buffer itself,
+            // not to wrap(array, offset, length). Slice so getShort(4), etc.
+            // address the current profile header instead of profile zero.
+            val profileHeader = ByteBuffer.wrap(payload, cursor, PROFILE_HEADER_BYTES)
+                .slice()
+                .order(ByteOrder.LITTLE_ENDIAN)
             val idLength = payload[cursor].toInt() and 0xFF
             val labelLength = payload[cursor + 1].toInt() and 0xFF
             val semiAuto = payload[cursor + 2].toInt() and 1 != 0

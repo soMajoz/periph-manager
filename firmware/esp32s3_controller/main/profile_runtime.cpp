@@ -342,9 +342,8 @@ bool is_pressed(uint8_t button) {
 bool bind_matches(const char *received, const char *configured) {
     if (received == nullptr || configured == nullptr) return false;
     if (strcasecmp(received, configured) == 0) return true;
-    // Keep keyboard aliases interchangeable across Raw Input backends and
-    // saved profiles.  The desktop normally emits "Left Ctrl", while some
-    // HID stacks report "Left Control" or the compact "LCtrl" spelling.
+    // Keep aliases from older saved profiles interchangeable with canonical
+    // controller-side USB HID labels.
     auto is_left_ctrl = [](const char *value) {
         return strcasecmp(value, "Left Ctrl") == 0 ||
                strcasecmp(value, "Left Control") == 0 ||
@@ -880,7 +879,7 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
             profile.options.burst = parse_bool(value, profile.options.burst);
             // Burst and Gas Compression are alternative fire-control
             // modules in the source macro.  Never leave both active when a
-            // command arrives from an older desktop or a second client.
+            // parameter update arrives from an older client or a second client.
             if (profile.options.burst) profile.options.gas = false;
         } else if (strcmp(field, "gas") == 0 && (profile.capabilities & CAP_GAS_COMPRESSION) != 0) {
             profile.options.gas = parse_bool(value, profile.options.gas);
@@ -899,6 +898,9 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
 
 void profile_runtime_on_keyboard_binding(const char *bind, bool pressed) {
     if (bind == nullptr || *bind == '\0') return;
+    int selected_profile = -1;
+    bool reset_requested = false;
+    portENTER_CRITICAL(&profile_runtime_mux);
     if (bind_matches(bind, settings.crouch_bind)) settings.keyboard_crouch = pressed;
     if (bind_matches(bind, settings.ads_bind)) settings.keyboard_ads = pressed;
     if (bind_matches(bind, settings.cycle_bind)) settings.keyboard_cycle = pressed;
@@ -906,17 +908,21 @@ void profile_runtime_on_keyboard_binding(const char *bind, bool pressed) {
         if (pressed && !settings.keyboard_pause) {
             settings.enabled = !settings.enabled;
             macro_enabled_changed = true;
-            request_sequence_reset();
+            reset_requested = true;
         }
         settings.keyboard_pause = pressed;
     }
     if (pressed) {
         for (size_t index = 0; index < profile_count; ++index) {
             if (profiles[index].activation_bind[0] != '\0' && bind_matches(bind, profiles[index].activation_bind)) {
-                select_profile(static_cast<int>(index));
+                selected_profile = static_cast<int>(index);
+                break;
             }
         }
     }
+    portEXIT_CRITICAL(&profile_runtime_mux);
+    if (selected_profile >= 0) select_profile(selected_profile);
+    if (reset_requested) request_sequence_reset();
 }
 
 void profile_runtime_on_mouse_report(uint8_t buttons, int8_t wheel) {

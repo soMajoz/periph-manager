@@ -130,6 +130,16 @@ impl ConsoleLog {
         *self.repaint_context.lock() = Some(context);
     }
 
+    /// Wake the event-driven UI without creating a diagnostic entry.  The
+    /// controller reader uses this when a state frame arrives so live
+    /// pause/profile/binding edges are not held until the one-second idle
+    /// safety repaint.
+    pub fn request_repaint(&self) {
+        if let Some(context) = self.repaint_context.lock().clone() {
+            context.request_repaint();
+        }
+    }
+
     pub fn push(&self, source: ConsoleSource, kind: ConsoleKind, text: impl Into<String>) -> u64 {
         let mut state = self.state.lock();
         let sequence = state.next_sequence;

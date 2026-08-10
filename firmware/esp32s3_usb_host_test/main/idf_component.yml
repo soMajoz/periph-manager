@@ -1,3 +1,4 @@
 dependencies:
-  idf: ">=5.3,<5.4"
-  espressif/usb_host_hid: "1.0.2"
+  idf: ">=5.5.5,<5.6"
+  espressif/usb_host_hid: "1.2.0"
+  espressif/usb: "1.5.0"

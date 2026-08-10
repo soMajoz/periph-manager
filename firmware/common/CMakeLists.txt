@@ -1,0 +1,143 @@
+cmake_minimum_required(VERSION 3.16)
+
+project(hid_keyboard_state_tests C CXX)
+
+enable_testing()
+
+add_executable(test_hid_keyboard_state
+    hid_keyboard_state.c
+    tests/test_hid_keyboard_state.c
+)
+
+target_include_directories(test_hid_keyboard_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_hid_keyboard_state PRIVATE c_std_11 cxx_std_11)
+if(MSVC)
+    target_compile_options(test_hid_keyboard_state PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_hid_keyboard_state PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME hid_keyboard_state COMMAND test_hid_keyboard_state)
+
+add_executable(test_hid_keyboard_state_cpp
+    hid_keyboard_state.c
+    tests/test_hid_keyboard_state_cpp.cpp
+)
+
+target_include_directories(test_hid_keyboard_state_cpp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_hid_keyboard_state_cpp PRIVATE c_std_11 cxx_std_11)
+if(MSVC)
+    target_compile_options(test_hid_keyboard_state_cpp PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_hid_keyboard_state_cpp PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME hid_keyboard_state_cpp COMMAND test_hid_keyboard_state_cpp)
+
+add_executable(test_hid_lifecycle_state
+    hid_lifecycle_state.c
+    tests/test_hid_lifecycle_state.c
+)
+
+target_include_directories(test_hid_lifecycle_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_hid_lifecycle_state PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_hid_lifecycle_state PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_hid_lifecycle_state PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME hid_lifecycle_state COMMAND test_hid_lifecycle_state)
+
+add_executable(test_usb_startup_recovery_state
+    usb_startup_recovery_state.c
+    tests/test_usb_startup_recovery_state.c
+)
+
+target_include_directories(test_usb_startup_recovery_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_usb_startup_recovery_state PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_usb_startup_recovery_state PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_usb_startup_recovery_state PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME usb_startup_recovery_state COMMAND test_usb_startup_recovery_state)
+
+add_executable(test_hid_keyboard_led_protocol
+    hid_keyboard_led_protocol.c
+    tests/test_hid_keyboard_led_protocol.c
+)
+
+target_include_directories(test_hid_keyboard_led_protocol PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_hid_keyboard_led_protocol PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_hid_keyboard_led_protocol PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_hid_keyboard_led_protocol PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME hid_keyboard_led_protocol COMMAND test_hid_keyboard_led_protocol)
+
+add_executable(test_hid_keyboard_led_mailbox
+    hid_keyboard_led_mailbox.c
+    tests/test_hid_keyboard_led_mailbox.c
+)
+
+target_include_directories(test_hid_keyboard_led_mailbox PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_hid_keyboard_led_mailbox PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_hid_keyboard_led_mailbox PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_hid_keyboard_led_mailbox PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME hid_keyboard_led_mailbox COMMAND test_hid_keyboard_led_mailbox)
+
+add_executable(test_hid_keyboard_report_descriptor
+    hid_keyboard_report_descriptor.c
+    tests/test_hid_keyboard_report_descriptor.c
+)
+
+target_include_directories(test_hid_keyboard_report_descriptor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_hid_keyboard_report_descriptor PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_hid_keyboard_report_descriptor PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_hid_keyboard_report_descriptor PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME hid_keyboard_report_descriptor COMMAND test_hid_keyboard_report_descriptor)
+
+add_executable(test_hid_keyboard_bindings
+    hid_keyboard_bindings.c
+    tests/test_hid_keyboard_bindings.c
+)
+
+target_include_directories(test_hid_keyboard_bindings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_hid_keyboard_bindings PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_hid_keyboard_bindings PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_hid_keyboard_bindings PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME hid_keyboard_bindings COMMAND test_hid_keyboard_bindings)
+
+add_executable(test_apex_runtime
+    ../esp32s3_controller/main/apex_runtime.cpp
+    tests/test_apex_runtime.cpp
+)
+
+target_include_directories(test_apex_runtime PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp32s3_controller/main
+)
+target_compile_features(test_apex_runtime PRIVATE cxx_std_11)
+if(MSVC)
+    target_compile_definitions(test_apex_runtime PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(test_apex_runtime PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_apex_runtime PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME apex_runtime COMMAND test_apex_runtime)

@@ -26,7 +26,6 @@ use std::time::Duration;
 
 use eframe::egui::{self, pos2, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
 use parking_lot::Mutex;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use event_dispatcher::EventDispatcher;
 use controller_events::ControllerEvent;
@@ -109,11 +108,6 @@ fn main() -> Result<(), eframe::Error> {
             device_sync.set_console_log(console_log.clone());
             let profile_status = "Connect the controller to load its PMFW profile package.".to_string();
             let selected_profile = saved_control.selected_weapon.clone().unwrap_or_default();
-            EventDispatcher::synchronize_profile_bindings(
-                saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
-            );
-            EventDispatcher::synchronize_runtime_controls(&saved_control.control);
-            EventDispatcher::set_protocol_context(ProtocolContext::Primary);
             Ok(Box::new(TelebotDashboard {
                 state,
                 bus,
@@ -734,7 +728,6 @@ impl TelebotDashboard {
         if !changed.is_empty() {
             settings.sanitize();
             self.apex_settings = settings;
-            self.synchronize_apex_bindings();
             for (field_id, value) in changed {
                 self.request_apex_parameter(field_id, value);
             }
@@ -1506,21 +1499,19 @@ impl TelebotDashboard {
 
     fn handle_bind_capture(&mut self, ctx: &egui::Context) {
         let Some(target) = self.binding_capture.clone() else { return; };
-        let captured = EventDispatcher::take_captured_bind().or_else(|| capture_egui_keyboard_bind(ctx));
+        if let Some(error) = EventDispatcher::take_capture_error() {
+            self.binding_capture = None;
+            self.binding_message = format!("Binding capture failed: {error}");
+            ctx.request_repaint();
+            return;
+        }
+        let captured = EventDispatcher::take_captured_bind();
         let Some(bind) = captured else { return; };
         self.binding_capture = None;
         ctx.request_repaint();
-        let bind = if matches!(bind.as_str(), "__clear__" | "__cancel__") {
-            "Unbound".to_string()
-        } else {
-            bind
-        };
         match target {
             BindCaptureTarget::Profile(weapon) => match self.saved_control.assign_bind(&weapon, &bind) {
                 Ok(()) => {
-                    EventDispatcher::synchronize_profile_bindings(
-                        self.saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
-                    );
                     self.persist_hot_control_state();
                     self.binding_message = format!("{weapon}: {bind}");
                 }
@@ -1563,7 +1554,6 @@ impl TelebotDashboard {
                 if let Some(target) = target {
                     *target = bind.clone();
                     self.apex_settings.sanitize();
-                    self.synchronize_apex_bindings();
                     self.request_apex_parameter(field_id, bind.clone());
                     self.binding_message = format!("{field_id}: {bind}");
                 }
@@ -1756,7 +1746,6 @@ impl TelebotDashboard {
             self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
             let profile = self.selected_profile.clone();
             self.saved_control.sanitize();
-            self.synchronize_control_runtime();
             let context = if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
             for field in changed_fields {
                 if let Some((key, value)) = hot_parameter_for_weapon_field(&self.saved_control, &profile, field) {
@@ -1817,9 +1806,26 @@ impl TelebotDashboard {
     }
 
     fn start_bind_capture(&mut self, target: BindCaptureTarget) {
-        self.binding_capture = Some(target);
-        self.binding_message.clear();
-        EventDispatcher::begin_bind_capture();
+        if self.binding_capture.as_ref() == Some(&target) {
+            self.binding_capture = None;
+            self.binding_message = "Binding capture cancelled.".to_string();
+            EventDispatcher::cancel_bind_capture();
+            return;
+        }
+        if !self.connected {
+            self.binding_message = "Connect the controller before assigning a physical binding.".to_string();
+            return;
+        }
+        match EventDispatcher::begin_bind_capture() {
+            Ok(_) => {
+                self.binding_capture = Some(target);
+                self.binding_message = "Press a key on the keyboard connected to the controller hub.".to_string();
+            }
+            Err(error) => {
+                self.binding_capture = None;
+                self.binding_message = format!("Binding capture failed: {error}");
+            }
+        }
     }
 
     fn select_profile(&mut self, weapon: &str) {
@@ -1848,13 +1854,11 @@ impl TelebotDashboard {
 
     fn persist_control_state(&mut self) {
         self.saved_control.sanitize();
-        self.synchronize_control_runtime();
         self.device_sync.mark_archive_changed(self.connected);
     }
 
     fn persist_hot_control_state(&mut self) {
         self.saved_control.sanitize();
-        self.synchronize_control_runtime();
         for (key, value) in hot_parameters_for_control_state(&self.saved_control) {
             self.device_sync.queue_hot_parameter_for_key(
                 if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
@@ -1875,30 +1879,6 @@ impl TelebotDashboard {
         );
     }
 
-    fn synchronize_apex_bindings(&self) {
-        let mut bindings = BTreeMap::new();
-        for (bind, id) in [
-            (self.apex_settings.caps_bind.clone(), 3),
-            (self.apex_settings.scroll_bind.clone(), 4),
-            (self.apex_settings.shift_bind.clone(), 5),
-            (self.apex_settings.e_bind.clone(), 6),
-            (self.apex_settings.space_bind.clone(), 7),
-            (self.apex_settings.w_bind.clone(), 8),
-        ] {
-            if bind != "Unbound" {
-                bindings.insert(bind, id);
-            }
-        }
-        EventDispatcher::synchronize_apex_bindings(bindings);
-    }
-
-    fn synchronize_control_runtime(&mut self) {
-        EventDispatcher::synchronize_profile_bindings(
-            self.saved_control.weapons.iter().map(|(profile, settings)| (profile.clone(), settings.activation_bind.clone())).collect(),
-        );
-        EventDispatcher::synchronize_runtime_controls(&self.saved_control.control);
-    }
-
     fn install_profile_engine(&mut self, engine: ProfileEngine) {
         let available = engine.profile_ids();
         self.profile_engine = engine;
@@ -1906,7 +1886,6 @@ impl TelebotDashboard {
             self.selected_profile = available.first().cloned().unwrap_or_default();
             self.saved_control.selected_weapon = (!self.selected_profile.is_empty()).then(|| self.selected_profile.clone());
         }
-        self.synchronize_control_runtime();
     }
 
     fn mark_device_changed(&mut self) {
@@ -1915,6 +1894,9 @@ impl TelebotDashboard {
 
     fn request_disconnect(&mut self) {
         if self.connected {
+            if self.binding_capture.take().is_some() {
+                EventDispatcher::cancel_bind_capture();
+            }
             self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, "disconnect requested");
             // Signal cancellation without taking the bus mutex.  A profile
             // activation/runtime poll may currently own it; waiting for that
@@ -2100,7 +2082,6 @@ impl TelebotDashboard {
             Ok((ContextRequest::Game(game), payload)) => {
                 self.active_game = game;
                 let context = if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
-                EventDispatcher::set_protocol_context(context);
                 self.hot_context_cache[context.wire_id() as usize] = Some(payload.hot_parameters.clone());
                 self.device_sync.seed_hot_parameters(&payload.hot_parameters);
                 if game == GameId::Apex {
@@ -2110,7 +2091,6 @@ impl TelebotDashboard {
                     for (key, value) in payload.hot_parameters {
                         self.apply_controller_parameter(&key, &value);
                     }
-                    self.synchronize_apex_bindings();
                     self.profile_status = "APEX action context selected; Rust PMFW is inactive.".to_string();
                 } else {
                     let bytes = rust_context_firmware_or_bundled(payload.firmware);
@@ -2178,7 +2158,6 @@ impl TelebotDashboard {
                 DeviceSyncResult::ContextReady { game, hot_parameters } => {
                     self.active_game = game;
                     let context = if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
-                    EventDispatcher::set_protocol_context(context);
                     self.hot_context_cache[context.wire_id() as usize] = Some(hot_parameters.clone());
                     if game == GameId::Apex {
                         self.profile_engine = ProfileEngine::new();
@@ -2187,7 +2166,6 @@ impl TelebotDashboard {
                         for (key, value) in hot_parameters {
                             self.apply_controller_parameter(&key, &value);
                         }
-                        self.synchronize_apex_bindings();
                         self.profile_status = "Apex action context restored from controller.".to_string();
                     }
                 }
@@ -2300,9 +2278,9 @@ impl TelebotDashboard {
         self.selected_pack = None;
         self.pending_pack_delete = None;
         self.pending_preset_delete = None;
+        EventDispatcher::cancel_bind_capture();
         self.binding_capture = None;
         self.profile_drag = None;
-        self.synchronize_control_runtime();
         self.binding_message = "Controller state restored".to_string();
     }
 
@@ -2446,13 +2424,13 @@ fn render_bind_button(
         ui.painter().text(
             egui::pos2(response.rect.right() - 8.0, response.rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            "ESC",
+            "HUB",
             FontId::proportional(8.5),
             ACCENT_BRIGHT,
         );
     }
 
-    response.on_hover_text("Click, then press any keyboard or mouse button")
+    response.on_hover_text("Click, then press a key on the keyboard connected to the controller hub. Click again to cancel.")
 }
 
 fn sync_modal_title(progress: &SyncProgress) -> &'static str {
@@ -2676,77 +2654,6 @@ fn profile_tile_content_height() -> f32 {
         + PROFILE_BIND_HEIGHT
 }
 
-fn egui_key_bind(key: egui::Key) -> Option<&'static str> {
-    Some(if key == egui::Key::Escape { "__clear__" } else { key.name() })
-}
-
-fn egui_key_requires_native_identity(key: egui::Key) -> bool {
-    matches!(
-        key,
-        egui::Key::Num0
-            | egui::Key::Num1
-            | egui::Key::Num2
-            | egui::Key::Num3
-            | egui::Key::Num4
-            | egui::Key::Num5
-            | egui::Key::Num6
-            | egui::Key::Num7
-            | egui::Key::Num8
-            | egui::Key::Num9
-    )
-}
-
-fn capture_egui_keyboard_bind(ctx: &egui::Context) -> Option<String> {
-    let key_event = ctx.input(|input| {
-        input.events.iter().find_map(|event| match event {
-            egui::Event::Key { key, pressed: true, .. } if !egui_key_requires_native_identity(*key) => {
-                egui_key_bind(*key).map(str::to_string)
-            }
-            egui::Event::Key { key, pressed: true, .. } => {
-                numpad_bind_from_pressed_virtual_key(*key, is_virtual_key_pressed)
-            }
-            _ => None,
-        })
-    });
-    key_event.or_else(|| {
-        ctx.input(|input| {
-            if input.modifiers.ctrl {
-                Some("Left Ctrl".to_string())
-            } else if input.modifiers.shift {
-                Some("Left Shift".to_string())
-            } else if input.modifiers.alt {
-                Some("Left Alt".to_string())
-            } else {
-                None
-            }
-        })
-    })
-}
-
-fn numpad_bind_from_pressed_virtual_key(
-    key: egui::Key,
-    is_virtual_key_pressed: impl Fn(u32) -> bool,
-) -> Option<String> {
-    let virtual_key = match key {
-        egui::Key::Num0 => 0x60,
-        egui::Key::Num1 => 0x61,
-        egui::Key::Num2 => 0x62,
-        egui::Key::Num3 => 0x63,
-        egui::Key::Num4 => 0x64,
-        egui::Key::Num5 => 0x65,
-        egui::Key::Num6 => 0x66,
-        egui::Key::Num7 => 0x67,
-        egui::Key::Num8 => 0x68,
-        egui::Key::Num9 => 0x69,
-        _ => return None,
-    };
-    is_virtual_key_pressed(virtual_key).then(|| format!("NumPad {}", virtual_key - 0x60))
-}
-
-fn is_virtual_key_pressed(virtual_key: u32) -> bool {
-    unsafe { GetAsyncKeyState(virtual_key as i32) < 0 }
-}
-
 fn profile_grid_slot_rect(grid_rect: egui::Rect, tile_width: f32, index: usize) -> egui::Rect {
     let column = index % PROFILE_GRID_COLUMNS;
     let row = index / PROFILE_GRID_COLUMNS;
@@ -2778,8 +2685,7 @@ fn profile_grid_insertion_index(
 #[cfg(test)]
 mod profile_grid_tests {
     use super::{
-        capture_egui_keyboard_bind, egui_key_bind, numpad_bind_from_pressed_virtual_key, profile_bind_width,
-        profile_tile_content_height, profile_tile_layout,
+        profile_bind_width, profile_tile_content_height, profile_tile_layout,
         preview_profile_order, render_bind_button, render_profile_clear_bind_button, setup_custom_styles,
         footer_label_position, footer_layout_height, sync_modal_detail, sync_modal_title, PROFILE_BIND_HEIGHT,
         PROFILE_TILE_HEIGHT,
@@ -2864,59 +2770,6 @@ mod profile_grid_tests {
     }
 
     #[test]
-    fn egui_keyboard_fallback_keeps_modifier_and_regular_key_bindings() {
-        assert_eq!(egui_key_bind(egui::Key::A), Some("A"));
-        assert_eq!(egui_key_bind(egui::Key::ArrowLeft), Some("Left"));
-        assert_eq!(egui_key_bind(egui::Key::Escape), Some("__clear__"));
-    }
-
-    #[test]
-    fn egui_keyboard_fallback_reads_the_first_pressed_key_event() {
-        let ctx = egui::Context::default();
-        let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::Key {
-            key: egui::Key::F5,
-            physical_key: Some(egui::Key::F5),
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        ctx.begin_frame(input);
-
-        assert_eq!(capture_egui_keyboard_bind(&ctx), Some("F5".to_string()));
-        let _ = ctx.end_frame();
-    }
-
-    #[test]
-    fn egui_keyboard_fallback_waits_for_the_native_numpad_identity() {
-        let ctx = egui::Context::default();
-        let mut input = egui::RawInput::default();
-        input.events.push(egui::Event::Key {
-            key: egui::Key::Num1,
-            physical_key: Some(egui::Key::Num1),
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        ctx.begin_frame(input);
-
-        assert_eq!(capture_egui_keyboard_bind(&ctx), None);
-        let _ = ctx.end_frame();
-    }
-
-    #[test]
-    fn numpad_fallback_keeps_the_numpad_identity() {
-        assert_eq!(
-            numpad_bind_from_pressed_virtual_key(egui::Key::Num1, |virtual_key| virtual_key == 0x61),
-            Some("NumPad 1".to_string()),
-        );
-        assert_eq!(
-            numpad_bind_from_pressed_virtual_key(egui::Key::Num1, |_| false),
-            None,
-        );
-    }
-
-    #[test]
     fn footer_label_uses_the_exact_center_of_the_empty_footer_area() {
         let footer_rect = egui::Rect::from_min_size(egui::pos2(12.0, 720.0), egui::vec2(700.0, 24.0));
 
@@ -2943,10 +2796,7 @@ impl TelebotDashboard {
                     self.input_mode = mode;
                 }
                 if previous_game != self.active_game {
-                    EventDispatcher::set_protocol_context(if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary });
-                    if self.active_game == GameId::Apex {
-                        self.synchronize_apex_bindings();
-                    }
+                    self.profile_status = "Controller context changed.".to_string();
                 }
                 self.apply_runtime_status(ControllerRuntimeStatus {
                     game: runtime.game,
@@ -2969,8 +2819,6 @@ impl TelebotDashboard {
             ControllerEvent::ApexRuntime(runtime) => {
                 if self.active_game != GameId::Apex {
                     self.active_game = GameId::Apex;
-                    EventDispatcher::set_protocol_context(ProtocolContext::Secondary);
-                    self.synchronize_apex_bindings();
                 }
                 if let Some(mode) = runtime.input_mode {
                     self.input_mode = mode;
@@ -3003,6 +2851,9 @@ impl TelebotDashboard {
                     format!("device host state: ready={} active={} addr={} iface={}",
                         host.ready, host.mouse_active, host.address, host.interface_number));
             }
+            ControllerEvent::BindCapture(capture) => {
+                EventDispatcher::accept_bind_capture(capture.token, capture.label);
+            }
             ControllerEvent::Metadata { changed, game, input_mode, .. } => {
                 let previous_game = self.active_game;
                 if let Some(game) = game {
@@ -3012,10 +2863,7 @@ impl TelebotDashboard {
                     self.input_mode = mode;
                 }
                 if previous_game != self.active_game {
-                    EventDispatcher::set_protocol_context(if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary });
-                    if self.active_game == GameId::Apex {
-                        self.synchronize_apex_bindings();
-                    }
+                    self.profile_status = "Controller context changed.".to_string();
                 }
                 self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
                     format!("device metadata changed: {changed}"));
@@ -3067,8 +2915,7 @@ impl TelebotDashboard {
             }
             if changed {
                 self.apex_settings.sanitize();
-                self.synchronize_apex_bindings();
-                self.profile_status = "Apex parameter synchronized.".to_string();
+            self.profile_status = "Apex parameter synchronized.".to_string();
             }
             return;
         }
@@ -3156,7 +3003,6 @@ impl TelebotDashboard {
         };
         if changed {
             self.saved_control.sanitize();
-            self.synchronize_control_runtime();
             self.profile_status = "Controller parameter synchronized.".to_string();
         }
     }

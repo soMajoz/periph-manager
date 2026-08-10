@@ -2,7 +2,7 @@
 /// Scans for traces of unauthorized software without modifying anything.
 /// All findings are collected and returned as a structured report.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +25,7 @@ pub static WORD_BOUNDARY_TERMS: &[&str] = &[
     "inject",  // bare "inject" at boundary; "injection" handled separately
     "mpgh",    // ".tmpGHEbwJ" temp folder names
     "bhop", "wpe", "ida", "cfg", "hook",
+    "dma", "pico", "rp2040", "ch340", "ft232", "cp2102", "atmega", "avr", "stm32", "vjoy", "xmbc", "c2p",
 ];
 
 /// Specific enough terms — matched as plain substrings anywhere.
@@ -38,10 +39,16 @@ pub static SUBSTRING_TERMS: &[&str] = &[
     "injector", "injection", "dll inject",
     "cheat engine", "cheatengine", "x64dbg", "ollydbg",
     "bypass",
+    // Hardware Cheat Boards, DMA & Emulators
+    "kmbox", "kmbox b+", "kmbox net", "kmbox pro", "makercore",
+    "dma card", "pcileech", "screamer dma", "captaindma", "lambdaconcept", "leechcore",
+    "enigma dma", "clutchdma", "cyberdma", "starlight dma", "raptor dma", "dspair dma", "dkm dma", "ranger dma", "squirrel dma",
+    "cronus zen", "cronusmax", "titan two", "titan one", "strike pack", "xim matrix", "xim apex", "xim nexus", "reasnow s1", "beloader",
+    "host shield", "usb host shield", "hid spoof", "spoofed hid", "hidhide", "interception", "arduino leonardo", "atmega32u4", "esp32-s2", "esp32-s3",
     // Peripheral & Macro tools
     "bloody", "a4tech", "logitech macro", "lgs script", "ghub macro",
-    "xim apex", "mouse mover", "interception", "rewasd", "hidhide", "cronus", "titan two",
-    "oscar macro", "bloody7", "bloody6", "a4tech macro",
+    "mouse mover", "rewasd", "oscar macro", "bloody7", "bloody6", "a4tech macro",
+    "x-mouse button control", "xmouse", "joystick gremlin", "ds4windows", "inputmapper", "joytokey",
     // Loaders, Spooky Drivers & Reverse Engineering tools
     "kdmapper", "drvmap", "capcom.sys", "physmem", "hwid spoof", "hwid spoofer", "spoofer",
     "manual map", "manualmap", "process hacker", "processhacker", "systeminformer",
@@ -51,15 +58,14 @@ pub static SUBSTRING_TERMS: &[&str] = &[
     "elitepvpers", "leaguecheats", "skycheats", "vmprotect", "themida",
     // Russian equivalents & Game terms
     "макрос", "макросы", "чит", "читы", "взлом",
-    "инжектор", "скрипт", "аимбот", "валлхак", "обход",
+    "инжектор", "скрипт", "скрипты", "аимбот", "валлхак", "обход",
     "приватный софт", "приват софт", "спуфер", "без отдачи", "антиотдача",
     "автострельба", "автошот", "триггербот", "радархак", "skinchanger",
+    "прошивка dma", "прошивка кмбокс", "кровавая мышь",
     // Own project traces
     "sakurabot", "periph_manager", "recoil_bot", "telebot_data",
-    // Hardware exploit
-    "host shield", "hid spoof",
-    "hacked",
-    "leonardo",
+    // Hardware exploit & Market
+    "hacked", "leonardo", "oplata.info", "digiseller", "plati.market", "plati.ru",
 ];
 
 /// Blacklisted file extensions — strong forensic indicators of macro setups, cheat loaders, or memory dump tables.
@@ -74,14 +80,18 @@ pub static BLACKLISTED_EXTENSIONS: &[(&str, &str)] = &[
     ("c2p", "Peripheral / Macro Custom Profile File"),
     ("lua", "LUA Script (Common in peripheral macro automation)"),
     ("sys", "Kernel Driver (Checked in user/temp folders as bypass driver)"),
+    ("ghub", "Logitech G-HUB Macro Profile"),
+    ("xmbc", "X-Mouse Button Control Profile"),
+    ("kmbox", "KmBox Hardware Device Configuration File"),
 ];
 
 /// Blacklisted folder names and path keywords — actively flagged by intrusive anti-cheats (EAC, BE, Vanguard).
 pub static BLACKLISTED_FOLDERS: &[&str] = &[
     "bloody", "a4tech", "oscar", "bloody7", "bloody6",
+    "kmbox", "cronus", "cronusmax", "xim", "dma", "pcileech", "captaindma", "screamer",
     "logitech gaming software", "ghub macro", "razer synapse",
     "interception", "hid-hide", "hidhide", "vjoy", "key-mapper", "rewasd",
-    "xim", "cronus", "cronusmax", "titan two", "usb host shield",
+    "titan two", "usb host shield",
     "unknowncheats", "cheat engine", "cheatengine", "kdmapper", "drvmap",
     "aimbot", "wallhack", "x64dbg", "ollydbg", "process hacker", "systeminformer",
     "cheat", "cheating", "hacks", "macro", "macros", "norecoil", "no-recoil", "no recoil",
@@ -107,6 +117,8 @@ pub static DOMAIN_WHITELIST: &[&str] = &[
     "signin/oauth",
     "code_challenge=",
     "/auth/callback?",
+    "i-trailer.ru",       // Ad network banner domain containing "avr.i-trailer.ru"
+    "avr.i-trailer.ru",
 ];
 
 /// Source file or path fragments — known false-positive producers.
@@ -118,6 +130,11 @@ pub static SOURCE_WHITELIST: &[&str] = &[
     "capturecor",       // NVIDIA CaptureCore.log — "lua" in "evaluates to true"
     "dd_setup",
     ".tmpgh",           // Random temp folder names matching "mpgh"
+    "dependencyinjection", // .NET C# DependencyInjection framework
+    "dependency_injection",
+    "arduino15\\packages\\arduino\\hardware\\avr", // Standard Arduino IDE official AVR core package
+    "site-packages\\pico",                         // Standard Python Pico framework
+    "pico-sdk",                                    // Official Raspberry Pi Pico C SDK
 ];
 
 // ─── FINDING STRUCTURE ───────────────────────────────────────────────────────
@@ -167,7 +184,7 @@ impl AuditReport {
 
     pub fn add_finding(&mut self, category: &str, source: &str, detail: &str, matched_term: &str) {
         let severity = classify_severity(matched_term);
-        let (mut suppressed, mut suppress_reason) = check_whitelist(category, source, detail);
+        let (mut suppressed, mut suppress_reason) = check_whitelist(category, source, detail, matched_term);
         
         let (score, score_reason) = calculate_score(category, source, detail, matched_term, &severity, suppressed);
         
@@ -233,24 +250,34 @@ fn calculate_score(
     let mut score: i32;
     let mut reasons = Vec::new();
 
-    // 1. Category base score (C-factor)
-    let auto_clean_cats = [
-        "Browser History", "Browser Autofill", "Prefetch", 
-        "Registry — UserAssist", "Registry — MUICache", 
-        "Recent Files (LNK)", "Jump Lists", "Windows Timeline"
-    ];
-    let is_safe_cat = auto_clean_cats.iter().any(|&c| category.contains(c));
-    if is_safe_cat {
-        score = 85;
-        reasons.push("Base 85 (safe history/cache category)");
-    } else {
-        score = 45;
-        reasons.push("Base 45 (general logs/temp/fs)");
-    }
-
-    let t_lc = term.to_lowercase();
     let s_lc = source.to_lowercase();
     let d_lc = detail.to_lowercase();
+    let t_lc = term.to_lowercase();
+
+    // 1. Category base score (C-factor)
+    let auto_clean_cats = [
+        "Browser History", "Browser Autofill", "Browser Downloads", "Prefetch",
+        "Registry — UserAssist", "Registry — MUICache", "Registry — AppCompatFlags", "Registry — Startup",
+        "Recent Files (LNK)", "Jump Lists", "Windows Timeline",
+        "DNS Cache", "Recycle Bin forensics", "USB device history",
+        "Installed programs", "Game Files", "Video Recordings", "System Tray Icons", "Social apps"
+    ];
+    let is_safe_cat = auto_clean_cats.iter().any(|&c| category.contains(c));
+    let is_process_cat = category.contains("Running processes") || category.contains("Scheduled Tasks");
+
+    let is_desktop_dl = s_lc.contains("desktop") || s_lc.contains("downloads");
+    let is_temp_appdata = s_lc.contains("appdata") || s_lc.contains("temp");
+
+    if is_safe_cat || is_process_cat {
+        score = 85;
+        reasons.push("Base 85 (High confidence category: cache/history/process/registry)");
+    } else if is_desktop_dl && !is_temp_appdata {
+        score = 85;
+        reasons.push("Base 85 (Explicit file on Desktop or Downloads)");
+    } else {
+        score = 45;
+        reasons.push("Base 45 (General logs/temp/filesystem noise)");
+    }
 
     if t_lc.starts_with('.') || d_lc.contains("blacklisted extension") || d_lc.contains("blacklisted folder") {
         score = score.max(85);
@@ -264,7 +291,7 @@ fn calculate_score(
         "bloody", "a4tech", "xim apex", "interception", "hid spoof", "sakurabot", "periph_manager", 
         "recoil_bot", "макрос", "макросы", "чит", "читы", "взлом", "инжектор", "аимбот", "валлхак",
         "kdmapper", "drvmap", "hwid", "spoofer", "amc", "brm", "ct file", "oscar", "rewasd", "hidhide",
-        "process hacker", "systeminformer", "спуфер", "антиотдача", "автошот"
+        "process hacker", "systeminformer", "спуфер", "антиотдача", "автошот", "cheat", "cheats", "macro", "macros", "loader"
     ];
     let ambiguous = ["script", "scripts", "inject", "bypass", "hack", "hacks", "lua", "esp", "bhop", "wpe", "cfg", "hook"];
 
@@ -272,9 +299,12 @@ fn calculate_score(
         score += 30;
         reasons.push("+30 (unambiguous target keyword)");
     } else if ambiguous.contains(&t_lc.as_str()) {
-        if !is_safe_cat {
+        if score == 45 {
             score -= 20;
             reasons.push("-20 (ambiguous term in general log/temp)");
+        } else {
+            score -= 10;
+            reasons.push("-10 (ambiguous term in history/cache/desktop)");
         }
     } else {
         score += 15;
@@ -283,7 +313,7 @@ fn calculate_score(
 
     // 3. Context noise reducers & false positive detection (never applied to browser history / safe cache)
     let js_artifacts = [".tmp.js", ".mjs", "object.create", "object.defineproperty", "prototype.hasown", "var e="];
-    if !is_safe_cat && js_artifacts.iter().any(|&p| s_lc.contains(p) || d_lc.contains(p)) {
+    if score < 85 && js_artifacts.iter().any(|&p| s_lc.contains(p) || d_lc.contains(p)) {
         score -= 60;
         reasons.push("-60 (JavaScript/Electron bundle noise)");
     }
@@ -292,7 +322,7 @@ fn calculate_score(
         "nglclient", "forcesubmitbypass", "applocker", 
         "microsoft-windows-applocker", "codeium", "unleash"
     ];
-    if !is_safe_cat && benign_logs.iter().any(|&p| s_lc.contains(p) || d_lc.contains(p)) {
+    if score < 85 && benign_logs.iter().any(|&p| s_lc.contains(p) || d_lc.contains(p)) {
         score -= 60;
         reasons.push("-60 (known vendor/system benign log)");
     }
@@ -302,9 +332,59 @@ fn calculate_score(
         if t_lc.contains("periph_manager") || t_lc.contains("sakura") {
             score += 40;
             reasons.push("+40 (own project execution/crash trace)");
-        } else if !is_safe_cat && (s_lc.ends_with(".exe") || s_lc.ends_with(".dll")) {
+        } else if !is_safe_cat {
             score += 20;
             reasons.push("+20 (binary executable file)");
+        }
+    }
+
+    // 5. Game Context Enhancer (Attention Focus)
+    let weapons = [
+        // Rust
+        "ak47", "ak-47", "m249", "mp5", "tommy", "thompson", "lr300", "lr-300", "beryl", "custom smg", "python", "semi auto", "sar", "m39", "hmlg",
+        // Apex Legends
+        "r301", "r-301", "flatline", "r99", "r-99", "spitfire", "volt", "car smg", "nemesis", "havoc", "devotion", "hemlok",
+        // CS:GO / CS2 & Valorant
+        "m4a1", "m4a4", "vandal", "phantom", "spectre", "odin", "ares", "stinger",
+        // PUBG & Tarkov & R6S
+        "m416", "brena", "vector", "val", "vss", "ash", "jager", "smg-11", "recoil", "spray", "pattern", "holo", "8x", "4x", "16x"
+    ];
+    let games = [
+        "rust", "apex", "csgo", "cs2", "counterstrike", "valorant", "pubg", "tarkov", "escapefromtarkov",
+        "r6s", "rainbowsix", "siege", "fortnite", "cod", "warzone", "modernwarfare", "overwatch", "paladins"
+    ];
+
+    let check_loose = |text: &str, term: &str| -> bool {
+        let mut start = 0;
+        while let Some(rel) = text[start..].find(term) {
+            let abs = start + rel;
+            let before = if abs == 0 { ' ' } else { text[..abs].chars().next_back().unwrap_or(' ') };
+            let after = text[abs + term.len()..].chars().next().unwrap_or(' ');
+            // We allow underscores and numbers to be part of the boundary, so we check if it's alphabetic.
+            if !before.is_alphabetic() && !after.is_alphabetic() {
+                return true;
+            }
+            start = abs + term.len();
+        }
+        false
+    };
+
+    let has_weapon = weapons.iter().any(|&w| s_lc.contains(w) || d_lc.contains(w));
+    let has_game = games.iter().any(|&g| check_loose(&s_lc, g) || check_loose(&d_lc, g));
+
+    let macro_exts = [".lua", ".ahk", ".amc", ".brm", ".mac"];
+    let has_macro_ext = macro_exts.iter().any(|&ext| s_lc.contains(ext) || d_lc.contains(ext));
+
+    if has_game || has_weapon {
+        if has_macro_ext {
+            score = score.max(100);
+            reasons.push("Max 100 (Attention Focus: Macro extension paired with game/weapon)");
+        } else if ambiguous.contains(&t_lc.as_str()) || t_lc.contains("macro") || t_lc.contains("script") {
+            score += 45;
+            reasons.push("+45 (Attention Focus: Cheat/Script term paired with game/weapon)");
+        } else {
+            score += 25;
+            reasons.push("+25 (Attention Focus: General match in game context)");
         }
     }
 
@@ -331,29 +411,38 @@ fn classify_severity(term: &str) -> FindingSeverity {
     }
 }
 
-fn check_whitelist(category: &str, source: &str, detail: &str) -> (bool, String) {
+fn check_whitelist(category: &str, source: &str, detail: &str, term: &str) -> (bool, String) {
+    let s_lc = source.to_lowercase();
+    let d_lc = detail.to_lowercase();
+    let t_lc = term.to_lowercase();
+
+    for &pat in DOMAIN_WHITELIST {
+        if d_lc.contains(pat) || s_lc.contains(pat) { return (true, format!("domain whitelist: {}", pat)); }
+    }
+
     let auto_clean_cats = [
-        "Browser History", "Browser Autofill", "Prefetch", 
-        "Recent Files (LNK)", "Jump Lists", "Windows Timeline"
+        "Browser History", "Browser Autofill", "Browser Downloads", "Prefetch",
+        "Recent Files (LNK)", "Jump Lists", "Windows Timeline",
+        "DNS Cache", "Event Log Clearing", "Recycle Bin",
     ];
-    // In safe history and cache categories, NEVER suppress via whitelist! 
-    // All hits in browser history, autofill, prefetch, and recent files must be cleaned.
     if auto_clean_cats.iter().any(|&c| category.contains(c)) {
         return (false, String::new());
     }
 
-    let s_lc = source.to_lowercase();
-    let d_lc = detail.to_lowercase();
-
     for &pat in SOURCE_WHITELIST {
-        if s_lc.contains(pat) {
-            return (true, format!("source whitelist: {}", pat));
-        }
+        if s_lc.contains(pat) { return (true, format!("source whitelist: {}", pat)); }
     }
-    for &pat in DOMAIN_WHITELIST {
-        if d_lc.contains(pat) || s_lc.contains(pat) {
-            return (true, format!("domain whitelist: {}", pat));
-        }
+    if d_lc.contains("periph_manager") || s_lc.contains("periph_manager") {
+        return (true, "source whitelist: periph_manager".to_string());
+    }
+    if d_lc.contains("easyanticheat") || s_lc.contains("easyanticheat")
+        || d_lc.contains("battleye") || s_lc.contains("battleye")
+        || d_lc.contains("punkbuster") || s_lc.contains("punkbuster")
+    {
+        return (true, "Anti-Cheat components are safe".to_string());
+    }
+    if t_lc == "script" || t_lc == "scripts" || t_lc == "lua" {
+        return (true, "Very common term in safe categories (script/lua)".to_string());
     }
     (false, String::new())
 }
@@ -364,9 +453,10 @@ fn is_word_char(c: char) -> bool {
 
 fn matches_word_boundary(text: &str, term: &str) -> bool {
     let tlen = term.len();
+    if tlen == 0 { return false; }
     let mut start = 0;
     while start + tlen <= text.len() {
-        match text[start..].find(term) {
+        match text.get(start..).and_then(|s| s.find(term)) {
             None => break,
             Some(rel) => {
                 let abs = start + rel;
@@ -375,7 +465,7 @@ fn matches_word_boundary(text: &str, term: &str) -> bool {
                 if before_ok && after_ok {
                     return true;
                 }
-                start = abs + 1;
+                start = abs + tlen;
             }
         }
     }
@@ -413,35 +503,75 @@ fn decode_rot13(input: &str) -> String {
 pub fn run_full_audit(progress: &mut dyn FnMut(&str)) -> AuditReport {
     let mut report = AuditReport::new();
 
-    progress("[ 1/10 ] Scanning Windows Registry (UserAssist, MUICache, AppCompat, Run keys)...");
+    progress("[ 1/23 ] Scanning Windows Registry (UserAssist, MUICache, AppCompat, Run keys)...");
     audit_registry(&mut report);
 
-    progress("[ 2/10 ] Scanning browser history databases (Chrome, Edge, Firefox, Opera, Brave, Yandex)...");
+    progress("[ 2/23 ] Scanning browser history databases (Chrome, Edge, Firefox, Opera, Brave, Yandex)...");
     audit_browser_history(&mut report);
 
-    progress("[ 3/10 ] Scanning browser autofill / keyword search data...");
+    progress("[ 3/23 ] Scanning browser autofill / keyword search data...");
     audit_browser_keywords(&mut report);
 
-    progress("[ 4/10 ] Scanning Windows Recent files & LNK shortcuts...");
+    progress("[ 4/23 ] Scanning browser download history...");
+    audit_browser_downloads(&mut report);
+
+    progress("[ 5/23 ] Scanning Windows Recent files & LNK shortcuts...");
     audit_recent_files(&mut report);
 
-    progress("[ 5/10 ] Scanning Windows Jump Lists (AutomaticDestinations / CustomDestinations)...");
+    progress("[ 6/23 ] Scanning Windows Jump Lists (AutomaticDestinations / CustomDestinations)...");
     audit_jump_lists(&mut report);
 
-    progress("[ 6/10 ] Scanning Windows Timeline (ActivitiesCache.db)...");
+    progress("[ 7/23 ] Scanning Windows Timeline (ActivitiesCache.db)...");
     audit_windows_timeline(&mut report);
 
-    progress("[ 7/10 ] Scanning Windows Prefetch files (C:\\Windows\\Prefetch)...");
+    progress("[ 8/23 ] Scanning Windows Prefetch files (C:\\Windows\\Prefetch)...");
     audit_prefetch(&mut report);
 
-    progress("[ 8/10 ] Scanning NVIDIA GeForce Experience & ShadowPlay logs...");
+    progress("[ 9/23 ] Scanning NVIDIA GeForce Experience & ShadowPlay logs...");
     audit_nvidia(&mut report);
 
-    progress("[ 9/10 ] Scanning filesystem (Desktop, Downloads, Documents, AppData)...");
+    progress("[ 10/23 ] Scanning filesystem (Desktop, Downloads, Documents, AppData)...");
     audit_filesystem(&mut report);
 
-    progress("[10/10 ] Scanning Temp directories & application logs...");
+    progress("[ 11/23 ] Scanning Temp directories & application logs...");
     audit_temp_and_logs(&mut report);
+
+    progress("[ 12/23 ] DNS cache (ipconfig /displaydns)...");
+    audit_dns_cache(&mut report);
+
+    progress("[ 13/23 ] Running processes & scheduled tasks...");
+    audit_processes_and_startup(&mut report);
+
+    progress("[ 14/23 ] Windows Event Log clearing (Event IDs 104, 1102)...");
+    audit_event_log_clearing(&mut report);
+
+    progress("[ 15/23 ] Recycle Bin forensics...");
+    audit_recycle_bin(&mut report);
+
+    progress("[ 16/23 ] USB device history...");
+    audit_usb_history(&mut report);
+
+    progress("[ 17/23 ] Installed programs (Add/Remove)...");
+    audit_installed_programs(&mut report);
+
+    progress("[ 18/23 ] Game files & media recordings...");
+    audit_game_files(&mut report);
+    audit_media_recordings(&mut report);
+
+    progress("[ 19/23 ] System Tray Icons history...");
+    audit_tray_icons(&mut report);
+
+    progress("[ 20/23 ] Social apps (Discord LevelDB, Telegram Downloads)...");
+    audit_social_apps(&mut report);
+
+    progress("[ 21/23 ] NTFS USN Journal ($UsnJrnl) deleted file forensics...");
+    audit_usn_journal(&mut report);
+
+    progress("[ 22/23 ] Deep Windows Artifacts (ShimCache, Driver History, Service Keys)...");
+    audit_deep_artifacts(&mut report);
+
+    progress("[ 23/23 ] Timeline Evidence Fusion & Multi-Vector Correlation...");
+    correlate_timeline_evidence(&mut report);
 
     report
 }
@@ -994,6 +1124,483 @@ fn audit_temp_and_logs(report: &mut AuditReport) {
     scan_dir_for_triggers(&crash_dir, report, "Crash Dumps", 1);
 }
 
+// ─── 11. DNS CACHE ──────────────────────────────────────────────────────────
+
+fn audit_dns_cache(report: &mut AuditReport) {
+    let output = match std::process::Command::new("ipconfig")
+        .args(["/displaydns"])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+        Err(_) => return,
+    };
+    for line in output.lines() {
+        let trimmed = line.trim();
+        // "Record Name . . . . . : domain.com" (English) or Russian locale equivalent
+        if let Some(colon) = trimmed.find(':') {
+            let label = trimmed[..colon].replace(['.', ' '], "").to_lowercase();
+            if label.contains("recordname") || label.contains("имязаписи") {
+                let domain = trimmed[colon + 1..].trim();
+                if !domain.is_empty() {
+                    if let Some(term) = contains_trigger(domain) {
+                        report.add_finding("DNS Cache", "ipconfig /displaydns",
+                            &format!("Cached DNS: {}", domain), &term);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── 12. RUNNING PROCESSES & STARTUP ────────────────────────────────────────
+
+fn audit_processes_and_startup(report: &mut AuditReport) {
+    // (a) Running processes via tasklist
+    if let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/V"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines().skip(1) {
+            if let Some(term) = contains_trigger(line) {
+                let image = line.split(',').next().unwrap_or("").trim_matches('"');
+                report.add_finding("Running Processes", "tasklist /V",
+                    &format!("Process: {}", image), &term);
+            }
+        }
+    }
+
+    // (b) Task Scheduler
+    if let Ok(output) = std::process::Command::new("schtasks")
+        .args(["/query", "/fo", "CSV", "/v"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines().skip(1) {
+            if let Some(term) = contains_trigger(line) {
+                let task = line.split(',').nth(1).unwrap_or("").trim_matches('"');
+                report.add_finding("Scheduled Tasks", "schtasks /query",
+                    &format!("Task: {}", task), &term);
+            }
+        }
+    }
+
+    // (c) Startup folder
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let startup_dir = format!(r"{}\Microsoft\Windows\Start Menu\Programs\Startup", appdata);
+    if let Ok(entries) = fs::read_dir(&startup_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(term) = contains_trigger(&name) {
+                report.add_finding("Startup Folder", &startup_dir,
+                    &format!("Startup item: {}", name), &term);
+            }
+        }
+    }
+}
+
+// ─── 13. BROWSER DOWNLOAD HISTORY ───────────────────────────────────────────
+
+fn audit_browser_downloads(report: &mut AuditReport) {
+    // Chromium "History" DB contains a "downloads" table; Firefox "places.sqlite" has moz_annos
+    let mut db_list = find_browser_databases("History");
+    db_list.extend(find_browser_databases("places.sqlite"));
+
+    for (profile_label, db_path) in db_list {
+        let temp = format!("{}.dl_tmp", &db_path);
+        if fs::copy(&db_path, &temp).is_err() { continue; }
+
+        if let Ok(conn) = Connection::open_with_flags(&temp, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            // Chromium downloads table
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT target_path, tab_url, total_bytes FROM downloads ORDER BY start_time DESC LIMIT 50000"
+            ) {
+                let _ = stmt.query_map([], |row| {
+                    let target: String = row.get(0).unwrap_or_default();
+                    let url: String = row.get(1).unwrap_or_default();
+                    let bytes: i64 = row.get(2).unwrap_or(0);
+                    Ok((target, url, bytes))
+                }).map(|rows| {
+                    for (target, url, bytes) in rows.flatten() {
+                        let combined = format!("{} {}", target, url);
+                        if let Some(term) = contains_trigger(&combined) {
+                            report.add_finding("Browser Downloads",
+                                &format!("{} — Downloads", profile_label),
+                                &format!("File: {} | URL: {} | Size: {} bytes", target, url, bytes),
+                                &term);
+                        }
+                    }
+                });
+            }
+
+            // Firefox downloads via moz_annos join
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT p.url, a.content FROM moz_annos a \
+                 JOIN moz_places p ON a.place_id = p.id \
+                 WHERE a.anno_attribute_id IN \
+                   (SELECT id FROM moz_anno_attributes WHERE name LIKE '%download%') \
+                 LIMIT 50000"
+            ) {
+                let _ = stmt.query_map([], |row| {
+                    let url: String = row.get(0).unwrap_or_default();
+                    let content: String = row.get(1).unwrap_or_default();
+                    Ok((url, content))
+                }).map(|rows| {
+                    for (url, content) in rows.flatten() {
+                        let combined = format!("{} {}", url, content);
+                        if let Some(term) = contains_trigger(&combined) {
+                            report.add_finding("Browser Downloads",
+                                &format!("{} — Firefox Downloads", profile_label),
+                                &format!("URL: {} | Meta: {}", url, content),
+                                &term);
+                        }
+                    }
+                });
+            }
+        }
+        let _ = fs::remove_file(&temp);
+    }
+}
+
+// ─── 14. EVENT LOG CLEARING (EVENT ID 104 / 1102) ───────────────────────────
+
+fn audit_event_log_clearing(report: &mut AuditReport) {
+    // Event ID 104 in System  = "The ... log file was cleared"
+    // Event ID 1102 in Security = "The audit log was cleared"
+    let checks = [("System", "104"), ("Security", "1102")];
+    for (log_name, event_id) in &checks {
+        let query_arg = format!("/q:*[System[EventID={}]]", event_id);
+        let output = match std::process::Command::new("wevtutil")
+            .args(["qe", log_name, &query_arg, "/f:text", "/c:50"])
+            .output()
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+            Err(_) => continue,
+        };
+        if output.trim().is_empty() { continue; }
+        // Extract "Date:" lines to count clearing events
+        let mut dates: Vec<String> = Vec::new();
+        for line in output.lines() {
+            let t = line.trim();
+            if t.starts_with("Date:") || t.contains("TimeCreated") {
+                dates.push(t.to_string());
+            }
+        }
+        if !dates.is_empty() {
+            report.add_finding("Event Log Clearing",
+                &format!("Windows Event Log — {}", log_name),
+                &format!("Event ID {} — {} clearing event(s): {}",
+                    event_id, dates.len(),
+                    dates.iter().take(5).cloned().collect::<Vec<_>>().join(" | ")),
+                "log cleared");
+        }
+    }
+}
+
+// ─── 15. RECYCLE BIN ────────────────────────────────────────────────────────
+
+fn audit_recycle_bin(report: &mut AuditReport) {
+    let recycle_root = Path::new(r"C:\$Recycle.Bin");
+    if !recycle_root.exists() { return; }
+
+    let mut total_items = 0u64;
+
+    if let Ok(sid_dirs) = fs::read_dir(recycle_root) {
+        for sid_entry in sid_dirs.flatten() {
+            if !sid_entry.path().is_dir() { continue; }
+            if let Ok(items) = fs::read_dir(sid_entry.path()) {
+                for item in items.flatten() {
+                    total_items += 1;
+                    let name = item.file_name().to_string_lossy().to_string();
+                    if let Some(term) = contains_trigger(&name) {
+                        report.add_finding("Recycle Bin",
+                            &sid_entry.path().to_string_lossy(),
+                            &format!("Deleted item: {}", name), &term);
+                    }
+                }
+            }
+        }
+    }
+
+    if total_items == 0 {
+        report.add_finding("Recycle Bin", r"C:\$Recycle.Bin",
+            "Recycle Bin is completely empty — possible pre-check cleanup", "cleaner");
+    }
+}
+
+// ─── 16. USB DEVICE HISTORY ─────────────────────────────────────────────────
+
+fn audit_usb_history(report: &mut AuditReport) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+
+    // USBSTOR — mass storage devices (flash drives, external HDDs)
+    if let Ok(stor_key) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Enum\USBSTOR") {
+        for device_class in stor_key.enum_keys().flatten() {
+            if let Ok(class_key) = stor_key.open_subkey(&device_class) {
+                for serial in class_key.enum_keys().flatten() {
+                    let friendly: String = class_key.open_subkey(&serial)
+                        .and_then(|k| k.get_value("FriendlyName")
+                            .or_else(|_| k.get_value("DeviceDesc")))
+                        .unwrap_or_default();
+                    let full = format!("{} {} {}", device_class, serial, friendly);
+                    if let Some(term) = contains_trigger(&full) {
+                        report.add_finding("USB Device History",
+                            r"HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR",
+                            &format!("USB: {} | Serial: {} | Name: {}",
+                                device_class, serial, friendly),
+                            &term);
+                    }
+                }
+            }
+        }
+    }
+
+    // USB — general devices (HID spoofers, Arduino Leonardo, etc.)
+    if let Ok(usb_key) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Enum\USB") {
+        for vid_pid in usb_key.enum_keys().flatten() {
+            if let Some(term) = contains_trigger(&vid_pid) {
+                report.add_finding("USB Device History",
+                    r"HKLM\SYSTEM\CurrentControlSet\Enum\USB",
+                    &format!("USB VID/PID: {}", vid_pid), &term);
+            }
+        }
+    }
+}
+
+// ─── 17. INSTALLED PROGRAMS (Add/Remove) ────────────────────────────────────
+
+fn audit_installed_programs(report: &mut AuditReport) {
+    fn scan_uninstall(report: &mut AuditReport, root: RegKey, path: &str) {
+        if let Ok(key) = root.open_subkey(path) {
+            for sub in key.enum_keys().flatten() {
+                if let Ok(app) = key.open_subkey(&sub) {
+                    let name: String = app.get_value("DisplayName").unwrap_or_default();
+                    let loc: String = app.get_value("InstallLocation").unwrap_or_default();
+                    let pub_: String = app.get_value("Publisher").unwrap_or_default();
+                    let combined = format!("{} {} {} {}", sub, name, loc, pub_);
+                    if let Some(term) = contains_trigger(&combined) {
+                        report.add_finding("Installed Programs",
+                            &format!("{}\\{}", path, sub),
+                            &format!("{} | Publisher: {} | Path: {}", name, pub_, loc),
+                            &term);
+                    }
+                }
+            }
+        }
+    }
+    scan_uninstall(report, RegKey::predef(HKEY_LOCAL_MACHINE),
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+    scan_uninstall(report, RegKey::predef(HKEY_LOCAL_MACHINE),
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall");
+    scan_uninstall(report, RegKey::predef(HKEY_CURRENT_USER),
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+}
+
+// ─── 18A. GAME FILES (Steam libraries) ──────────────────────────────────────
+
+fn audit_game_files(report: &mut AuditReport) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut game_roots: Vec<PathBuf> = Vec::new();
+
+    // Discover Steam library folders
+    if let Ok(steam_key) = hkcu.open_subkey(r"Software\Valve\Steam") {
+        let steam_path: String = steam_key.get_value("SteamPath").unwrap_or_default();
+        if !steam_path.is_empty() {
+            let primary = Path::new(&steam_path).join("steamapps").join("common");
+            if primary.exists() { game_roots.push(primary); }
+            // Additional libraries from libraryfolders.vdf
+            let vdf = Path::new(&steam_path).join("steamapps").join("libraryfolders.vdf");
+            if let Ok(content) = fs::read_to_string(&vdf) {
+                for line in content.lines() {
+                    if line.trim().starts_with("\"path\"") {
+                        if let Some(val) = line.split('"').nth(3) {
+                            let lib = Path::new(val).join("steamapps").join("common");
+                            if lib.exists() && !game_roots.contains(&lib) {
+                                game_roots.push(lib);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Scan each game folder (depth 1 — root files only)
+    for root in &game_roots {
+        if let Ok(games) = fs::read_dir(root) {
+            for game_entry in games.flatten() {
+                if !game_entry.path().is_dir() { continue; }
+                let game_name = game_entry.file_name().to_string_lossy().to_string();
+                if let Ok(files) = fs::read_dir(game_entry.path()) {
+                    for file_entry in files.flatten() {
+                        let name = file_entry.file_name().to_string_lossy().to_string();
+                        if let Some(term) = contains_trigger(&name) {
+                            report.add_finding("Game Files",
+                                &format!("Steam — {}", game_name),
+                                &format!("File: {}", name), &term);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── 18B. MEDIA RECORDINGS (Screenshots, ShadowPlay, AMD ReLive) ───────────
+
+fn audit_media_recordings(report: &mut AuditReport) {
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+
+    // Video directories (ShadowPlay, OBS, AMD ReLive)
+    for dir in &[
+        format!(r"{}\Videos", profile),
+        format!(r"{}\Videos\Radeon ReLive", profile),
+    ] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(term) = contains_trigger(&name) {
+                    report.add_finding("Video Recordings", dir,
+                        &format!("Recording: {}", name), &term);
+                }
+                // One level deeper for game-named subdirectories
+                if entry.path().is_dir() {
+                    if let Ok(subs) = fs::read_dir(entry.path()) {
+                        for sub in subs.flatten() {
+                            let sub_name = sub.file_name().to_string_lossy().to_string();
+                            if let Some(term) = contains_trigger(&sub_name) {
+                                report.add_finding("Video Recordings",
+                                    &entry.path().to_string_lossy(),
+                                    &format!("Recording: {}", sub_name), &term);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Steam screenshots (userdata/<id>/760/remote/)
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(steam_key) = hkcu.open_subkey(r"Software\Valve\Steam") {
+        let steam_path: String = steam_key.get_value("SteamPath").unwrap_or_default();
+        if !steam_path.is_empty() {
+            let userdata = Path::new(&steam_path).join("userdata");
+            if let Ok(users) = fs::read_dir(&userdata) {
+                for user in users.flatten() {
+                    let ss_dir = user.path().join("760").join("remote");
+                    if ss_dir.exists() {
+                        scan_dir_for_triggers(
+                            &ss_dir.to_string_lossy(), report, "Steam Screenshots", 2);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pictures\Screenshots
+    scan_dir_for_triggers(
+        &format!(r"{}\Pictures\Screenshots", profile), report, "Screenshots", 1);
+}
+
+
+
+// ─── 19. TRAY ICONS HISTORY ─────────────────────────────────────────────────
+
+fn audit_tray_icons(report: &mut AuditReport) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(tray_key) = hkcu.open_subkey(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\TrayNotify") {
+        if let Ok(blob) = tray_key.get_raw_value("IconStreams") {
+            let bytes = blob.bytes;
+            // The blob contains ROT13 encoded UTF-16LE strings (or just UTF-16LE strings depending on Windows version).
+            // We'll extract any printable UTF-16LE sequence of length >= 5.
+            let mut current_string = String::new();
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                let w = u16::from_le_bytes([bytes[i], bytes[i+1]]);
+                if w >= 32 && w <= 126 { // basic ASCII printable
+                    current_string.push(w as u8 as char);
+                } else if w > 126 && w < 0xD800 { // basic unicode
+                    if let Some(c) = char::from_u32(w as u32) {
+                        current_string.push(c);
+                    } else {
+                        if current_string.len() >= 5 {
+                            check_tray_string(&current_string, report);
+                        }
+                        current_string.clear();
+                    }
+                } else {
+                    if current_string.len() >= 5 {
+                        check_tray_string(&current_string, report);
+                    }
+                    current_string.clear();
+                }
+                i += 2;
+            }
+            if current_string.len() >= 5 {
+                check_tray_string(&current_string, report);
+            }
+        }
+    }
+}
+
+fn check_tray_string(s: &str, report: &mut AuditReport) {
+    // Tray icons are sometimes ROT13 encoded.
+    let decoded = decode_rot13(s);
+    if let Some(term) = contains_trigger(&decoded) {
+        report.add_finding("System Tray Icons", "HKCU\\...\\TrayNotify\\IconStreams",
+            &format!("Tray Icon Path: {}", decoded), &term);
+    } else if let Some(term) = contains_trigger(s) {
+        report.add_finding("System Tray Icons", "HKCU\\...\\TrayNotify\\IconStreams",
+            &format!("Tray Icon Path: {}", s), &term);
+    }
+}
+
+// ─── 20. SOCIAL APPS (DISCORD & TELEGRAM) ───────────────────────────────────
+
+fn audit_social_apps(report: &mut AuditReport) {
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let profile = std::env::var("USERPROFILE").unwrap_or_default();
+
+    // Telegram Downloads
+    let t_down = format!(r"{}\Downloads\Telegram Desktop", profile);
+    scan_dir_for_triggers(&t_down, report, "Telegram Downloads", 2);
+
+    // Discord LevelDB / Local Storage
+    let discord_ldb = format!(r"{}\discord\Local Storage\leveldb", appdata);
+    if let Ok(entries) = fs::read_dir(&discord_ldb) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                if ext == "ldb" || ext == "log" {
+                    // Read file as bytes and search for printable ASCII strings since LevelDB is binary
+                    if let Ok(bytes) = fs::read(&path) {
+                        let mut current_string = String::new();
+                        for &b in &bytes {
+                            if b >= 32 && b <= 126 {
+                                current_string.push(b as char);
+                            } else {
+                                if current_string.len() >= 5 {
+                                    if let Some(term) = contains_trigger(&current_string) {
+                                        report.add_finding("Discord Cache",
+                                            &path.to_string_lossy(),
+                                            &format!("Cached text: {}", current_string),
+                                            &term);
+                                    }
+                                }
+                                current_string.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── UTILITY: RECURSIVE DIR SCANNER ─────────────────────────────────────────
+
 // ─── UTILITY: RECURSIVE DIR SCANNER ─────────────────────────────────────────
 
 fn scan_dir_for_triggers(dir: &str, report: &mut AuditReport, category: &str, max_depth: u32) {
@@ -1073,6 +1680,154 @@ fn scan_recursive(dir: &Path, report: &mut AuditReport, category: &str, max_dept
                     }
                 }
             }
+        }
+    }
+}
+
+// ─── 21. NTFS USN JOURNAL FORENSICS ──────────────────────────────────────────
+
+fn audit_usn_journal(report: &mut AuditReport) {
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "fsutil usn queryjournal C:"])
+        .output();
+
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() || stderr.contains("error") || stdout.contains("is not active") {
+                report.add_finding(
+                    "USN Journal Forensics",
+                    "C:\\$Extend\\$UsnJrnl",
+                    "USN Journal is inactive, deleted or query failed (Anti-forensic cleanup attempt)",
+                    "usn_journal_disabled",
+                );
+            } else {
+                if let Ok(read_out) = std::process::Command::new("cmd")
+                    .args(["/C", "fsutil usn readjournal C: csv"])
+                    .output()
+                {
+                    let csv_str = String::from_utf8_lossy(&read_out.stdout);
+                    for line in csv_str.lines().take(5000) {
+                        let line_lc = line.to_lowercase();
+                        if line_lc.contains(".lua") || line_lc.contains(".ahk") || line_lc.contains(".amc") || line_lc.contains(".brm") || line_lc.contains(".ct") {
+                            if let Some(term) = contains_trigger(line) {
+                                report.add_finding(
+                                    "USN Journal — Deleted File Trace",
+                                    "C:\\$Extend\\$UsnJrnl:$J",
+                                    &format!("Deleted Macro/Cheat Record: {}", line.trim()),
+                                    &term,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            report.add_finding(
+                "USN Journal Forensics",
+                "C:\\$Extend\\$UsnJrnl",
+                "Unable to query NTFS USN Journal status",
+                "usn_query_error",
+            );
+        }
+    }
+}
+
+// ─── 22. DEEP WINDOWS FORENSIC ARTIFACTS ─────────────────────────────────────
+
+fn audit_deep_artifacts(report: &mut AuditReport) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+
+    let services_path = r"SYSTEM\CurrentControlSet\Services";
+    if let Ok(services_key) = hklm.open_subkey(services_path) {
+        for name_res in services_key.enum_keys().flatten() {
+            let name_lc = name_res.to_lowercase();
+            let bad_drivers = ["interception", "hidhide", "vjoy", "capcom", "gdrv", "kdmapper", "drvmap", "winring0", "inpout32"];
+            for &d in &bad_drivers {
+                if matches_word_boundary(&name_lc, d) || name_lc == d {
+                    report.add_finding(
+                        "Deep Windows Artifacts — Driver Services",
+                        &format!("HKLM\\{}\\{}", services_path, name_res),
+                        &format!("Registered Kernel Driver / Service: {}", name_res),
+                        &name_res,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    let shim_path = r"SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache";
+    if let Ok(shim_key) = hklm.open_subkey(shim_path) {
+        if let Ok(val) = shim_key.get_raw_value("AppCompatCache") {
+            let data_str = String::from_utf8_lossy(&val.bytes);
+            if let Some(term) = contains_trigger(&data_str) {
+                report.add_finding(
+                    "Deep Windows Artifacts — ShimCache",
+                    &format!("HKLM\\{}", shim_path),
+                    "Found binary trace in AppCompatCache binary blob",
+                    &term,
+                );
+            }
+        }
+    }
+}
+
+// ─── 23. TIMELINE EVIDENCE FUSION ─────────────────────────────────────────────
+
+fn correlate_timeline_evidence(report: &mut AuditReport) {
+    let mut term_vectors: HashMap<String, HashSet<String>> = HashMap::new();
+
+    // Map non-whitelisted findings to find correlated traces
+    for finding in &report.findings {
+        if finding.score == 0 || finding.score_reason.contains("Whitelisted") {
+            continue;
+        }
+        let term = finding.matched_term.to_lowercase();
+        term_vectors
+            .entry(term)
+            .or_default()
+            .insert(finding.category.clone());
+    }
+
+    for (term, vectors) in &term_vectors {
+        if vectors.len() >= 2 && term != "periph_manager" && term != "sakurabot" && term != "script" && term != "scripts" {
+            let vector_list: Vec<String> = vectors.iter().cloned().collect();
+            let reason = format!(
+                "Score 100: Multi-Vector Correlation Boost (Verified across {} vectors: {})",
+                vector_list.len(),
+                vector_list.join(", ")
+            );
+
+            // Unsuppress and upgrade non-whitelisted findings matching this correlated term to 100/100 CRITICAL
+            for finding in &mut report.findings {
+                if finding.score > 0 && !finding.score_reason.contains("Whitelisted") && finding.matched_term.to_lowercase() == *term {
+                    finding.suppressed = false;
+                    finding.score = 100;
+                    finding.severity = FindingSeverity::Critical;
+                    finding.score_reason = reason.clone();
+                }
+            }
+
+            // Add synthesized correlation finding directly to report with guaranteed 100 score
+            report.findings.push(AuditFinding {
+                category: "Timeline Evidence Fusion".to_string(),
+                source: "Correlated Multi-Vector Audit".to_string(),
+                detail: format!(
+                    "CRITICAL GUARANTEED: Term '{}' verified across {} independent system vectors: [{}]",
+                    term,
+                    vector_list.len(),
+                    vector_list.join(" | ")
+                ),
+                matched_term: term.clone(),
+                severity: FindingSeverity::Critical,
+                suppressed: false,
+                suppress_reason: String::new(),
+                score: 100,
+                score_reason: format!("Score 100: Multi-Vector Correlation Boost across {} vectors", vector_list.len()),
+            });
         }
     }
 }

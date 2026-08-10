@@ -1,14 +1,21 @@
 // Production ESP-IDF USB Host bridge for the ESP32-S3 controller.
-// The USB Host setup is the known-good ESP-IDF 5.3 path verified with the
-// Corsair Sabre Pro on YD-ESP32-23. Mouse packets use the established UART1
-// protocol consumed by the RP2040 firmware.
+// USB HID input is forwarded over a dedicated hardware-flow-controlled UART2;
+// the original UART1 remains isolated for PM1/control traffic.
 
 #include "state_protocol.hpp"
 #include "profile_runtime.hpp"
 #include "apex_runtime.hpp"
+#include "hid_keyboard_bindings.h"
+#include "hid_keyboard_led_mailbox.h"
+#include "hid_keyboard_led_protocol.h"
+#include "hid_keyboard_report_descriptor.h"
+#include "hid_keyboard_state.h"
+#include "hid_lifecycle_state.h"
+#include "usb_startup_recovery_state.h"
 
 #include <limits.h>
 #include <inttypes.h>
+#include <atomic>
 #include <stdint.h>
 #include <string.h>
 
@@ -20,6 +27,7 @@ extern "C" {
 #include "driver/uart.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "usb/usb_host.h"
 #include "usb/hid_host.h"
@@ -28,11 +36,25 @@ extern "C" {
 static const char *TAG = "periph_host";
 
 static constexpr uart_port_t RP2040_UART = UART_NUM_1;
+static constexpr uart_port_t HID_UART = UART_NUM_2;
 static constexpr uart_port_t DESKTOP_UART = UART_NUM_0;
 // Wiring: ESP32 GPIO17 (TX) -> RP2040 GP0 (RX),
 // RP2040 GP1 (TX) -> ESP32 GPIO18 (RX).
 static constexpr int RP2040_UART_TX_PIN = 17;
 static constexpr int RP2040_UART_RX_PIN = 18;
+// Dedicated physical-HID link. The original GPIO17/GPIO18 PIO-UART remains
+// isolated for PM1/control traffic, so profile and archive transfers cannot
+// occupy the mouse/keyboard wire.
+static constexpr int HID_UART_TX_PIN = 16;
+static constexpr int HID_UART_RX_PIN = 15;
+static constexpr int HID_UART_RTS_PIN = 14;
+static constexpr int HID_UART_CTS_PIN = 13;
+static constexpr uint8_t HID_UART_PROBE = 0xD3;
+static constexpr uint8_t HID_UART_PROBE_ACK = 0x3D;
+// Temporary hardware fallback: the dedicated GPIO16 -> GP5 data path is not
+// receiving bytes on the current assembly. Keep physical HID usable over the
+// verified legacy GPIO17 -> GP0 path until that connection is repaired.
+static constexpr bool HID_UART_USE_LEGACY_FALLBACK = false;
 // A 13-byte mouse frame takes more than 1 ms at 115200 baud.  1 Mbit/s is
 // exact for both UART clocks and prevents a 1000 Hz mouse from building lag.
 static constexpr int RP2040_UART_BAUD = 1000000;
@@ -49,30 +71,63 @@ static constexpr uint8_t KEYBOARD_PACKET_PAYLOAD_LENGTH = 8;
 static constexpr uint8_t MOUSE_FLAG_REPORT_PROTOCOL = 1u << 1;
 static constexpr uint8_t MOUSE_FLAG_JOYSTICK = 1u << 3;
 static constexpr size_t MOUSE_EVENT_QUEUE_LENGTH = 64;
+static constexpr size_t KEYBOARD_EVENT_QUEUE_LENGTH = 64;
+static constexpr UBaseType_t RELEASE_BACKLOG_LIMIT = 8;
 static constexpr uint32_t MOUSE_HEARTBEAT_MS = 2000;
+static constexpr uint32_t HID_CLOSE_RETRY_MS = 250;
+static constexpr uint32_t HID_TRANSFER_RECOVERY_RETRY_MS = 250;
+static constexpr uint8_t HID_TRANSFER_RECOVERY_MAX_ATTEMPTS = 3;
+// A physical Lock-key report arms a cooperative IN pause before Windows can
+// return the matching LED state through the RP2040. The normal path completes
+// in a few milliseconds; this deadline is only a fail-safe for a broken
+// reverse link and prevents an LED request from holding keyboard input.
+static constexpr uint32_t KEYBOARD_LED_PAUSE_FAILSAFE_MS = 100;
+// Prefer a distinct asynchronous interrupt-OUT endpoint when one exists.
+// Otherwise mirror Windows and use SET_REPORT on EP0 without pausing IN.
+static constexpr bool PHYSICAL_KEYBOARD_LED_INTERRUPT_OUT_ENABLED = true;
+// Give the Corsair/Bloody pair four seconds to expose every expected HID
+// interface.  If the set is incomplete, keep the root port logically off for
+// three seconds before retrying.  The retry budget below makes the startup
+// sequence: wait 4 s -> off 3 s -> on, at most three recovery cycles.
+static constexpr uint32_t USB_STARTUP_ENUMERATION_TIMEOUT_MS = 4000;
+static constexpr uint32_t USB_STARTUP_ROOT_PORT_OFF_MS = 3000;
+static constexpr uint8_t USB_STARTUP_MAX_RECOVERY_ATTEMPTS = 3;
+static constexpr uint8_t USB_STARTUP_EXPECTED_KEYBOARD_SOURCES = 2;
+// Verified against the saved Windows USB trace. This keyboard exposes its
+// reliable NKRO input on interface 2 and keeps interface 0 for LED control.
+static constexpr uint16_t BLOODY_NARAKA_VID = 0x09DA;
+static constexpr uint16_t BLOODY_NARAKA_PID = 0x79C6;
+static constexpr uint8_t BLOODY_NARAKA_LED_INTERFACE = 0;
+static constexpr uint8_t BLOODY_NARAKA_NKRO_INTERFACE = 2;
 
-// UART1 carries two independently framed streams.  0xA5 is the established
-// high-rate mouse stream.  0x5A is the reliable control channel used by the
-// desktop app through the RP2040 HID Feature Report.
+// UART1 carries only the reliable 0x5A control channel used by the desktop
+// app through the RP2040 HID Feature Report. A5/B5 stay on UART2.
 static constexpr uint8_t LINK_PACKET_START = 0x5A;
 static constexpr uint8_t LINK_TYPE_COMMAND = 0x10;
 static constexpr uint8_t LINK_TYPE_RESPONSE = 0x11;
 static constexpr uint8_t LINK_TYPE_RESPONSE_ACK = 0x12;
 static constexpr uint8_t LINK_TYPE_RESET = 0x13;
 static constexpr uint8_t LINK_TYPE_RESET_ACK = 0x14;
+static constexpr uint8_t LINK_TYPE_HID_UART_PROBE_ACK = 0x15;
 static constexpr uint8_t LINK_FLAG_START = 1u << 0;
 static constexpr uint8_t LINK_FLAG_END = 1u << 1;
 static constexpr size_t LINK_MAX_PAYLOAD = 63;
 static constexpr size_t LINK_MAX_PACKET = 5 + LINK_MAX_PAYLOAD;
 static constexpr size_t LINK_FRAGMENT_DATA = 17;
-// Runtime event lines can be larger than the command queue's eight-fragment
-// burst (a full snapshot is currently nine fragments and may grow with a
-// longer profile identifier). Keep the event route independently buffered so
-// an unsolicited event cannot be dropped before the RP2040 acknowledges it.
-static constexpr UBaseType_t RP_EVENT_QUEUE_LENGTH = 32;
+// EVENT_LINE_MAX is 1024 bytes and the UART link carries 17 data bytes per
+// fragment. Admission is deliberately all-or-nothing, so the queue must hold
+// the largest legal event (ceil(1024 / 17) == 61). A 32-slot queue silently
+// rejected full host diagnostics and left the subscriber retrying forever.
+static constexpr UBaseType_t RP_EVENT_QUEUE_LENGTH = 64;
 static constexpr size_t PM1_COMMAND_MAX = 384;
 static constexpr size_t MAX_MOUSE_REPORT_LAYOUTS = 8;
 static constexpr size_t MAX_LOCAL_USAGES = 16;
+// Gaming mice commonly expose a boot-keyboard interface for macro buttons.
+// Keep enough independent sources for that auxiliary interface plus the real
+// keyboard (and its optional boot/NKRO companions) behind a one-level hub.
+static constexpr size_t MAX_KEYBOARD_INTERFACES = 4;
+static_assert(MAX_KEYBOARD_INTERFACES ==
+              static_cast<size_t>(HID_LIFECYCLE_ROLE_COUNT - HID_LIFECYCLE_KEYBOARD));
 
 struct MouseEvent {
     uint8_t type;
@@ -82,6 +137,15 @@ struct MouseEvent {
     int32_t wheel;
     int32_t pan;
     uint8_t flags;
+    int64_t received_us;
+    bool physical;
+};
+
+struct KeyboardEvent {
+    pm_hid_keyboard_report_t report;
+    int64_t received_us;
+    uint8_t source_index;
+    bool disconnect;
 };
 
 struct HidEvent {
@@ -152,6 +216,7 @@ struct HidLocalState {
 };
 
 static QueueHandle_t mouse_events = nullptr;
+static QueueHandle_t keyboard_events = nullptr;
 static QueueHandle_t hid_events = nullptr;
 static QueueHandle_t pm_commands = nullptr;
 static QueueHandle_t rp_responses = nullptr;
@@ -164,18 +229,146 @@ static volatile bool rp_reset_ack_requested = false;
 static PmCommand rp_command_assembly = {};
 static bool rp_command_receiving = false;
 static hid_host_device_handle_t active_mouse = nullptr;
+static hid_host_device_handle_t active_keyboards[MAX_KEYBOARD_INTERFACES] = {};
 static uint8_t active_mouse_addr = 0;
 static uint8_t active_mouse_iface = 0;
+static uint8_t active_keyboard_addrs[MAX_KEYBOARD_INTERFACES] = {};
+static uint8_t active_keyboard_ifaces[MAX_KEYBOARD_INTERFACES] = {};
+static bool active_keyboard_boot_interfaces[MAX_KEYBOARD_INTERFACES] = {};
+static bool keyboard_bloody_boot_interfaces[MAX_KEYBOARD_INTERFACES] = {};
 static uint8_t mouse_packet_sequence = 0;
-static uint32_t mouse_events_dropped = 0;
-static uint32_t keyboard_reports = 0;
 static uint8_t keyboard_packet_sequence = 0;
 static uint8_t control_packet_sequence = 0;
-static volatile bool usb_host_ready = false;
-static uint32_t usb_host_event_count = 0;
-static volatile uint32_t usb_host_last_event = 0;
+static std::atomic<bool> usb_host_ready{false};
+static std::atomic<bool> host_status_dirty{false};
+static std::atomic<uint32_t> usb_host_event_count{0};
+static std::atomic<uint32_t> usb_host_last_event{0};
+static std::atomic<uint32_t> device_attach_count{0};
+static std::atomic<uint32_t> device_detach_count{0};
+static std::atomic<uint32_t> open_failure_count{0};
+static std::atomic<uint32_t> start_failure_count{0};
+static std::atomic<uint32_t> transfer_error_count{0};
+static std::atomic<uint32_t> transfer_recovery_success_count{0};
+static std::atomic<uint32_t> transfer_recovery_failure_count{0};
+static std::atomic<uint32_t> physical_mouse_report_count{0};
+static std::atomic<uint32_t> physical_keyboard_report_count{0};
+static std::atomic<uint32_t> bloody_boot_raw_report_count{0};
+static std::atomic<uint32_t> bloody_nkro_raw_report_count{0};
+static std::atomic<uint32_t> bloody_boot_transfer_error_count{0};
+static std::atomic<uint32_t> bloody_nkro_transfer_error_count{0};
+static std::atomic<uint32_t> mouse_queue_drop_count{0};
+static std::atomic<uint32_t> keyboard_queue_drop_count{0};
+static std::atomic<uint32_t> mouse_queue_high_water{0};
+static std::atomic<uint32_t> keyboard_queue_high_water{0};
+static std::atomic<uint32_t> unsupported_report_count{0};
+static std::atomic<uint32_t> unsupported_interface_count{0};
+static std::atomic<uint32_t> maximum_report_age_us{0};
+static std::atomic<uint8_t> usb_startup_recovery_phase{
+    USB_STARTUP_RECOVERY_WAITING_FOR_TARGETS};
+static std::atomic<uint8_t> usb_startup_recovery_attempt_count{0};
+static std::atomic<uint32_t> usb_startup_recovery_failure_count{0};
+static std::atomic<bool> dedicated_hid_tx_to_rp_ready{false};
+static std::atomic<bool> dedicated_hid_link_ready{false};
+static std::atomic<uint32_t> dedicated_hid_probe_attempt_count{0};
+static std::atomic<uint8_t> physical_keyboard_led_state{0};
+static std::atomic<uint32_t> keyboard_led_update_count{0};
+static std::atomic<uint32_t> keyboard_led_apply_count{0};
+static std::atomic<uint32_t> keyboard_led_failure_count{0};
 static MouseReportDescriptor active_mouse_descriptor = {};
-static volatile uint8_t current_physical_buttons = 0;
+static std::atomic<uint8_t> latest_physical_buttons{0};
+static std::atomic<uint8_t> current_physical_buttons{0};
+static pm_hid_keyboard_report_t last_physical_keyboard_inputs[MAX_KEYBOARD_INTERFACES] = {};
+static pm_hid_keyboard_report_t physical_keyboard_sources[MAX_KEYBOARD_INTERFACES] = {};
+static pm_hid_keyboard_report_t last_runtime_physical_keyboard = {};
+static hid_keyboard_layers_t keyboard_layers = {};
+static bool keyboard_report_has_ids[MAX_KEYBOARD_INTERFACES] = {};
+static uint8_t keyboard_report_ids[MAX_KEYBOARD_INTERFACES] = {};
+static pm_hid_keyboard_nkro_layout_t
+    keyboard_nkro_layouts[MAX_KEYBOARD_INTERFACES] = {};
+static pm_hid_keyboard_led_parser_t keyboard_led_parser = {};
+static pm_hid_keyboard_led_mailbox_t
+    keyboard_led_mailboxes[MAX_KEYBOARD_INTERFACES] = {};
+static uint8_t keyboard_interrupt_out_endpoints[MAX_KEYBOARD_INTERFACES] = {};
+static uint32_t keyboard_led_out_generations[MAX_KEYBOARD_INTERFACES] = {};
+static bool keyboard_led_output_supported[MAX_KEYBOARD_INTERFACES] = {};
+enum KeyboardLedFlowState : uint8_t {
+    KEYBOARD_LED_FLOW_IDLE = 0,
+    KEYBOARD_LED_FLOW_PAUSE_REQUESTED,
+    KEYBOARD_LED_FLOW_INPUT_PAUSED,
+};
+static KeyboardLedFlowState
+    keyboard_led_flow_states[MAX_KEYBOARD_INTERFACES] = {};
+static TickType_t keyboard_led_pause_deadlines[MAX_KEYBOARD_INTERFACES] = {};
+static hid_lifecycle_slots_t hid_lifecycle = {};
+static portMUX_TYPE hid_lifecycle_lock = portMUX_INITIALIZER_UNLOCKED;
+static usb_startup_recovery_state_t usb_startup_recovery = {};
+
+struct HidCloseState {
+    TickType_t next_retry;
+    uint32_t failures;
+    uint32_t callback_generation;
+    bool callback_seen;
+};
+
+static HidCloseState hid_close_states[HID_LIFECYCLE_ROLE_COUNT] = {};
+
+struct HidTransferRecoveryState {
+    TickType_t next_retry;
+    uint8_t attempts;
+    bool pending;
+};
+
+static HidTransferRecoveryState
+    hid_transfer_recovery_states[HID_LIFECYCLE_ROLE_COUNT] = {};
+static std::atomic<bool> runtime_root_recovery_requested{false};
+
+static void saturating_add(std::atomic<uint32_t> &counter, uint32_t amount)
+{
+    uint32_t value = counter.load(std::memory_order_relaxed);
+    while (value != UINT32_MAX) {
+        const uint32_t next = amount > UINT32_MAX - value ? UINT32_MAX : value + amount;
+        if (counter.compare_exchange_weak(value, next,
+                                          std::memory_order_relaxed,
+                                          std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+static void saturating_increment(std::atomic<uint32_t> &counter)
+{
+    saturating_add(counter, 1);
+}
+
+static void update_maximum(std::atomic<uint32_t> &counter, uint32_t candidate)
+{
+    uint32_t value = counter.load(std::memory_order_relaxed);
+    while (candidate > value &&
+           !counter.compare_exchange_weak(value, candidate,
+                                          std::memory_order_relaxed,
+                                          std::memory_order_relaxed)) {
+    }
+}
+
+static void record_queue_high_water(QueueHandle_t queue,
+                                    std::atomic<uint32_t> &counter)
+{
+    if (queue != nullptr) {
+        update_maximum(counter, static_cast<uint32_t>(uxQueueMessagesWaiting(queue)));
+    }
+}
+
+static void record_report_age(int64_t received_us)
+{
+    if (received_us <= 0) {
+        return;
+    }
+    const int64_t age = esp_timer_get_time() - received_us;
+    if (age > 0) {
+        update_maximum(maximum_report_age_us,
+                       static_cast<uint32_t>(age > UINT32_MAX ? UINT32_MAX : age));
+    }
+}
 
 static uint8_t crc8(const uint8_t *data, size_t length)
 {
@@ -442,9 +635,10 @@ static bool decode_mouse_report(const uint8_t *report, size_t report_length, Mou
     // intermittent. Preserve the last physical state until a report that
     // actually contains button bits arrives.
     if (!button_data_seen) {
-        buttons = current_physical_buttons;
+        buttons = latest_physical_buttons.load(std::memory_order_relaxed);
     }
-    *event = {MOUSE_EVENT_REPORT, buttons, x, y, wheel, pan, MOUSE_FLAG_REPORT_PROTOCOL};
+    *event = {MOUSE_EVENT_REPORT, buttons, x, y, wheel, pan,
+              MOUSE_FLAG_REPORT_PROTOCOL, 0, false};
     return true;
 }
 
@@ -475,34 +669,120 @@ static void send_control_frame_with_sequence(uint8_t type, const uint8_t *payloa
     write_rp_uart(packet, 5 + payload_length);
 }
 
+static void write_hid_uart(const uint8_t *bytes, size_t length)
+{
+    if (bytes == nullptr || length == 0) {
+        return;
+    }
+    if (HID_UART_USE_LEGACY_FALLBACK) {
+        write_rp_uart(bytes, length);
+        return;
+    }
+    // UART2 has its own TX ring. Hardware flow control is configured during
+    // startup; this function remains single-writer and does not share PM1.
+    uart_write_bytes(HID_UART, reinterpret_cast<const char *>(bytes), length);
+}
+
+static void accept_keyboard_led_state(uint8_t led_mask)
+{
+    led_mask &= PM_HID_KEYBOARD_LED_MASK;
+    physical_keyboard_led_state.store(led_mask, std::memory_order_release);
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    for (size_t index = 0; index < MAX_KEYBOARD_INTERFACES; ++index) {
+        // Keep only the newest state. service_keyboard_led_output() submits it
+        // immediately when this slot is an LED-capable physical keyboard.
+        (void)pm_hid_keyboard_led_mailbox_update(
+            &keyboard_led_mailboxes[index], led_mask);
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    saturating_increment(keyboard_led_update_count);
+    dedicated_hid_link_ready.store(true, std::memory_order_release);
+    host_status_dirty.store(true, std::memory_order_release);
+}
+
+static void service_dedicated_hid_uart()
+{
+    uint8_t response = 0;
+    while (uart_read_bytes(HID_UART, &response, 1, 0) == 1) {
+        if (keyboard_led_parser.length == 0 && response == HID_UART_PROBE_ACK) {
+            dedicated_hid_tx_to_rp_ready.store(true, std::memory_order_release);
+            dedicated_hid_link_ready.store(true, std::memory_order_release);
+            host_status_dirty.store(true, std::memory_order_release);
+            continue;
+        }
+        uint8_t led_mask = 0;
+        if (pm_hid_keyboard_led_parser_consume(&keyboard_led_parser,
+                                                response, &led_mask)) {
+            accept_keyboard_led_state(led_mask);
+        }
+    }
+
+    if (HID_UART_USE_LEGACY_FALLBACK ||
+        dedicated_hid_link_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    static TickType_t next_probe = 0;
+    static TickType_t response_deadline = 0;
+    static bool awaiting_response = false;
+    const TickType_t now = xTaskGetTickCount();
+
+    if (awaiting_response) {
+        if (static_cast<int32_t>(now - response_deadline) < 0) {
+            return;
+        }
+        awaiting_response = false;
+        next_probe = now + pdMS_TO_TICKS(250);
+    }
+    if (static_cast<int32_t>(now - next_probe) < 0) {
+        return;
+    }
+
+    uart_write_bytes(HID_UART, reinterpret_cast<const char *>(&HID_UART_PROBE), 1);
+    dedicated_hid_probe_attempt_count.fetch_add(1, std::memory_order_relaxed);
+    awaiting_response = true;
+    response_deadline = now + pdMS_TO_TICKS(100);
+}
+
 static uint8_t crc8(const uint8_t *data, size_t length);
 
 static void send_keyboard_packet(const uint8_t report[8])
 {
     if (report == nullptr) return;
-    // Optional output never waits behind a full PM1 response queue. The
-    // response/event workers retain priority and the next report is generated
-    // from the controller-owned state if this packet is dropped.
-    if (rp_responses != nullptr && uxQueueSpacesAvailable(rp_responses) == 0) {
-        ++keyboard_reports;
-        return;
-    }
     uint8_t packet[12] = {};
     packet[0] = KEYBOARD_PACKET_START;
     packet[1] = KEYBOARD_PACKET_PAYLOAD_LENGTH;
     packet[2] = keyboard_packet_sequence++;
     memcpy(&packet[3], report, 8);
     packet[11] = crc8(&packet[1], 10);
-    write_rp_uart(packet, sizeof(packet));
-    ++keyboard_reports;
+    write_hid_uart(packet, sizeof(packet));
 }
 
-static bool enqueue_mouse_event(const MouseEvent &event)
+static bool enqueue_mouse_event(const MouseEvent &event, bool supersede_backlog = false)
 {
-    if (mouse_events == nullptr || xQueueSend(mouse_events, &event, 0) != pdPASS) {
-        ++mouse_events_dropped;
+    if (mouse_events == nullptr) {
         return false;
     }
+    const UBaseType_t pending = uxQueueMessagesWaiting(mouse_events);
+    if (supersede_backlog && pending >= RELEASE_BACKLOG_LIMIT) {
+        saturating_add(mouse_queue_drop_count, static_cast<uint32_t>(pending));
+        xQueueReset(mouse_events);
+    }
+    if (xQueueSend(mouse_events, &event, 0) != pdPASS) {
+        if (!event.physical) {
+            saturating_increment(mouse_queue_drop_count);
+            return false;
+        }
+        // A physical release/current button state must never sit behind a
+        // stale saturated backlog. Movement may be coalesced only here.
+        const UBaseType_t stale = uxQueueMessagesWaiting(mouse_events);
+        saturating_add(mouse_queue_drop_count, static_cast<uint32_t>(stale));
+        xQueueReset(mouse_events);
+        if (xQueueSend(mouse_events, &event, 0) != pdPASS) {
+            saturating_increment(mouse_queue_drop_count);
+            return false;
+        }
+    }
+    record_queue_high_water(mouse_events, mouse_queue_high_water);
     return true;
 }
 
@@ -514,7 +794,9 @@ static bool enqueue_legacy_motion(int32_t x, int32_t y)
     while (x != 0 || y != 0) {
         const int32_t step_x = x > INT16_MAX ? INT16_MAX : (x < INT16_MIN ? INT16_MIN : x);
         const int32_t step_y = y > INT16_MAX ? INT16_MAX : (y < INT16_MIN ? INT16_MIN : y);
-        accepted = enqueue_mouse_event({MOUSE_EVENT_REPORT, current_physical_buttons, step_x, step_y, 0, 0, 0}) && accepted;
+        accepted = enqueue_mouse_event({MOUSE_EVENT_REPORT,
+                                        current_physical_buttons.load(std::memory_order_relaxed),
+                                        step_x, step_y, 0, 0, 0, 0, false}) && accepted;
         x -= step_x;
         y -= step_y;
     }
@@ -575,7 +857,118 @@ static void send_mouse_packet(const MouseEvent &event)
         0,
     };
     packet[12] = crc8(&packet[1], 11);
-    write_rp_uart(packet, sizeof(packet));
+    write_hid_uart(packet, sizeof(packet));
+}
+
+static bool enqueue_keyboard_event(const KeyboardEvent &event, bool supersede_backlog = false)
+{
+    if (keyboard_events == nullptr) {
+        return false;
+    }
+    const UBaseType_t pending = uxQueueMessagesWaiting(keyboard_events);
+    if (supersede_backlog && pending >= RELEASE_BACKLOG_LIMIT) {
+        saturating_add(keyboard_queue_drop_count, static_cast<uint32_t>(pending));
+        xQueueReset(keyboard_events);
+    }
+    if (xQueueSend(keyboard_events, &event, 0) != pdPASS) {
+        // Full boot reports are state snapshots. Retaining the newest state
+        // is safer than retaining old transitions and losing a final release.
+        const UBaseType_t stale = uxQueueMessagesWaiting(keyboard_events);
+        saturating_add(keyboard_queue_drop_count, static_cast<uint32_t>(stale));
+        xQueueReset(keyboard_events);
+        if (xQueueSend(keyboard_events, &event, 0) != pdPASS) {
+            saturating_increment(keyboard_queue_drop_count);
+            return false;
+        }
+    }
+    record_queue_high_water(keyboard_events, keyboard_queue_high_water);
+    return true;
+}
+
+static bool keyboard_report_contains(const pm_hid_keyboard_report_t &report,
+                                     uint8_t key)
+{
+    for (size_t index = 2; index < sizeof(report.bytes); ++index) {
+        if (report.bytes[index] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool keyboard_report_has_pressed_keys(const pm_hid_keyboard_report_t &report)
+{
+    if (report.bytes[0] != 0) {
+        return true;
+    }
+    for (size_t index = 2; index < sizeof(report.bytes); ++index) {
+        if (report.bytes[index] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool keyboard_report_releases(const pm_hid_keyboard_report_t &previous,
+                                     const pm_hid_keyboard_report_t &current)
+{
+    if ((previous.bytes[0] & static_cast<uint8_t>(~current.bytes[0])) != 0) {
+        return true;
+    }
+    for (size_t index = 2; index < sizeof(previous.bytes); ++index) {
+        const uint8_t key = previous.bytes[index];
+        if (key != 0 && !keyboard_report_contains(current, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool keyboard_report_presses_lock_key(
+    const pm_hid_keyboard_report_t &previous,
+    const pm_hid_keyboard_report_t &current)
+{
+    static constexpr uint8_t LOCK_KEYS[] = {0x39, 0x47, 0x53};
+    for (const uint8_t key : LOCK_KEYS) {
+        if (keyboard_report_contains(current, key) &&
+            !keyboard_report_contains(previous, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void enqueue_mouse_disconnect()
+{
+    if (mouse_events == nullptr) {
+        return;
+    }
+    xQueueReset(mouse_events);
+    const MouseEvent neutral = {
+        MOUSE_EVENT_DISCONNECTED, 0, 0, 0, 0, 0,
+        MOUSE_FLAG_REPORT_PROTOCOL, esp_timer_get_time(), true,
+    };
+    if (xQueueSend(mouse_events, &neutral, 0) != pdPASS) {
+        saturating_increment(mouse_queue_drop_count);
+    }
+    record_queue_high_water(mouse_events, mouse_queue_high_water);
+}
+
+static void enqueue_keyboard_disconnect(uint8_t source_index)
+{
+    if (keyboard_events == nullptr || source_index >= MAX_KEYBOARD_INTERFACES) {
+        return;
+    }
+    KeyboardEvent neutral = {};
+    neutral.received_us = esp_timer_get_time();
+    neutral.source_index = source_index;
+    neutral.disconnect = true;
+    memset(&last_physical_keyboard_inputs[source_index], 0,
+           sizeof(last_physical_keyboard_inputs[source_index]));
+    // A source disconnect must not erase queued state from another keyboard.
+    // The generic newest-snapshot overflow policy remains safe because this
+    // event identifies exactly which source becomes neutral.
+    (void)enqueue_keyboard_event(neutral, false);
 }
 
 static void pm_protocol_output(const uint8_t *bytes, size_t length)
@@ -765,7 +1158,7 @@ static void drop_queued_rp_commands()
     size_t retained_count = 0;
     PmCommand pending = {};
     while (xQueueReceive(pm_commands, &pending, 0) == pdPASS) {
-        if (pending.reply_route == PmReplyRoute::DirectUart && retained_count < 4) {
+        if (pending.reply_route != PmReplyRoute::Rp2040 && retained_count < 4) {
             retained[retained_count++] = pending;
         }
     }
@@ -856,6 +1249,9 @@ static void handle_control_packet(const uint8_t *packet, size_t length)
         rp_response_reset_requested = true;
         rp_reset_ack_requested = true;
         xQueueReset(rp_response_acks);
+    } else if (type == LINK_TYPE_HID_UART_PROBE_ACK) {
+        dedicated_hid_tx_to_rp_ready.store(true, std::memory_order_release);
+        host_status_dirty.store(true, std::memory_order_release);
     }
 }
 
@@ -904,13 +1300,13 @@ static void pm_command_task(void *)
     while (true) {
         PmCommand command = {};
         if (xQueueReceive(pm_commands, &command, portMAX_DELAY) == pdPASS) {
-            state_protocol_process_line(command.data, command.length,
-                                        command.reply_route == PmReplyRoute::DirectUart
-                                            ? StateProtocolRoute::DirectUart
-                                            : StateProtocolRoute::Rp2040,
-                                        command.reply_route == PmReplyRoute::DirectUart
-                                            ? direct_uart_output : pm_protocol_output);
-            state_protocol_flush_events();
+            StateProtocolRoute route = StateProtocolRoute::Rp2040;
+            ProtocolOutputCallback output = pm_protocol_output;
+            if (command.reply_route == PmReplyRoute::DirectUart) {
+                route = StateProtocolRoute::DirectUart;
+                output = direct_uart_output;
+            }
+            state_protocol_process_line(command.data, command.length, route, output);
         }
     }
 }
@@ -923,85 +1319,996 @@ static void profile_reload_task(void *)
     }
 }
 
+static void background_flush_task(void *)
+{
+    while (true) {
+        if (host_status_dirty.exchange(false, std::memory_order_acq_rel)) {
+            state_protocol_mark_host_changed();
+        }
+        state_protocol_flush_runtime_persistence();
+        state_protocol_flush_events();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+struct RustRuntimeVisibleState {
+    bool macro_enabled;
+    bool streaming;
+    bool crouching;
+    bool keyboard_crouch;
+    bool keyboard_ads;
+    char active_profile[64];
+};
+
+static RustRuntimeVisibleState rust_runtime_visible_state()
+{
+    RustRuntimeVisibleState state = {
+        .macro_enabled = profile_runtime_macro_enabled(),
+        .streaming = profile_runtime_is_streaming(),
+        .crouching = profile_runtime_is_crouching(),
+        .keyboard_crouch = profile_runtime_keyboard_crouch(),
+        .keyboard_ads = profile_runtime_keyboard_ads(),
+        .active_profile = {},
+    };
+    const char *active_profile = profile_runtime_active_profile();
+    if (active_profile != nullptr) {
+        strncpy(state.active_profile, active_profile,
+                sizeof(state.active_profile) - 1);
+    }
+    return state;
+}
+
+static bool rust_runtime_visible_state_changed(
+    const RustRuntimeVisibleState &before,
+    const RustRuntimeVisibleState &after)
+{
+    return before.macro_enabled != after.macro_enabled ||
+           before.streaming != after.streaming ||
+           before.crouching != after.crouching ||
+           before.keyboard_crouch != after.keyboard_crouch ||
+           before.keyboard_ads != after.keyboard_ads ||
+           strcmp(before.active_profile, after.active_profile) != 0;
+}
+
+static void persist_profile_runtime_edges()
+{
+    bool macro_enabled = true;
+    if (profile_runtime_take_macro_enabled_change(&macro_enabled)) {
+        state_protocol_store_macro_enabled(macro_enabled);
+    }
+    char active_profile[64] = {};
+    if (profile_runtime_take_active_profile_change(
+            active_profile, sizeof(active_profile))) {
+        state_protocol_store_active_profile(active_profile);
+    }
+}
+
+static void process_physical_mouse_runtime(const MouseEvent &event)
+{
+    current_physical_buttons.store(event.buttons, std::memory_order_relaxed);
+    const bool apex_active = state_protocol_active_game() != nullptr &&
+                             state_protocol_active_game()[0] == 'A';
+    if (apex_active) {
+        apex_runtime_on_mouse_report(event.buttons, event.x, event.y,
+                                     static_cast<int8_t>(event.wheel));
+        if (apex_runtime_has_runtime_change()) {
+            state_protocol_mark_runtime_changed();
+        }
+        return;
+    }
+
+    const RustRuntimeVisibleState before = rust_runtime_visible_state();
+    profile_runtime_on_mouse_report(event.buttons,
+                                    static_cast<int8_t>(event.wheel));
+    const RustRuntimeVisibleState after = rust_runtime_visible_state();
+    persist_profile_runtime_edges();
+    if (rust_runtime_visible_state_changed(before, after)) {
+        state_protocol_mark_runtime_changed();
+    }
+}
+
+static void publish_pending_keyboard_state()
+{
+    pm_hid_keyboard_report_t merged = {};
+    if (hid_keyboard_layers_take_merged(&keyboard_layers, &merged)) {
+        send_keyboard_packet(merged.bytes);
+    }
+}
+
+static void release_generated_keyboard_state()
+{
+    const pm_hid_keyboard_report_t neutral = {};
+    if (hid_keyboard_layers_set_generated(&keyboard_layers, &neutral)) {
+        publish_pending_keyboard_state();
+    }
+}
+
+static bool keyboard_report_contains_usage(
+    const pm_hid_keyboard_report_t &report, uint8_t usage)
+{
+    if (usage < 0x04) return false;
+    for (size_t index = 2; index < sizeof(report.bytes); ++index) {
+        if (report.bytes[index] == usage) return true;
+    }
+    return false;
+}
+
+static void process_physical_key_edge(uint8_t usage, bool pressed)
+{
+    const char *label = pm_hid_keyboard_usage_label(usage);
+    if (label == nullptr) return;
+    if (state_protocol_active_game() != nullptr &&
+        state_protocol_active_game()[0] == 'A') {
+        apex_runtime_on_physical_keyboard_binding(label, pressed);
+        if (apex_runtime_has_runtime_change()) {
+            state_protocol_mark_runtime_changed();
+        }
+    } else {
+        const RustRuntimeVisibleState before = rust_runtime_visible_state();
+        profile_runtime_on_keyboard_binding(label, pressed);
+        const RustRuntimeVisibleState after = rust_runtime_visible_state();
+        persist_profile_runtime_edges();
+        if (rust_runtime_visible_state_changed(before, after)) {
+            state_protocol_mark_runtime_changed();
+        }
+    }
+    if (pressed) {
+        state_protocol_capture_physical_binding(usage, label);
+    }
+}
+
+static void process_physical_keyboard_runtime(
+    const pm_hid_keyboard_report_t &report)
+{
+    const uint8_t previous_modifiers = last_runtime_physical_keyboard.bytes[0];
+    const uint8_t modifiers = report.bytes[0];
+    for (uint8_t bit = 0; bit < 8; ++bit) {
+        const uint8_t mask = static_cast<uint8_t>(1u << bit);
+        if ((previous_modifiers & mask) != 0 && (modifiers & mask) == 0) {
+            process_physical_key_edge(static_cast<uint8_t>(0xE0u + bit), false);
+        }
+    }
+    for (size_t index = 2; index < sizeof(last_runtime_physical_keyboard.bytes); ++index) {
+        const uint8_t usage = last_runtime_physical_keyboard.bytes[index];
+        if (usage >= 0x04 && !keyboard_report_contains_usage(report, usage)) {
+            process_physical_key_edge(usage, false);
+        }
+    }
+    for (uint8_t bit = 0; bit < 8; ++bit) {
+        const uint8_t mask = static_cast<uint8_t>(1u << bit);
+        if ((previous_modifiers & mask) == 0 && (modifiers & mask) != 0) {
+            process_physical_key_edge(static_cast<uint8_t>(0xE0u + bit), true);
+        }
+    }
+    for (size_t index = 2; index < sizeof(report.bytes); ++index) {
+        const uint8_t usage = report.bytes[index];
+        if (usage >= 0x04 &&
+            !keyboard_report_contains_usage(last_runtime_physical_keyboard, usage)) {
+            process_physical_key_edge(usage, true);
+        }
+    }
+    last_runtime_physical_keyboard = report;
+}
+
 static void mouse_uart_task(void *)
 {
     uint32_t last_heartbeat = esp_log_timestamp();
+    bool apex_was_active = state_protocol_active_game() != nullptr &&
+                           state_protocol_active_game()[0] == 'A';
     while (true) {
         // Keep one scheduler tick between report batches so the USB host and
         // idle task remain runnable even when reports are already queued.
         vTaskDelay(pdMS_TO_TICKS(1));
-        // Persist only the latest runtime state outside the HID callback.  A
-        // flash commit here no longer delays mouse reports or profile binds.
-        state_protocol_flush_runtime_persistence();
-        state_protocol_flush_events();
+        KeyboardEvent keyboard_event = {};
+        while (xQueueReceive(keyboard_events, &keyboard_event, 0) == pdPASS) {
+            record_report_age(keyboard_event.received_us);
+            if (keyboard_event.source_index >= MAX_KEYBOARD_INTERFACES) {
+                continue;
+            }
+            physical_keyboard_sources[keyboard_event.source_index] =
+                keyboard_event.disconnect ? pm_hid_keyboard_report_t{} : keyboard_event.report;
+            pm_hid_keyboard_report_t physical_merged = {};
+            (void)hid_keyboard_merge_sources(physical_keyboard_sources,
+                                             MAX_KEYBOARD_INTERFACES,
+                                             &physical_merged);
+            (void)hid_keyboard_layers_set_physical(&keyboard_layers, &physical_merged);
+            // The physical report is forwarded first. Runtime binding work and
+            // capture bookkeeping never delay the keyboard packet to RP2040.
+            publish_pending_keyboard_state();
+            process_physical_keyboard_runtime(physical_merged);
+        }
+
         MouseEvent event = {};
-        // Prepared profiles use the source macro's 1 ms smoothing cadence.
-        // The explicit scheduler tick above keeps that cadence while the
-        // queue read remains non-blocking for low-latency physical reports.
-        // The task already yields at the top of every iteration.  A blocking
-        // queue receive would add this task to the queue's waiting-list while
-        // the USB host is still bringing up its callbacks; use a non-blocking
-        // read so the report path cannot touch that list during startup.
-        const TickType_t receive_timeout = 0;
-        const bool has_physical_event = xQueueReceive(mouse_events, &event, receive_timeout) == pdPASS;
+        while (xQueueReceive(mouse_events, &event, 0) == pdPASS) {
+            record_report_age(event.received_us);
+            if (event.type == MOUSE_EVENT_REPORT && event.physical) {
+                process_physical_mouse_runtime(event);
+                uint8_t output_buttons = current_physical_buttons.load(std::memory_order_relaxed);
+                if (!(state_protocol_active_game() != nullptr &&
+                      state_protocol_active_game()[0] == 'A')) {
+                    (void)profile_runtime_take_output_buttons(esp_timer_get_time(), &output_buttons);
+                }
+                event.buttons = output_buttons;
+            } else if (event.type == MOUSE_EVENT_DISCONNECTED) {
+                current_physical_buttons.store(0, std::memory_order_relaxed);
+                state_protocol_mark_runtime_changed();
+            }
+            send_mouse_packet(event);
+        }
+
         const int64_t now_us = esp_timer_get_time();
         const bool apex_active = state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A';
-        if (apex_active) apex_runtime_tick();
-        uint8_t output_buttons = current_physical_buttons;
-        const bool output_buttons_changed = apex_active ? false : profile_runtime_take_output_buttons(now_us, &output_buttons);
-        if (has_physical_event && event.type == MOUSE_EVENT_REPORT) {
-            event.buttons = output_buttons;
+        if (apex_was_active && !apex_active) {
+            // A generated E/Space/W/Shift state belongs only to Apex.  Publish
+            // a neutral generated layer on the very first Rust iteration so
+            // no synthetic key can remain held across a context switch.
+            release_generated_keyboard_state();
         }
+        apex_was_active = apex_active;
+        if (apex_active) {
+            apex_runtime_tick(now_us);
+            if (apex_runtime_has_runtime_change()) {
+                state_protocol_mark_runtime_changed();
+            }
+        }
+        uint8_t output_buttons = current_physical_buttons.load(std::memory_order_relaxed);
+        const bool output_buttons_changed = apex_active ? false : profile_runtime_take_output_buttons(now_us, &output_buttons);
         int16_t macro_x = 0;
         int16_t macro_y = 0;
         const bool has_macro_event = apex_active
             ? apex_runtime_take_mouse_delta(&macro_x, &macro_y)
             : profile_runtime_take_due(now_us, &macro_x, &macro_y);
-        if (has_macro_event && has_physical_event && event.type == MOUSE_EVENT_REPORT) {
-            event.x += macro_x;
-            event.y += macro_y;
-        } else if (has_macro_event) {
-            event = {MOUSE_EVENT_REPORT, output_buttons, macro_x, macro_y, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL};
-        }
-        if (has_physical_event || has_macro_event) {
-            send_mouse_packet(event);
+        if (has_macro_event) {
+            send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, macro_x, macro_y, 0, 0,
+                               MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
         } else if (output_buttons_changed) {
-            send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, 0, 0, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL});
+            send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, 0, 0, 0, 0,
+                               MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
         }
         if (apex_active) {
-            uint8_t keyboard_report[8] = {};
-            if (apex_runtime_take_keyboard_report(keyboard_report)) {
-                send_keyboard_packet(keyboard_report);
+            pm_hid_keyboard_report_t generated = {};
+            if (apex_runtime_take_keyboard_report(generated.bytes)) {
+                (void)hid_keyboard_layers_set_generated(&keyboard_layers, &generated);
+                publish_pending_keyboard_state();
             }
         }
         const uint32_t now = esp_log_timestamp();
         if (now - last_heartbeat >= MOUSE_HEARTBEAT_MS) {
-            send_mouse_packet({MOUSE_EVENT_HEARTBEAT, 0, 0, 0, 0, 0, 0});
+            send_mouse_packet({MOUSE_EVENT_HEARTBEAT, 0, 0, 0, 0, 0, 0,
+                               now_us, false});
             last_heartbeat = now;
-        }
-        static uint32_t reported_drops = 0;
-        if (reported_drops != mouse_events_dropped) {
-            reported_drops = mouse_events_dropped;
-            ESP_LOGW(TAG, "UART queue overflow: %" PRIu32 " mouse reports dropped", reported_drops);
         }
     }
 }
 
-static void deselect_mouse_if_active(hid_host_device_handle_t handle, const hid_host_dev_params_t &params)
+static hid_lifecycle_role_t role_for_protocol(hid_protocol_t protocol)
 {
-    if (active_mouse == handle) {
-        current_physical_buttons = 0;
-        state_protocol_mark_runtime_changed();
-        enqueue_mouse_event({MOUSE_EVENT_DISCONNECTED, 0, 0, 0, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL});
-        ++usb_host_event_count;
-        usb_host_last_event = MOUSE_EVENT_DISCONNECTED;
-        active_mouse = nullptr;
-        active_mouse_addr = 0;
-        active_mouse_iface = 0;
-        state_protocol_mark_host_changed();
-        ESP_LOGI(TAG, "USB mouse disconnected");
+    if (protocol == HID_PROTOCOL_MOUSE) return HID_LIFECYCLE_MOUSE;
+    if (protocol == HID_PROTOCOL_KEYBOARD) return HID_LIFECYCLE_KEYBOARD;
+    return HID_LIFECYCLE_ROLE_COUNT;
+}
+
+static size_t keyboard_index_for_role(hid_lifecycle_role_t role)
+{
+    return static_cast<size_t>(role) - static_cast<size_t>(HID_LIFECYCLE_KEYBOARD);
+}
+
+static hid_lifecycle_role_t keyboard_role_for_index(size_t index)
+{
+    return static_cast<hid_lifecycle_role_t>(
+        static_cast<size_t>(HID_LIFECYCLE_KEYBOARD) + index);
+}
+
+static uintptr_t lifecycle_handle(hid_host_device_handle_t handle)
+{
+    return reinterpret_cast<uintptr_t>(handle);
+}
+
+static hid_host_device_handle_t &active_handle_for_role(hid_lifecycle_role_t role)
+{
+    if (role == HID_LIFECYCLE_MOUSE) return active_mouse;
+    return active_keyboards[keyboard_index_for_role(role)];
+}
+
+static hid_lifecycle_role_t role_for_handle(hid_host_device_handle_t handle)
+{
+    const uintptr_t value = lifecycle_handle(handle);
+    hid_lifecycle_role_t role = HID_LIFECYCLE_ROLE_COUNT;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    for (int index = 0; index < HID_LIFECYCLE_ROLE_COUNT; ++index) {
+        const auto candidate = static_cast<hid_lifecycle_role_t>(index);
+        if (hid_lifecycle_handle(&hid_lifecycle, candidate) == value) {
+            role = candidate;
+            break;
+        }
     }
-    (void)params;
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return role;
+}
+
+static bool reserve_hid_slot(hid_lifecycle_role_t role,
+                             hid_host_device_handle_t handle,
+                             const hid_host_dev_params_t &params,
+                             const pm_hid_keyboard_nkro_layout_t *nkro_layout,
+                             bool bloody_boot_interface)
+{
+    bool reserved = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    reserved = hid_lifecycle_reserve(&hid_lifecycle, role, lifecycle_handle(handle));
+    if (reserved) {
+        active_handle_for_role(role) = handle;
+        hid_close_states[role] = {};
+        hid_transfer_recovery_states[role] = {};
+        if (role == HID_LIFECYCLE_MOUSE) {
+            active_mouse_addr = params.addr;
+            active_mouse_iface = params.iface_num;
+            latest_physical_buttons.store(0, std::memory_order_relaxed);
+        } else {
+            const size_t index = keyboard_index_for_role(role);
+            active_keyboard_addrs[index] = params.addr;
+            active_keyboard_ifaces[index] = params.iface_num;
+            active_keyboard_boot_interfaces[index] =
+                params.sub_class == HID_SUBCLASS_BOOT_INTERFACE;
+            keyboard_bloody_boot_interfaces[index] = bloody_boot_interface;
+            keyboard_report_has_ids[index] = false;
+            keyboard_report_ids[index] = 0;
+            if (nkro_layout != nullptr) {
+                keyboard_nkro_layouts[index] = *nkro_layout;
+            } else {
+                memset(&keyboard_nkro_layouts[index], 0,
+                       sizeof(keyboard_nkro_layouts[index]));
+            }
+            pm_hid_keyboard_led_mailbox_reconnect(
+                &keyboard_led_mailboxes[index]);
+            keyboard_interrupt_out_endpoints[index] = 0;
+            keyboard_led_out_generations[index] = 0;
+            keyboard_led_output_supported[index] = false;
+            keyboard_led_flow_states[index] = KEYBOARD_LED_FLOW_IDLE;
+            keyboard_led_pause_deadlines[index] = 0;
+            memset(&last_physical_keyboard_inputs[index], 0,
+                   sizeof(last_physical_keyboard_inputs[index]));
+            memset(&physical_keyboard_sources[index], 0,
+                   sizeof(physical_keyboard_sources[index]));
+        }
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return reserved;
+}
+
+static void release_open_reservation(hid_lifecycle_role_t role,
+                                     hid_host_device_handle_t handle)
+{
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    if (hid_lifecycle_release_open_failure(&hid_lifecycle, role, lifecycle_handle(handle))) {
+        active_handle_for_role(role) = nullptr;
+        hid_transfer_recovery_states[role] = {};
+        if (role == HID_LIFECYCLE_MOUSE) {
+            active_mouse_addr = 0;
+            active_mouse_iface = 0;
+        } else {
+            const size_t index = keyboard_index_for_role(role);
+            active_keyboard_addrs[index] = 0;
+            active_keyboard_ifaces[index] = 0;
+            active_keyboard_boot_interfaces[index] = false;
+            keyboard_bloody_boot_interfaces[index] = false;
+            memset(&keyboard_nkro_layouts[index], 0,
+                   sizeof(keyboard_nkro_layouts[index]));
+            pm_hid_keyboard_led_mailbox_reconnect(
+                &keyboard_led_mailboxes[index]);
+            keyboard_interrupt_out_endpoints[index] = 0;
+            keyboard_led_out_generations[index] = 0;
+            keyboard_led_output_supported[index] = false;
+            keyboard_led_flow_states[index] = KEYBOARD_LED_FLOW_IDLE;
+            keyboard_led_pause_deadlines[index] = 0;
+        }
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+}
+
+static bool publish_open_slot(hid_lifecycle_role_t role,
+                              hid_host_device_handle_t handle,
+                              const MouseReportDescriptor *mouse_descriptor)
+{
+    bool published = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    if (role == HID_LIFECYCLE_MOUSE && mouse_descriptor != nullptr &&
+        hid_lifecycle_state(&hid_lifecycle, role) == HID_LIFECYCLE_OPENING &&
+        hid_lifecycle_handle(&hid_lifecycle, role) == lifecycle_handle(handle)) {
+        active_mouse_descriptor = *mouse_descriptor;
+    }
+    published = hid_lifecycle_publish_open(&hid_lifecycle, role, lifecycle_handle(handle));
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return published;
+}
+
+static bool is_open_handle(hid_lifecycle_role_t role, hid_host_device_handle_t handle)
+{
+    bool open = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    open = hid_lifecycle_is_open(&hid_lifecycle, role) &&
+           hid_lifecycle_handle(&hid_lifecycle, role) == lifecycle_handle(handle);
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return open;
+}
+
+static bool mark_hid_closing(hid_lifecycle_role_t role,
+                             hid_host_device_handle_t handle,
+                             bool from_callback)
+{
+    bool tracked = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    tracked = hid_lifecycle_mark_closing(&hid_lifecycle, role, lifecycle_handle(handle));
+    if (tracked) {
+        HidCloseState &close = hid_close_states[role];
+        close.next_retry = 0;
+        if (from_callback) {
+            close.callback_seen = true;
+            ++close.callback_generation;
+        }
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return tracked;
+}
+
+static bool is_closing_handle(hid_lifecycle_role_t role,
+                              hid_host_device_handle_t handle)
+{
+    bool closing = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    closing = hid_lifecycle_state(&hid_lifecycle, role) == HID_LIFECYCLE_CLOSING &&
+              hid_lifecycle_handle(&hid_lifecycle, role) == lifecycle_handle(handle);
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return closing;
+}
+
+static bool finalize_hid_close(hid_lifecycle_role_t role,
+                               hid_host_device_handle_t handle)
+{
+    bool finalized = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    finalized = hid_lifecycle_finalize_close(&hid_lifecycle, role, lifecycle_handle(handle));
+    if (finalized) {
+        active_handle_for_role(role) = nullptr;
+        hid_close_states[role] = {};
+        hid_transfer_recovery_states[role] = {};
+        if (role == HID_LIFECYCLE_MOUSE) {
+            active_mouse_addr = 0;
+            active_mouse_iface = 0;
+            memset(&active_mouse_descriptor, 0, sizeof(active_mouse_descriptor));
+        } else {
+            const size_t index = keyboard_index_for_role(role);
+            active_keyboard_addrs[index] = 0;
+            active_keyboard_ifaces[index] = 0;
+            active_keyboard_boot_interfaces[index] = false;
+            keyboard_bloody_boot_interfaces[index] = false;
+            keyboard_report_has_ids[index] = false;
+            keyboard_report_ids[index] = 0;
+            memset(&keyboard_nkro_layouts[index], 0,
+                   sizeof(keyboard_nkro_layouts[index]));
+            pm_hid_keyboard_led_mailbox_reconnect(
+                &keyboard_led_mailboxes[index]);
+            keyboard_interrupt_out_endpoints[index] = 0;
+            keyboard_led_out_generations[index] = 0;
+            keyboard_led_output_supported[index] = false;
+            keyboard_led_flow_states[index] = KEYBOARD_LED_FLOW_IDLE;
+            keyboard_led_pause_deadlines[index] = 0;
+        }
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    if (finalized) host_status_dirty.store(true, std::memory_order_release);
+    return finalized;
+}
+
+static void neutralize_hid_role(hid_lifecycle_role_t role, bool detached)
+{
+    if (role == HID_LIFECYCLE_MOUSE) {
+        latest_physical_buttons.store(0, std::memory_order_relaxed);
+        current_physical_buttons.store(0, std::memory_order_relaxed);
+        enqueue_mouse_disconnect();
+        usb_host_last_event.store(MOUSE_EVENT_DISCONNECTED, std::memory_order_relaxed);
+    } else {
+        const size_t index = keyboard_index_for_role(role);
+        enqueue_keyboard_disconnect(static_cast<uint8_t>(index));
+        usb_host_last_event.store(MOUSE_EVENT_DISCONNECTED, std::memory_order_relaxed);
+    }
+    if (detached) {
+        saturating_increment(device_detach_count);
+    }
+    saturating_increment(usb_host_event_count);
+}
+
+static void close_from_disconnect_callback(hid_lifecycle_role_t role,
+                                           hid_host_device_handle_t handle)
+{
+    if (!is_closing_handle(role, handle)) {
+        neutralize_hid_role(role, true);
+    }
+    if (!mark_hid_closing(role, handle, true)) {
+        return;
+    }
+    // Only app_main calls blocking HID class/close APIs. This callback can run
+    // concurrently with a keyboard LED SET_REPORT; deferring the second
+    // close keeps the interface allocated until that control transfer exits.
+    host_status_dirty.store(true, std::memory_order_release);
+}
+
+static void recover_from_transfer_error(hid_lifecycle_role_t role,
+                                        hid_host_device_handle_t handle)
+{
+    if (role == HID_LIFECYCLE_ROLE_COUNT || is_closing_handle(role, handle)) {
+        return;
+    }
+    if (role != HID_LIFECYCLE_MOUSE) {
+        const size_t index = keyboard_index_for_role(role);
+        bool led_write_caused_error = false;
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        led_write_caused_error = pm_hid_keyboard_led_mailbox_on_transfer_error(
+            &keyboard_led_mailboxes[index]);
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        if (led_write_caused_error) {
+            // The Output request did not survive until the next healthy input
+            // report. Open the LED circuit until reconnect; input recovery is
+            // independent and remains higher priority.
+            saturating_increment(keyboard_led_failure_count);
+        }
+    }
+    // HID 1.2.0 does not resubmit a failed IN transfer. Publish a neutral
+    // state now, but retain the open interface so app_main can stop/start only
+    // this endpoint. The mouse and every other hub interface remain active.
+    neutralize_hid_role(role, false);
+    usb_host_last_event.store(MOUSE_EVENT_ERROR, std::memory_order_relaxed);
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    if (hid_lifecycle_is_open(&hid_lifecycle, role) &&
+        hid_lifecycle_handle(&hid_lifecycle, role) == lifecycle_handle(handle)) {
+        HidTransferRecoveryState &recovery = hid_transfer_recovery_states[role];
+        recovery.pending = true;
+        recovery.attempts = 0;
+        recovery.next_retry = 0;
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    host_status_dirty.store(true, std::memory_order_release);
+}
+
+static void retry_hid_transfer_recovery(hid_lifecycle_role_t role, TickType_t now)
+{
+    hid_host_device_handle_t handle = nullptr;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    HidTransferRecoveryState &recovery = hid_transfer_recovery_states[role];
+    if (recovery.pending && hid_lifecycle_is_open(&hid_lifecycle, role) &&
+        (recovery.next_retry == 0 ||
+         static_cast<int32_t>(now - recovery.next_retry) >= 0)) {
+        handle = active_handle_for_role(role);
+        recovery.next_retry = now + pdMS_TO_TICKS(HID_TRANSFER_RECOVERY_RETRY_MS);
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    if (handle == nullptr) {
+        return;
+    }
+
+    const esp_err_t stop_result = hid_host_device_stop(handle);
+    const esp_err_t start_result =
+        stop_result == ESP_OK ? hid_host_device_start(handle) : stop_result;
+    bool recovered = false;
+    bool escalate = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    HidTransferRecoveryState &after = hid_transfer_recovery_states[role];
+    const bool still_same_open = hid_lifecycle_is_open(&hid_lifecycle, role) &&
+                                 active_handle_for_role(role) == handle;
+    if (still_same_open && stop_result == ESP_OK && start_result == ESP_OK) {
+        after = {};
+        recovered = true;
+    } else if (still_same_open) {
+        if (after.attempts != UINT8_MAX) {
+            ++after.attempts;
+        }
+        if (after.attempts >= HID_TRANSFER_RECOVERY_MAX_ATTEMPTS) {
+            after.pending = false;
+            escalate = true;
+        }
+    } else {
+        after = {};
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+
+    if (recovered) {
+        saturating_increment(transfer_recovery_success_count);
+        state_protocol_mark_host_changed();
+    } else if (escalate) {
+        saturating_increment(transfer_recovery_failure_count);
+        // A whole-root recycle is disruptive, but it is used only after three
+        // local endpoint restarts fail. This is an explicit recovery period,
+        // not part of the normal physical-input fast path.
+        (void)mark_hid_closing(role, handle, false);
+        runtime_root_recovery_requested.store(true, std::memory_order_release);
+    }
+    host_status_dirty.store(true, std::memory_order_release);
+}
+
+static void retry_pending_hid_transfer_recoveries()
+{
+    const TickType_t now = xTaskGetTickCount();
+    for (int role = 0; role < HID_LIFECYCLE_ROLE_COUNT; ++role) {
+        retry_hid_transfer_recovery(static_cast<hid_lifecycle_role_t>(role), now);
+    }
+}
+
+static void retry_hid_close(hid_lifecycle_role_t role, TickType_t now)
+{
+    hid_host_device_handle_t handle = nullptr;
+    uint32_t generation_before = 0;
+    bool callback_seen_before = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    HidCloseState &close = hid_close_states[role];
+    if (hid_lifecycle_state(&hid_lifecycle, role) == HID_LIFECYCLE_CLOSING &&
+        (close.next_retry == 0 || static_cast<int32_t>(now - close.next_retry) >= 0)) {
+        handle = active_handle_for_role(role);
+        generation_before = close.callback_generation;
+        callback_seen_before = close.callback_seen;
+        close.next_retry = now + pdMS_TO_TICKS(HID_CLOSE_RETRY_MS);
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    if (handle == nullptr) {
+        return;
+    }
+
+    const esp_err_t result = hid_host_device_close(handle);
+    bool may_finalize = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    HidCloseState &close_after = hid_close_states[role];
+    const bool still_closing =
+        hid_lifecycle_state(&hid_lifecycle, role) == HID_LIFECYCLE_CLOSING &&
+        hid_lifecycle_handle(&hid_lifecycle, role) == lifecycle_handle(handle);
+    const bool callback_ran = close_after.callback_generation != generation_before;
+    if (still_closing && result == ESP_OK && callback_seen_before && !callback_ran) {
+        may_finalize = true;
+    } else if (still_closing && result != ESP_OK) {
+        ++close_after.failures;
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    if (may_finalize) {
+        (void)finalize_hid_close(role, handle);
+    }
+}
+
+static void retry_pending_hid_closes()
+{
+    const TickType_t now = xTaskGetTickCount();
+    for (int role = 0; role < HID_LIFECYCLE_ROLE_COUNT; ++role) {
+        retry_hid_close(static_cast<hid_lifecycle_role_t>(role), now);
+    }
+}
+
+static bool request_keyboard_led_input_pause(
+    size_t index, hid_lifecycle_role_t role,
+    hid_host_device_handle_t handle)
+{
+    bool reserved = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    const bool physical_keyboard =
+        active_keyboard_addrs[index] != 0 &&
+        (active_mouse_addr == 0 ||
+         active_keyboard_addrs[index] != active_mouse_addr);
+    if (hid_lifecycle_is_open(&hid_lifecycle, role) &&
+        active_keyboards[index] == handle && physical_keyboard &&
+        active_keyboard_boot_interfaces[index] &&
+        !keyboard_bloody_boot_interfaces[index] &&
+        keyboard_led_output_supported[index] &&
+        keyboard_interrupt_out_endpoints[index] == 0 &&
+        keyboard_led_flow_states[index] == KEYBOARD_LED_FLOW_IDLE) {
+        keyboard_led_flow_states[index] =
+            KEYBOARD_LED_FLOW_PAUSE_REQUESTED;
+        keyboard_led_pause_deadlines[index] =
+            xTaskGetTickCount() +
+            pdMS_TO_TICKS(KEYBOARD_LED_PAUSE_FAILSAFE_MS);
+        reserved = true;
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    if (!reserved) {
+        return false;
+    }
+
+    const esp_err_t result = hid_host_device_request_input_pause(handle);
+    if (result == ESP_OK) {
+        return true;
+    }
+
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    if (hid_lifecycle_is_open(&hid_lifecycle, role) &&
+        active_keyboards[index] == handle &&
+        keyboard_led_flow_states[index] ==
+            KEYBOARD_LED_FLOW_PAUSE_REQUESTED) {
+        keyboard_led_flow_states[index] = KEYBOARD_LED_FLOW_IDLE;
+        keyboard_led_pause_deadlines[index] = 0;
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return false;
+}
+
+static void service_keyboard_led_output()
+{
+    for (size_t index = 0; index < MAX_KEYBOARD_INTERFACES; ++index) {
+        hid_host_device_handle_t handle = nullptr;
+        uint8_t report = 0;
+        uint32_t generation = 0;
+        bool interrupt_out = false;
+        bool bloody_boot_interface = false;
+        bool request_input_pause = false;
+        bool resume_without_report = false;
+        const hid_lifecycle_role_t role = keyboard_role_for_index(index);
+        const TickType_t now = xTaskGetTickCount();
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        const bool physical_keyboard =
+            active_keyboard_addrs[index] != 0 &&
+            (active_mouse_addr == 0 || active_keyboard_addrs[index] != active_mouse_addr);
+        if (hid_lifecycle_is_open(&hid_lifecycle, role) &&
+            active_keyboard_boot_interfaces[index] && physical_keyboard &&
+            keyboard_led_output_supported[index]) {
+            handle = active_keyboards[index];
+            bloody_boot_interface = keyboard_bloody_boot_interfaces[index];
+            interrupt_out = PHYSICAL_KEYBOARD_LED_INTERRUPT_OUT_ENABLED &&
+                            !bloody_boot_interface &&
+                            keyboard_interrupt_out_endpoints[index] != 0;
+            if (bloody_boot_interface) {
+                if (!pm_hid_keyboard_led_mailbox_try_begin(
+                        &keyboard_led_mailboxes[index], &report,
+                        &generation)) {
+                    handle = nullptr;
+                }
+            } else if (interrupt_out) {
+                if (pm_hid_keyboard_led_mailbox_try_begin(
+                        &keyboard_led_mailboxes[index], &report,
+                        &generation)) {
+                    keyboard_led_out_generations[index] = generation;
+                } else {
+                    handle = nullptr;
+                }
+            } else if (keyboard_led_flow_states[index] ==
+                       KEYBOARD_LED_FLOW_INPUT_PAUSED) {
+                if (!pm_hid_keyboard_led_mailbox_try_begin(
+                        &keyboard_led_mailboxes[index], &report,
+                        &generation)) {
+                    resume_without_report =
+                        static_cast<int32_t>(
+                            now - keyboard_led_pause_deadlines[index]) >= 0;
+                }
+            } else if (keyboard_led_flow_states[index] ==
+                           KEYBOARD_LED_FLOW_IDLE &&
+                       pm_hid_keyboard_led_mailbox_has_pending(
+                           &keyboard_led_mailboxes[index])) {
+                request_input_pause = true;
+            }
+        }
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        if (handle == nullptr) continue;
+
+        if (bloody_boot_interface) {
+            // Match Windows: keep Bloody's boot IN endpoint active while
+            // SET_REPORT(Output, ID 0) targets the same interface. On this
+            // firmware revision the boot endpoint also carries live keys, so
+            // the transfer must never be stop/started around an LED update.
+            const esp_err_t result = hid_class_request_set_report(
+                handle, HID_REPORT_TYPE_OUTPUT, 0, &report, sizeof(report));
+            bool still_same_open = false;
+            portENTER_CRITICAL(&hid_lifecycle_lock);
+            still_same_open = hid_lifecycle_is_open(&hid_lifecycle, role) &&
+                              active_keyboards[index] == handle;
+            if (still_same_open) {
+                pm_hid_keyboard_led_mailbox_finish(
+                    &keyboard_led_mailboxes[index], generation,
+                    result == ESP_OK);
+            }
+            portEXIT_CRITICAL(&hid_lifecycle_lock);
+            if (still_same_open) {
+                if (result == ESP_OK) {
+                    saturating_increment(keyboard_led_apply_count);
+                } else {
+                    saturating_increment(keyboard_led_failure_count);
+                }
+                host_status_dirty.store(true, std::memory_order_release);
+            }
+            continue;
+        }
+
+        if (request_input_pause) {
+            (void)request_keyboard_led_input_pause(index, role, handle);
+            continue;
+        }
+
+        if (interrupt_out) {
+            // Preferred path: queue asynchronously on a distinct OUT endpoint.
+            const esp_err_t result = hid_host_device_send_output_report(
+                handle, &report, sizeof(report));
+            if (result == ESP_OK) continue;
+
+            bool still_same_open = false;
+            portENTER_CRITICAL(&hid_lifecycle_lock);
+            still_same_open = hid_lifecycle_is_open(&hid_lifecycle, role) &&
+                              active_keyboards[index] == handle;
+            if (still_same_open) {
+                keyboard_led_out_generations[index] = 0;
+                pm_hid_keyboard_led_mailbox_finish(
+                    &keyboard_led_mailboxes[index], generation, false);
+            }
+            portEXIT_CRITICAL(&hid_lifecycle_lock);
+            if (still_same_open) {
+                saturating_increment(keyboard_led_failure_count);
+            }
+            host_status_dirty.store(true, std::memory_order_release);
+            continue;
+        }
+
+        if (generation == 0 && !resume_without_report) {
+            continue;
+        }
+
+        // Bloody accepts the Windows SET_REPORT(Output, ID 0, one byte)
+        // sequence on EP0, but its boot IN path must be idle at the exact
+        // transaction boundary. The interface callback pauses only after
+        // delivering a complete input report; no transfer is canceled or
+        // flushed, and the newest mailbox value is applied immediately here.
+        esp_err_t report_result = ESP_OK;
+        if (generation != 0) {
+            report_result = hid_class_request_set_report(
+                handle, HID_REPORT_TYPE_OUTPUT, 0, &report,
+                sizeof(report));
+        }
+        const esp_err_t resume_result =
+            hid_host_device_resume_input(handle);
+        bool still_same_open = false;
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        still_same_open = hid_lifecycle_is_open(&hid_lifecycle, role) &&
+                           active_keyboards[index] == handle;
+        if (still_same_open) {
+            if (generation != 0) {
+                pm_hid_keyboard_led_mailbox_finish(
+                    &keyboard_led_mailboxes[index], generation,
+                    report_result == ESP_OK);
+            }
+            keyboard_led_flow_states[index] = KEYBOARD_LED_FLOW_IDLE;
+            keyboard_led_pause_deadlines[index] = 0;
+        }
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+
+        if (still_same_open && generation != 0) {
+            if (report_result == ESP_OK) {
+                saturating_increment(keyboard_led_apply_count);
+            } else {
+                saturating_increment(keyboard_led_failure_count);
+            }
+            host_status_dirty.store(true, std::memory_order_release);
+        }
+        if (still_same_open && resume_result != ESP_OK) {
+            saturating_increment(transfer_error_count);
+            recover_from_transfer_error(role, handle);
+        }
+    }
+}
+
+static bool expected_startup_hid_targets_ready()
+{
+    bool mouse_open = false;
+    uint8_t keyboard_sources = 0;
+    bool separate_keyboard_device = false;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    mouse_open = hid_lifecycle_is_open(&hid_lifecycle, HID_LIFECYCLE_MOUSE);
+    for (size_t index = 0; index < MAX_KEYBOARD_INTERFACES; ++index) {
+        if (hid_lifecycle_is_open(&hid_lifecycle, keyboard_role_for_index(index))) {
+            ++keyboard_sources;
+            if (!keyboard_bloody_boot_interfaces[index] &&
+                active_keyboard_addrs[index] != 0 &&
+                active_keyboard_addrs[index] != active_mouse_addr) {
+                separate_keyboard_device = true;
+            }
+        }
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return mouse_open && separate_keyboard_device &&
+           keyboard_sources >= USB_STARTUP_EXPECTED_KEYBOARD_SOURCES;
+}
+
+static bool startup_usb_teardown_complete()
+{
+    bool all_hid_idle = true;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    for (int role = 0; role < HID_LIFECYCLE_ROLE_COUNT; ++role) {
+        if (hid_lifecycle_state(&hid_lifecycle,
+                                static_cast<hid_lifecycle_role_t>(role)) != HID_LIFECYCLE_IDLE) {
+            all_hid_idle = false;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    if (!all_hid_idle) return false;
+
+    usb_host_lib_info_t info = {};
+    return usb_host_lib_info(&info) == ESP_OK && info.num_devices == 0;
+}
+
+static void publish_startup_recovery_status()
+{
+    bool changed = false;
+    const uint8_t phase = static_cast<uint8_t>(usb_startup_recovery.phase);
+    const uint8_t attempts = usb_startup_recovery_attempts(&usb_startup_recovery);
+    const uint32_t failures = usb_startup_recovery_failures(&usb_startup_recovery);
+    changed |= usb_startup_recovery_phase.exchange(phase, std::memory_order_acq_rel) != phase;
+    changed |= usb_startup_recovery_attempt_count.exchange(attempts,
+                                                           std::memory_order_acq_rel) != attempts;
+    changed |= usb_startup_recovery_failure_count.exchange(failures,
+                                                            std::memory_order_acq_rel) != failures;
+    if (changed) host_status_dirty.store(true, std::memory_order_release);
+}
+
+static void service_usb_startup_recovery()
+{
+    if (usb_startup_recovery_complete(&usb_startup_recovery)) return;
+
+    const uint32_t now = static_cast<uint32_t>(xTaskGetTickCount());
+    const bool targets_ready = expected_startup_hid_targets_ready();
+    const bool teardown_complete =
+        usb_startup_recovery.phase == USB_STARTUP_RECOVERY_ROOT_PORT_OFF &&
+        startup_usb_teardown_complete();
+    const usb_startup_recovery_action_t action = usb_startup_recovery_poll(
+        &usb_startup_recovery, now, targets_ready, teardown_complete,
+        static_cast<uint32_t>(pdMS_TO_TICKS(USB_STARTUP_ENUMERATION_TIMEOUT_MS)),
+        static_cast<uint32_t>(pdMS_TO_TICKS(USB_STARTUP_ROOT_PORT_OFF_MS)),
+        USB_STARTUP_MAX_RECOVERY_ATTEMPTS);
+
+    if (action != USB_STARTUP_RECOVERY_ACTION_NONE) {
+        const bool enable = action == USB_STARTUP_RECOVERY_ACTION_POWER_ON;
+        const esp_err_t result = usb_host_lib_set_root_port_power(enable);
+        usb_startup_recovery_action_result(
+            &usb_startup_recovery, action, result == ESP_OK, now,
+            static_cast<uint32_t>(pdMS_TO_TICKS(USB_STARTUP_ENUMERATION_TIMEOUT_MS)),
+            static_cast<uint32_t>(pdMS_TO_TICKS(USB_STARTUP_ROOT_PORT_OFF_MS)));
+    }
+    publish_startup_recovery_status();
+}
+
+static void service_runtime_root_recovery_request()
+{
+    if (!runtime_root_recovery_requested.exchange(false,
+                                                    std::memory_order_acq_rel)) {
+        return;
+    }
+    // Zero delay requests an immediate logical root-port recycle. The normal
+    // state machine still waits for complete HID teardown before powering the
+    // root port back on and bounds the number of enumeration attempts.
+    usb_startup_recovery_init(&usb_startup_recovery,
+                              static_cast<uint32_t>(xTaskGetTickCount()), 0);
+    publish_startup_recovery_status();
+}
+
+static bool normalize_keyboard_input(size_t source_index,
+                                     const uint8_t *data,
+                                     size_t length,
+                                     pm_hid_keyboard_report_t *report)
+{
+    if (source_index >= MAX_KEYBOARD_INTERFACES) return false;
+    pm_hid_keyboard_nkro_layout_t nkro_layout = {};
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    nkro_layout = keyboard_nkro_layouts[source_index];
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    if (nkro_layout.valid) {
+        return pm_hid_keyboard_normalize_nkro(
+            &nkro_layout, data, length, report);
+    }
+    if (length == sizeof(report->bytes)) {
+        return hid_keyboard_normalize_boot(data, length, false, 0, report);
+    }
+    if (length != sizeof(report->bytes) + 1U) {
+        return false;
+    }
+
+    uint8_t expected_id = data[0];
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    if (!keyboard_report_has_ids[source_index]) {
+        keyboard_report_has_ids[source_index] = true;
+        keyboard_report_ids[source_index] = expected_id;
+    } else {
+        expected_id = keyboard_report_ids[source_index];
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+    return hid_keyboard_normalize_boot(data, length, true, expected_id, report);
 }
 
 static void hid_interface_callback(hid_host_device_handle_t handle,
@@ -1009,58 +2316,160 @@ static void hid_interface_callback(hid_host_device_handle_t handle,
                                    void *arg)
 {
     (void)arg;
-    hid_host_dev_params_t params = {};
-    if (hid_host_device_get_params(handle, &params) != ESP_OK) {
+    const hid_lifecycle_role_t role = role_for_handle(handle);
+    if (event == HID_HOST_INTERFACE_EVENT_DISCONNECTED) {
+        if (role != HID_LIFECYCLE_ROLE_COUNT) {
+            close_from_disconnect_callback(role, handle);
+        }
         return;
     }
-    if (event == HID_HOST_INTERFACE_EVENT_DISCONNECTED) {
-        deselect_mouse_if_active(handle, params);
-        hid_host_device_close(handle);
+    if (event == HID_HOST_INTERFACE_EVENT_INPUT_PAUSED) {
+        if (role == HID_LIFECYCLE_ROLE_COUNT ||
+            role == HID_LIFECYCLE_MOUSE) {
+            return;
+        }
+        const size_t index = keyboard_index_for_role(role);
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        if (hid_lifecycle_is_open(&hid_lifecycle, role) &&
+            active_keyboards[index] == handle &&
+            keyboard_led_flow_states[index] ==
+                KEYBOARD_LED_FLOW_PAUSE_REQUESTED) {
+            keyboard_led_flow_states[index] =
+                KEYBOARD_LED_FLOW_INPUT_PAUSED;
+        }
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        return;
+    }
+    if (event == HID_HOST_INTERFACE_EVENT_OUTPUT_REPORT ||
+        event == HID_HOST_INTERFACE_EVENT_OUTPUT_ERROR) {
+        if (role == HID_LIFECYCLE_ROLE_COUNT || role == HID_LIFECYCLE_MOUSE) {
+            return;
+        }
+        const size_t index = keyboard_index_for_role(role);
+        bool completed = false;
+        const bool success = event == HID_HOST_INTERFACE_EVENT_OUTPUT_REPORT;
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        if (hid_lifecycle_is_open(&hid_lifecycle, role) &&
+            active_keyboards[index] == handle &&
+            keyboard_led_out_generations[index] != 0) {
+            const uint32_t generation = keyboard_led_out_generations[index];
+            keyboard_led_out_generations[index] = 0;
+            pm_hid_keyboard_led_mailbox_finish(
+                &keyboard_led_mailboxes[index], generation, success);
+            completed = true;
+        }
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        if (completed) {
+            if (success) {
+                saturating_increment(keyboard_led_apply_count);
+            } else {
+                saturating_increment(keyboard_led_failure_count);
+            }
+            host_status_dirty.store(true, std::memory_order_release);
+        }
         return;
     }
     if (event == HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR) {
-        ESP_LOGW(TAG, "mouse transfer error: addr=%u iface=%u", params.addr, params.iface_num);
+        saturating_increment(transfer_error_count);
+        if (role != HID_LIFECYCLE_ROLE_COUNT &&
+            role != HID_LIFECYCLE_MOUSE) {
+            const size_t source_index = keyboard_index_for_role(role);
+            bool bloody_boot_interface = false;
+            bool nkro = false;
+            portENTER_CRITICAL(&hid_lifecycle_lock);
+            if (active_keyboards[source_index] == handle) {
+                bloody_boot_interface = keyboard_bloody_boot_interfaces[source_index];
+                nkro = keyboard_nkro_layouts[source_index].valid;
+            }
+            portEXIT_CRITICAL(&hid_lifecycle_lock);
+            if (bloody_boot_interface) {
+                saturating_increment(bloody_boot_transfer_error_count);
+            } else if (nkro) {
+                saturating_increment(bloody_nkro_transfer_error_count);
+            }
+        }
+        recover_from_transfer_error(role, handle);
         return;
     }
-    if (event != HID_HOST_INTERFACE_EVENT_INPUT_REPORT || handle != active_mouse) {
+    if (event != HID_HOST_INTERFACE_EVENT_INPUT_REPORT ||
+        role == HID_LIFECYCLE_ROLE_COUNT || !is_open_handle(role, handle)) {
         return;
+    }
+    if (role != HID_LIFECYCLE_MOUSE) {
+        const size_t source_index = keyboard_index_for_role(role);
+        bool bloody_boot_interface = false;
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        bloody_boot_interface = keyboard_bloody_boot_interfaces[source_index];
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        if (bloody_boot_interface) {
+            saturating_increment(bloody_boot_raw_report_count);
+            // The Windows trace uses MI_02/NKRO, but this Bloody firmware
+            // revision emits live key state on its boot endpoint when hosted
+            // by the ESP32-S3. Keep MI_02 open for device compatibility and
+            // treat the endpoint that actually reports as authoritative.
+        }
     }
 
     uint8_t report[64] = {0};
     size_t report_length = 0;
     if (hid_host_device_get_raw_input_report_data(handle, report, sizeof(report), &report_length) != ESP_OK) {
-        ESP_LOGW(TAG, "unable to read mouse input report");
         return;
     }
-    MouseEvent mouse_event = {};
-    if (!decode_mouse_report(report, report_length, &mouse_event)) {
-        return; // Ignore keyboard/vendor reports on a composite HID device.
-    }
-    current_physical_buttons = mouse_event.buttons;
-    if (state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A') {
-        apex_runtime_on_mouse_report(mouse_event.buttons, mouse_event.x, mouse_event.y,
-                                     static_cast<int8_t>(mouse_event.wheel));
+    if (role == HID_LIFECYCLE_MOUSE) {
+        MouseEvent mouse_event = {};
+        if (!decode_mouse_report(report, report_length, &mouse_event)) {
+            saturating_increment(unsupported_report_count);
+            return;
+        }
+        mouse_event.received_us = esp_timer_get_time();
+        mouse_event.physical = true;
+        const uint8_t previous_buttons =
+            latest_physical_buttons.exchange(mouse_event.buttons, std::memory_order_relaxed);
+        const bool releases_button =
+            (previous_buttons & static_cast<uint8_t>(~mouse_event.buttons)) != 0;
+        (void)enqueue_mouse_event(mouse_event, releases_button);
+        saturating_increment(physical_mouse_report_count);
     } else {
-        profile_runtime_on_mouse_report(mouse_event.buttons, static_cast<int8_t>(mouse_event.wheel));
+        const size_t source_index = keyboard_index_for_role(role);
+        bool nkro = false;
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        nkro = keyboard_nkro_layouts[source_index].valid;
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        if (nkro) {
+            saturating_increment(bloody_nkro_raw_report_count);
+        }
+        KeyboardEvent keyboard_event = {};
+        if (!normalize_keyboard_input(source_index, report, report_length,
+                                      &keyboard_event.report)) {
+            saturating_increment(unsupported_report_count);
+            return;
+        }
+        keyboard_event.received_us = esp_timer_get_time();
+        keyboard_event.source_index = static_cast<uint8_t>(source_index);
+        const bool presses_lock_key = keyboard_report_presses_lock_key(
+            last_physical_keyboard_inputs[source_index],
+            keyboard_event.report);
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        pm_hid_keyboard_led_mailbox_observe_input(
+            &keyboard_led_mailboxes[source_index],
+            keyboard_report_has_pressed_keys(keyboard_event.report));
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        const bool releases_key =
+            keyboard_report_releases(last_physical_keyboard_inputs[source_index],
+                                     keyboard_event.report);
+        last_physical_keyboard_inputs[source_index] = keyboard_event.report;
+        (void)enqueue_keyboard_event(keyboard_event, releases_key);
+        if (presses_lock_key) {
+            // Arm the pause from inside the report callback. The HID driver
+            // observes it after this complete input report has been delivered
+            // and before it resubmits interrupt IN, so the later LED control
+            // transfer cannot race the keyboard endpoint.
+            (void)request_keyboard_led_input_pause(source_index, role, handle);
+        }
+        saturating_increment(physical_keyboard_report_count);
     }
-    state_protocol_mark_runtime_changed();
-    if (state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A') {
-        enqueue_mouse_event(mouse_event);
-        ++usb_host_event_count;
-        usb_host_last_event = MOUSE_EVENT_REPORT;
-        return;
-    }
-    bool macro_enabled = true;
-    if (profile_runtime_take_macro_enabled_change(&macro_enabled)) {
-        state_protocol_store_macro_enabled(macro_enabled);
-    }
-    char active_profile[64] = {};
-    if (profile_runtime_take_active_profile_change(active_profile, sizeof(active_profile))) {
-        state_protocol_store_active_profile(active_profile);
-    }
-    enqueue_mouse_event(mouse_event);
-    ++usb_host_event_count;
-    usb_host_last_event = MOUSE_EVENT_REPORT;
+    saturating_increment(usb_host_event_count);
+    usb_host_last_event.store(MOUSE_EVENT_REPORT, std::memory_order_relaxed);
 }
 
 static void hid_driver_callback(hid_host_device_handle_t handle,
@@ -1068,66 +2477,211 @@ static void hid_driver_callback(hid_host_device_handle_t handle,
                                 void *arg)
 {
     (void)arg;
+    if (event == HID_HOST_DRIVER_EVENT_CONNECTED) {
+        saturating_increment(device_attach_count);
+    }
     const HidEvent message = {.handle = handle, .event = event};
     if (hid_events != nullptr) {
-        xQueueSend(hid_events, &message, 0);
+        if (xQueueSend(hid_events, &message, 0) != pdPASS) {
+            saturating_increment(open_failure_count);
+        }
     }
 }
 
 static void start_hid_interface(hid_host_device_handle_t handle)
 {
     hid_host_dev_params_t params = {};
-    ESP_ERROR_CHECK(hid_host_device_get_params(handle, &params));
+    const esp_err_t params_result = hid_host_device_get_params(handle, &params);
+    if (params_result != ESP_OK) {
+        saturating_increment(open_failure_count);
+        return;
+    }
+    const hid_protocol_t protocol = static_cast<hid_protocol_t>(params.proto);
+    hid_host_dev_info_t info = {};
+    const bool have_device_info =
+        hid_host_get_device_info(handle, &info) == ESP_OK;
+    const bool bloody_boot_interface =
+        protocol == HID_PROTOCOL_KEYBOARD &&
+        params.sub_class == HID_SUBCLASS_BOOT_INTERFACE &&
+        params.iface_num == BLOODY_NARAKA_LED_INTERFACE &&
+        have_device_info && info.VID == BLOODY_NARAKA_VID &&
+        info.PID == BLOODY_NARAKA_PID;
+    const bool nkro_keyboard =
+        protocol == HID_PROTOCOL_NONE &&
+        params.iface_num == BLOODY_NARAKA_NKRO_INTERFACE &&
+        have_device_info && info.VID == BLOODY_NARAKA_VID &&
+        info.PID == BLOODY_NARAKA_PID;
 
-    if (params.proto != HID_PROTOCOL_MOUSE || active_mouse != nullptr) {
-        // Vendor and keyboard interfaces on a composite mouse are deliberately
-        // left closed: only the standard mouse collection is forwarded.
+    hid_lifecycle_role_t role = role_for_protocol(protocol);
+    if (role == HID_LIFECYCLE_ROLE_COUNT && nkro_keyboard) {
+        role = HID_LIFECYCLE_KEYBOARD;
+    }
+    bool reserved = false;
+    if (role == HID_LIFECYCLE_MOUSE) {
+        reserved = reserve_hid_slot(role, handle, params, nullptr, false);
+    } else if (role == HID_LIFECYCLE_KEYBOARD) {
+        for (size_t index = 0; index < MAX_KEYBOARD_INTERFACES; ++index) {
+            const hid_lifecycle_role_t candidate = keyboard_role_for_index(index);
+            if (reserve_hid_slot(candidate, handle, params, nullptr,
+                                 bloody_boot_interface)) {
+                role = candidate;
+                reserved = true;
+                break;
+            }
+        }
+    }
+    if (role == HID_LIFECYCLE_ROLE_COUNT || !reserved) {
+        saturating_increment(unsupported_interface_count);
         ESP_LOGI(TAG, "ignoring HID interface addr=%u iface=%u proto=%u", params.addr, params.iface_num, params.proto);
         return;
     }
 
-    hid_host_dev_info_t info = {};
-    if (hid_host_get_device_info(handle, &info) == ESP_OK) {
-        ESP_LOGI(TAG, "mouse connected: VID:PID %04X:%04X addr=%u iface=%u",
+    if (have_device_info) {
+        const char *mode = role == HID_LIFECYCLE_MOUSE
+                               ? "mouse"
+                               : bloody_boot_interface
+                                     ? "keyboard LED control"
+                                     : nkro_keyboard ? "keyboard NKRO"
+                                                     : "keyboard";
+        ESP_LOGI(TAG, "%s connected: VID:PID %04X:%04X addr=%u iface=%u",
+                 mode,
                  info.VID, info.PID, params.addr, params.iface_num);
     }
     const hid_host_device_config_t config = {
         .callback = hid_interface_callback,
         .callback_arg = nullptr,
     };
-    ESP_ERROR_CHECK(hid_host_device_open(handle, &config));
-    size_t descriptor_length = 0;
-    const uint8_t *descriptor = hid_host_get_report_descriptor(handle, &descriptor_length);
-    if (!parse_mouse_report_descriptor(descriptor, descriptor_length, &active_mouse_descriptor)) {
-        ESP_LOGE(TAG, "unsupported mouse report descriptor (%u bytes)", static_cast<unsigned>(descriptor_length));
-        hid_host_device_close(handle);
+    const esp_err_t open_result = hid_host_device_open(handle, &config);
+    if (open_result != ESP_OK) {
+        saturating_increment(open_failure_count);
+        release_open_reservation(role, handle);
         return;
     }
-    const esp_err_t report_protocol_result = hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_REPORT);
-    if (report_protocol_result != ESP_OK) {
-        ESP_LOGW(TAG, "cannot select HID report protocol: %s", esp_err_to_name(report_protocol_result));
+    size_t descriptor_length = 0;
+    const uint8_t *descriptor =
+        hid_host_get_report_descriptor(handle, &descriptor_length);
+    if (nkro_keyboard) {
+        pm_hid_keyboard_nkro_layout_t nkro_layout = {};
+        if (!pm_hid_report_descriptor_parse_keyboard_nkro(
+                descriptor, descriptor_length, &nkro_layout)) {
+            saturating_increment(unsupported_report_count);
+            mark_hid_closing(role, handle, false);
+            retry_hid_close(role, xTaskGetTickCount());
+            return;
+        }
+        const size_t index = keyboard_index_for_role(role);
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        if (hid_lifecycle_handle(&hid_lifecycle, role) ==
+            lifecycle_handle(handle)) {
+            keyboard_nkro_layouts[index] = nkro_layout;
+        }
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
     }
-    ESP_ERROR_CHECK(hid_host_device_start(handle));
-    active_mouse = handle;
-    active_mouse_addr = params.addr;
-    active_mouse_iface = params.iface_num;
+    if (bloody_boot_interface || nkro_keyboard) {
+        // Windows initializes every Bloody HID interface with
+        // SET_IDLE(duration=0, report_id=0) before submitting interrupt IN.
+        // MI_02 does not emit its first NKRO report without this handshake.
+        const esp_err_t idle_result =
+            hid_class_request_set_idle(handle, 0, 0);
+        if (idle_result != ESP_OK) {
+            saturating_increment(start_failure_count);
+            ESP_LOGW(TAG, "cannot initialize Bloody HID idle state: %s",
+                     esp_err_to_name(idle_result));
+            mark_hid_closing(role, handle, false);
+            retry_hid_close(role, xTaskGetTickCount());
+            return;
+        }
+    }
+    if (role != HID_LIFECYCLE_MOUSE) {
+        hid_host_output_report_info_t output_info = {};
+        const uint8_t output_endpoint =
+            hid_host_device_get_output_report_info(handle, &output_info) == ESP_OK
+                ? output_info.endpoint_address
+                : 0;
+        const bool led_output_supported =
+            pm_hid_report_descriptor_has_keyboard_led_output(
+                descriptor, descriptor_length);
+        const size_t index = keyboard_index_for_role(role);
+        portENTER_CRITICAL(&hid_lifecycle_lock);
+        if (hid_lifecycle_handle(&hid_lifecycle, role) ==
+            lifecycle_handle(handle)) {
+            keyboard_interrupt_out_endpoints[index] = output_endpoint;
+            keyboard_led_output_supported[index] = led_output_supported;
+        }
+        portEXIT_CRITICAL(&hid_lifecycle_lock);
+        ESP_LOGI(TAG, "keyboard addr=%u iface=%u LED output=%s endpoint=0x%02X",
+                 params.addr, params.iface_num,
+                 led_output_supported ? "yes" : "no", output_endpoint);
+    }
+
+    MouseReportDescriptor mouse_descriptor = {};
+    if (role == HID_LIFECYCLE_MOUSE) {
+        if (!parse_mouse_report_descriptor(descriptor, descriptor_length, &mouse_descriptor)) {
+            saturating_increment(unsupported_report_count);
+            mark_hid_closing(role, handle, false);
+            retry_hid_close(role, xTaskGetTickCount());
+            return;
+        }
+        const esp_err_t protocol_result =
+            hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_REPORT);
+        if (protocol_result != ESP_OK) {
+            saturating_increment(start_failure_count);
+            ESP_LOGW(TAG, "cannot select mouse report protocol: %s", esp_err_to_name(protocol_result));
+        }
+    } else if (params.sub_class == HID_SUBCLASS_BOOT_INTERFACE &&
+               !bloody_boot_interface) {
+        const esp_err_t protocol_result =
+            hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_REPORT);
+        if (protocol_result != ESP_OK) {
+            saturating_increment(start_failure_count);
+            ESP_LOGW(TAG, "cannot select keyboard report protocol: %s",
+                     esp_err_to_name(protocol_result));
+            mark_hid_closing(role, handle, false);
+            retry_hid_close(role, xTaskGetTickCount());
+            return;
+        }
+    }
+
+    const esp_err_t start_result = hid_host_device_start(handle);
+    if (start_result != ESP_OK) {
+        saturating_increment(start_failure_count);
+        mark_hid_closing(role, handle, false);
+        retry_hid_close(role, xTaskGetTickCount());
+        return;
+    }
+    if (!publish_open_slot(role, handle,
+                           role == HID_LIFECYCLE_MOUSE ? &mouse_descriptor : nullptr)) {
+        return;
+    }
     state_protocol_mark_host_changed();
-    enqueue_mouse_event({MOUSE_EVENT_CONNECTED, 0, 0, 0, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL});
-    ++usb_host_event_count;
-    usb_host_last_event = MOUSE_EVENT_CONNECTED;
+    if (role == HID_LIFECYCLE_MOUSE) {
+        enqueue_mouse_event({MOUSE_EVENT_CONNECTED, 0, 0, 0, 0, 0,
+                             MOUSE_FLAG_REPORT_PROTOCOL, esp_timer_get_time(), true});
+    }
+    saturating_increment(usb_host_event_count);
+    usb_host_last_event.store(MOUSE_EVENT_CONNECTED, std::memory_order_relaxed);
 }
 
 static void usb_host_task(void *arg)
 {
     const usb_host_config_t config = {
         .skip_phy_setup = false,
+        // A self-powered hub and its devices can already be electrically
+        // attached when the ESP boots. Keep the root port logically off until
+        // the HID client is registered; otherwise enumeration can win the
+        // startup race and no HID client observes those existing devices.
+        .root_port_unpowered = true,
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
         .enum_filter_cb = nullptr,
+        .fifo_settings_custom = {
+            .nptx_fifo_lines = 0,
+            .ptx_fifo_lines = 0,
+            .rx_fifo_lines = 0,
+        },
+        .peripheral_map = 0,
     };
     ESP_ERROR_CHECK(usb_host_install(&config));
-    usb_host_ready = true;
     xTaskNotifyGive(static_cast<TaskHandle_t>(arg));
-    ESP_LOGI(TAG, "USB Host active on GPIO19 (D-) / GPIO20 (D+)");
     while (true) {
         uint32_t flags = 0;
         esp_err_t result = usb_host_lib_handle_events(portMAX_DELAY, &flags);
@@ -1139,9 +2693,40 @@ static void usb_host_task(void *arg)
 
 HostBridgeStatus host_bridge_status()
 {
+    MouseReportDescriptor descriptor = {};
+    bool mouse_open = false;
+    bool keyboard_open = false;
+    uint8_t mouse_address = 0;
+    uint8_t mouse_interface = 0;
+    uint8_t keyboard_address = 0;
+    uint8_t keyboard_interface = 0;
+    uint8_t keyboard_led_out_endpoint = 0;
+    uint8_t keyboard_sources = 0;
+    portENTER_CRITICAL(&hid_lifecycle_lock);
+    descriptor = active_mouse_descriptor;
+    mouse_open = hid_lifecycle_is_open(&hid_lifecycle, HID_LIFECYCLE_MOUSE);
+    mouse_address = active_mouse_addr;
+    mouse_interface = active_mouse_iface;
+    for (size_t index = 0; index < MAX_KEYBOARD_INTERFACES; ++index) {
+        const hid_lifecycle_role_t role = keyboard_role_for_index(index);
+        if (!hid_lifecycle_is_open(&hid_lifecycle, role)) continue;
+        ++keyboard_sources;
+        // Prefer a keyboard on a different USB address from the mouse. A
+        // gaming mouse's macro-key interface remains merged but is not
+        // presented as the primary physical keyboard in diagnostics.
+        if (!keyboard_open ||
+            (keyboard_address == mouse_address && active_keyboard_addrs[index] != mouse_address)) {
+            keyboard_address = active_keyboard_addrs[index];
+            keyboard_interface = active_keyboard_ifaces[index];
+            keyboard_led_out_endpoint = keyboard_interrupt_out_endpoints[index];
+        }
+        keyboard_open = true;
+    }
+    portEXIT_CRITICAL(&hid_lifecycle_lock);
+
     uint8_t button_count = 0;
-    for (uint8_t layout_index = 0; layout_index < active_mouse_descriptor.layout_count; ++layout_index) {
-        const MouseReportLayout &layout = active_mouse_descriptor.layouts[layout_index];
+    for (uint8_t layout_index = 0; layout_index < descriptor.layout_count; ++layout_index) {
+        const MouseReportLayout &layout = descriptor.layouts[layout_index];
         for (uint8_t button = 0; button < 8; ++button) {
             if (layout.buttons[button].valid) {
                 button_count = static_cast<uint8_t>(button + 1);
@@ -1149,13 +2734,64 @@ HostBridgeStatus host_bridge_status()
         }
     }
     return {
-        .ready = usb_host_ready,
-        .mouse_active = active_mouse != nullptr,
-        .address = active_mouse_addr,
-        .interface_number = active_mouse_iface,
+        .ready = usb_host_ready.load(std::memory_order_acquire),
+        .mouse_active = mouse_open,
+        .address = mouse_address,
+        .interface_number = mouse_interface,
         .button_count = button_count,
-        .event_count = usb_host_event_count,
-        .last_event = usb_host_last_event,
+        .event_count = usb_host_event_count.load(std::memory_order_relaxed),
+        .last_event = usb_host_last_event.load(std::memory_order_relaxed),
+        .keyboard_active = keyboard_open,
+        .keyboard_address = keyboard_address,
+        .keyboard_interface_number = keyboard_interface,
+        .keyboard_report_count = physical_keyboard_report_count.load(std::memory_order_relaxed),
+        .keyboard_source_count = keyboard_sources,
+        .bloody_boot_raw_report_count =
+            bloody_boot_raw_report_count.load(std::memory_order_relaxed),
+        .bloody_nkro_raw_report_count =
+            bloody_nkro_raw_report_count.load(std::memory_order_relaxed),
+        .bloody_boot_transfer_error_count =
+            bloody_boot_transfer_error_count.load(std::memory_order_relaxed),
+        .bloody_nkro_transfer_error_count =
+            bloody_nkro_transfer_error_count.load(std::memory_order_relaxed),
+        .device_attach_count = device_attach_count.load(std::memory_order_relaxed),
+        .device_detach_count = device_detach_count.load(std::memory_order_relaxed),
+        .open_failure_count = open_failure_count.load(std::memory_order_relaxed),
+        .start_failure_count = start_failure_count.load(std::memory_order_relaxed),
+        .transfer_error_count = transfer_error_count.load(std::memory_order_relaxed),
+        .transfer_recovery_success_count =
+            transfer_recovery_success_count.load(std::memory_order_relaxed),
+        .transfer_recovery_failure_count =
+            transfer_recovery_failure_count.load(std::memory_order_relaxed),
+        .mouse_report_count = physical_mouse_report_count.load(std::memory_order_relaxed),
+        .mouse_queue_drop_count = mouse_queue_drop_count.load(std::memory_order_relaxed),
+        .keyboard_queue_drop_count = keyboard_queue_drop_count.load(std::memory_order_relaxed),
+        .mouse_queue_high_water = mouse_queue_high_water.load(std::memory_order_relaxed),
+        .keyboard_queue_high_water = keyboard_queue_high_water.load(std::memory_order_relaxed),
+        .unsupported_report_count = unsupported_report_count.load(std::memory_order_relaxed),
+        .unsupported_interface_count = unsupported_interface_count.load(std::memory_order_relaxed),
+        .maximum_report_age_us = maximum_report_age_us.load(std::memory_order_relaxed),
+        .startup_recovery_phase = usb_startup_recovery_phase.load(std::memory_order_relaxed),
+        .startup_recovery_attempt_count =
+            usb_startup_recovery_attempt_count.load(std::memory_order_relaxed),
+        .startup_recovery_failure_count =
+            usb_startup_recovery_failure_count.load(std::memory_order_relaxed),
+        .dedicated_hid_tx_to_rp_ready =
+            dedicated_hid_tx_to_rp_ready.load(std::memory_order_acquire),
+        .dedicated_hid_link_ready =
+            dedicated_hid_link_ready.load(std::memory_order_acquire),
+        .dedicated_hid_probe_attempt_count =
+            dedicated_hid_probe_attempt_count.load(std::memory_order_relaxed),
+        .keyboard_led_state =
+            physical_keyboard_led_state.load(std::memory_order_acquire),
+        .keyboard_led_out_endpoint = keyboard_led_out_endpoint,
+        .keyboard_led_update_count =
+            keyboard_led_update_count.load(std::memory_order_relaxed),
+        .keyboard_led_apply_count =
+            keyboard_led_apply_count.load(std::memory_order_relaxed),
+        .keyboard_led_failure_count =
+            keyboard_led_failure_count.load(std::memory_order_relaxed),
+        .reset_reason = static_cast<uint32_t>(esp_reset_reason()),
     };
 }
 
@@ -1183,6 +2819,14 @@ extern "C" void app_main(void)
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
     ESP_ERROR_CHECK(uart_driver_install(RP2040_UART, 1024, 0, 0, nullptr, 0));
 
+    uart_config_t hid_uart_config = uart_config;
+    hid_uart_config.flow_ctrl = UART_HW_FLOWCTRL_CTS_RTS;
+    hid_uart_config.rx_flow_ctrl_thresh = 64;
+    ESP_ERROR_CHECK(uart_param_config(HID_UART, &hid_uart_config));
+    ESP_ERROR_CHECK(uart_set_pin(HID_UART, HID_UART_TX_PIN, HID_UART_RX_PIN,
+                                 HID_UART_RTS_PIN, HID_UART_CTS_PIN));
+    ESP_ERROR_CHECK(uart_driver_install(HID_UART, 256, 2048, 0, nullptr, 0));
+
     // The desktop application talks to a directly connected ESP32 over the
     // board's UART0 at 115200 baud.  Configure it explicitly rather than
     // relying on reset-time UART defaults: without this, COM11 accepts an
@@ -1200,7 +2844,14 @@ extern "C" void app_main(void)
         ESP_LOGW(TAG, "direct ESP32 UART unavailable: %s", esp_err_to_name(direct_uart_result));
     }
 
+    hid_lifecycle_init(&hid_lifecycle);
+    hid_keyboard_layers_init(&keyboard_layers);
+    pm_hid_keyboard_led_parser_init(&keyboard_led_parser);
+    for (size_t index = 0; index < MAX_KEYBOARD_INTERFACES; ++index) {
+        pm_hid_keyboard_led_mailbox_init(&keyboard_led_mailboxes[index]);
+    }
     mouse_events = xQueueCreate(MOUSE_EVENT_QUEUE_LENGTH, sizeof(MouseEvent));
+    keyboard_events = xQueueCreate(KEYBOARD_EVENT_QUEUE_LENGTH, sizeof(KeyboardEvent));
     hid_events = xQueueCreate(12, sizeof(HidEvent));
     pm_commands = xQueueCreate(4, sizeof(PmCommand));
     rp_responses = xQueueCreate(8, sizeof(ResponseFragment));
@@ -1208,11 +2859,10 @@ extern "C" void app_main(void)
     rp_response_acks = xQueueCreate(2, sizeof(uint8_t));
     rp_uart_mutex = xSemaphoreCreateMutex();
     desktop_uart_mutex = xSemaphoreCreateMutex();
-    configASSERT(mouse_events != nullptr && hid_events != nullptr && pm_commands != nullptr &&
+    configASSERT(mouse_events != nullptr && keyboard_events != nullptr && hid_events != nullptr && pm_commands != nullptr &&
                  rp_responses != nullptr && rp_event_responses != nullptr && rp_response_acks != nullptr && rp_uart_mutex != nullptr &&
                  desktop_uart_mutex != nullptr);
     state_protocol_start(enqueue_legacy_motion);
-    apex_runtime_reset();
     state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
     state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
     // The mouse task also drains the event journal.  Event frames use bounded
@@ -1227,6 +2877,7 @@ extern "C" void app_main(void)
     // Game-context changes schedule this low-priority worker instead of
     // blocking the PM1 command task while LittleFS parses the package.
     xTaskCreatePinnedToCore(profile_reload_task, "profile_reload", 8192, nullptr, 1, nullptr, 0);
+    xTaskCreatePinnedToCore(background_flush_task, "background_flush", 6144, nullptr, 1, nullptr, 0);
     xTaskCreatePinnedToCore(response_uart_task, "rp_responses", 4096, nullptr, 3, nullptr, 0);
     if (direct_uart_result == ESP_OK || direct_uart_result == ESP_ERR_INVALID_STATE) {
         xTaskCreatePinnedToCore(direct_uart_protocol_task, "direct_uart_pm1", 4096, nullptr, 3, nullptr, 0);
@@ -1247,18 +2898,36 @@ extern "C" void app_main(void)
         .callback_arg = nullptr,
     };
     ESP_ERROR_CHECK(hid_host_install(&hid_config));
+    // The HID client is now guaranteed to receive every NEW_DEV event. A
+    // logical root-port power transition also makes an already self-powered
+    // hub visible without requiring the user to toggle downstream switches.
+    ESP_ERROR_CHECK(usb_host_lib_set_root_port_power(true));
+    usb_startup_recovery_init(
+        &usb_startup_recovery, static_cast<uint32_t>(xTaskGetTickCount()),
+        static_cast<uint32_t>(pdMS_TO_TICKS(USB_STARTUP_ENUMERATION_TIMEOUT_MS)));
+    publish_startup_recovery_status();
+    usb_host_ready.store(true, std::memory_order_release);
+    ESP_LOGI(TAG, "USB Host active on GPIO19 (D-) / GPIO20 (D+)");
     ESP_LOGI(TAG, "Peripheral Manager Host bridge ready");
     // Start report processing only after the USB host and its queues are
     // fully initialized.  This avoids entering the queue spinlock while the
     // host driver is still completing its startup critical sections.
-    configASSERT(xTaskCreatePinnedToCore(mouse_uart_task, "mouse_uart", 16384,
-                                         nullptr, 2, nullptr, 0) == pdPASS);
-
+    configASSERT(xTaskCreatePinnedToCore(mouse_uart_task, "hid_uart", 16384,
+                                         nullptr, 4, nullptr, 0) == pdPASS);
     while (true) {
         HidEvent event = {};
-        if (xQueueReceive(hid_events, &event, portMAX_DELAY) == pdTRUE &&
-            event.event == HID_HOST_DRIVER_EVENT_CONNECTED) {
-            start_hid_interface(event.handle);
+        if (xQueueReceive(hid_events, &event, pdMS_TO_TICKS(2)) == pdTRUE) {
+            do {
+                if (event.event == HID_HOST_DRIVER_EVENT_CONNECTED) {
+                    start_hid_interface(event.handle);
+                }
+            } while (xQueueReceive(hid_events, &event, 0) == pdTRUE);
         }
+        retry_pending_hid_transfer_recoveries();
+        retry_pending_hid_closes();
+        service_runtime_root_recovery_request();
+        service_usb_startup_recovery();
+        service_dedicated_hid_uart();
+        service_keyboard_led_output();
     }
 }

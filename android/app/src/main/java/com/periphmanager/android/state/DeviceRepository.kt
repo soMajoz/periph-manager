@@ -2,17 +2,24 @@ package com.periphmanager.android.state
 
 import android.util.Log
 import com.periphmanager.android.transport.Capabilities
+import com.periphmanager.android.transport.BindCaptureEvent
+import com.periphmanager.android.transport.ApexRuntimeEvent
 import com.periphmanager.android.transport.ControllerEvent
+import com.periphmanager.android.transport.ControllerContext
+import com.periphmanager.android.transport.ControllerInputMode
 import com.periphmanager.android.transport.EventSequenceTracker
 import com.periphmanager.android.transport.HostEvent
 import com.periphmanager.android.transport.HostStatus
 import com.periphmanager.android.transport.MetadataEvent
+import com.periphmanager.android.transport.NetworkAccessInfo
 import com.periphmanager.android.transport.ParameterEvent
 import com.periphmanager.android.transport.Pm1Client
 import com.periphmanager.android.transport.ProfileFirmware
 import com.periphmanager.android.transport.RawControllerEvent
 import com.periphmanager.android.transport.RuntimeEvent
 import com.periphmanager.android.transport.RuntimeState
+import com.periphmanager.android.transport.SessionConsole
+import com.periphmanager.android.transport.SessionConsoleKind
 import com.periphmanager.android.transport.SequenceObservation
 import java.io.Closeable
 import java.util.concurrent.Executors
@@ -27,34 +34,67 @@ data class DeviceSnapshot(
     val capabilities: Capabilities? = null,
     val params: Map<String, String> = emptyMap(),
     val firmware: ProfileFirmware? = null,
+    val activeContext: ControllerContext = ControllerContext.RUST,
+    val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
+    val apexRuntime: ApexRuntimeState? = null,
+    val wifiAccess: NetworkAccessInfo? = null,
     val lastError: String? = null,
+)
+
+data class ApexRuntimeState(
+    val phase: Int = 0,
+    val jitterActive: Boolean = false,
+    val armorArmed: Boolean = false,
+    val leftButton: Boolean = false,
+    val rightButton: Boolean = false,
+    val shift: Boolean = false,
+    val interact: Boolean = false,
+    val jump: Boolean = false,
+    val move: Boolean = false,
+    val keysReleased: Boolean = true,
 )
 
 /**
  * Owns background I/O and publishes snapshots read from the ESP32.  Once a
- * controller accepts SUBSCRIBE EVENTS, this repository has no periodic T
+ * controller accepts its opaque event-subscription opcode, this repository has no periodic T
  * refresh: runtime/host changes are applied only from ControllerEvent frames.
  */
-class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closeable {
+class DeviceRepository(
+    private val console: SessionConsole,
+    private val onChanged: (DeviceSnapshot) -> Unit,
+) : Closeable {
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private var client: Pm1Client? = null
     private var eventMode = false
     private var eventTracker = EventSequenceTracker()
     private var firmwareAttempted = false
+    private var networkInfoAttempted = false
     private var snapshot = DeviceSnapshot()
     private var pendingProfileId: String? = null
     private var profileWriteScheduled = false
+    private var nextCaptureToken = 1L
+    private var pendingCaptureToken: Long? = null
+    private var pendingCaptureCallback: ((Result<String>) -> Unit)? = null
 
     fun attach(newClient: Pm1Client) {
         worker.execute {
             client?.close()
             client = newClient
+            newClient.setConsole(console)
             eventMode = false
             eventTracker = EventSequenceTracker()
             firmwareAttempted = false
+            networkInfoAttempted = false
             pendingProfileId = null
             profileWriteScheduled = false
-            publish(snapshot.copy(connected = true, status = "Reading state from ESP32...", lastError = null))
+            completePendingBindingCapture(Result.failure(IllegalStateException("Controller session replaced")))
+            publish(snapshot.copy(
+                connected = true,
+                transportLabel = newClient.transportLabel,
+                status = "Reading state from ESP32...",
+                lastError = null,
+            ))
+            console.push(SessionConsoleKind.INFO, "attached ${newClient.transportLabel}")
             eventMode = runCatching {
                 newClient.startEventSession(
                     listener = { event -> worker.execute { applyControllerEvent(event) } },
@@ -76,13 +116,17 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
             eventMode = false
             pendingProfileId = null
             profileWriteScheduled = false
+            completePendingBindingCapture(Result.failure(IllegalStateException(message)))
             publish(DeviceSnapshot(status = message))
+            console.push(SessionConsoleKind.WARN, message)
         }
     }
 
     /** Manual recovery only; normal live state arrives via PM1 events. */
     fun refresh() = worker.execute {
-        if (eventMode) runCatching { client?.resubscribeEvents() }
+        if (eventMode) runCatching {
+            client?.resubscribeEvents()?.let { eventTracker.seed(it.first, it.second) }
+        }
         refreshInternal(includeRuntime = !eventMode)
     }
 
@@ -93,7 +137,51 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
         writeParameter("macro_enabled", if (current) "0" else "1")
     }
 
+    fun selectContext(context: ControllerContext) = enqueueWrite {
+        val active = client ?: return@enqueueWrite publish(snapshot.copy(status = "Controller is not connected"))
+        try {
+            active.selectContext(context)
+            publish(snapshot.copy(status = "Waiting for controller context", lastError = null))
+        } catch (error: Exception) {
+            publish(snapshot.copy(status = "Context switch failed", lastError = error.message))
+        }
+    }
+
+    fun selectInputMode(mode: ControllerInputMode) = enqueueWrite {
+        val active = client ?: return@enqueueWrite publish(snapshot.copy(status = "Controller is not connected"))
+        try {
+            active.selectInputMode(mode)
+            publish(snapshot.copy(status = "Waiting for controller input mode", lastError = null))
+        } catch (error: Exception) {
+            publish(snapshot.copy(status = "Input mode switch failed", lastError = error.message))
+        }
+    }
+
     fun setParameter(key: String, value: String) = enqueueWrite { writeParameter(key, value) }
+
+    fun beginBindCapture(onResult: (Result<String>) -> Unit) = worker.execute {
+        completePendingBindingCapture(Result.failure(IllegalStateException("Binding capture replaced")))
+        val active = client
+        if (active == null) {
+            onResult(Result.failure(IllegalStateException("Controller is not connected")))
+            return@execute
+        }
+        val token = allocateCaptureToken()
+        pendingCaptureToken = token
+        pendingCaptureCallback = onResult
+        try {
+            active.beginBindCapture(token)
+        } catch (error: Exception) {
+            completePendingBindingCapture(Result.failure(error))
+        }
+    }
+
+    fun cancelBindCapture() = worker.execute {
+        pendingCaptureToken = null
+        pendingCaptureCallback = null
+        runCatching { client?.cancelBindCapture() }
+            .onFailure { Log.w(TAG, "Unable to cancel controller binding capture", it) }
+    }
 
     fun toggleParameter(key: String) = enqueueWrite {
         val current = snapshot.params[key]?.let { it == "1" || it.equals("true", true) }
@@ -208,6 +296,7 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
             if (!eventMode && client === active) refreshInternal(includeRuntime = true, readDeviceDetails = false)
         } catch (error: Exception) {
             Log.e(TAG, "ESP32 rejected update key=$key value=$value", error)
+            console.push(SessionConsoleKind.ERROR, error.message ?: "controller rejected update")
             publish(snapshot.copy(status = "ESP32 rejected the update", lastError = error.message))
         }
     }
@@ -248,8 +337,24 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
             val firmware = if (firmwareAttempted) {
                 snapshot.firmware
             } else {
-                firmwareAttempted = true
-                runCatching { active.loadProfileFirmware() }.getOrNull()
+                runCatching { active.loadProfileFirmware() }
+                    .onSuccess { firmwareAttempted = true }
+                    .onFailure { error ->
+                        // Keep the rest of the controller snapshot usable, but
+                        // do not permanently hide modules after one interrupted
+                        // PMFW transfer. A later refresh may retry it.
+                        firmwareAttempted = false
+                        Log.e(TAG, "Controller PMFW read failed", error)
+                    }
+                    .getOrElse { snapshot.firmware }
+            }
+            val wifiAccess = if (networkInfoAttempted || !active.transportLabel.startsWith("USB")) {
+                snapshot.wifiAccess
+            } else {
+                networkInfoAttempted = true
+                runCatching { active.networkAccessInfo() }
+                    .onFailure { Log.w(TAG, "Controller network access info unavailable", it) }
+                    .getOrElse { snapshot.wifiAccess }
             }
             publish(snapshot.copy(
                 connected = true,
@@ -259,10 +364,14 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
                 capabilities = capabilities,
                 params = params,
                 firmware = firmware,
+                activeContext = runtime?.context ?: snapshot.activeContext,
+                inputMode = runtime?.inputMode ?: snapshot.inputMode,
+                wifiAccess = wifiAccess,
                 lastError = null,
             ))
         } catch (error: Exception) {
             Log.e(TAG, "Controller read failed", error)
+            console.push(SessionConsoleKind.ERROR, error.message ?: "controller read failed")
             publish(snapshot.copy(connected = false, status = "Controller read failed", lastError = error.message))
         }
     }
@@ -271,12 +380,22 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
         when (eventTracker.observe(event.bootId, event.sequence)) {
             SequenceObservation.GAP, SequenceObservation.BOOT_CHANGED -> {
                 Log.w(TAG, "PM1 event gap detected; requesting a fresh snapshot")
-                if (eventMode && client != null) {
-                    runCatching { client?.resubscribeEvents() }.onFailure { handleTransportError(it) }
-                    refreshInternal(includeRuntime = false, readDeviceDetails = false)
+                // Capture results are tokenized and self-contained; losing one
+                // here would force the user to arm the bind again even though
+                // the physical key reached the controller correctly.
+                if (event is BindCaptureEvent && pendingCaptureToken == event.token) {
+                    completePendingBindingCapture(Result.success(event.label))
                 }
+                if (eventMode && client != null) {
+                    runCatching {
+                        client?.resubscribeEvents()?.let { eventTracker.seed(it.first, it.second) }
+                            ?: error("Controller rejected event resubscription")
+                    }.onFailure { handleTransportError(it) }
+                }
+                return
             }
-            else -> Unit
+            SequenceObservation.DUPLICATE, SequenceObservation.STALE -> return
+            SequenceObservation.FIRST, SequenceObservation.CONTIGUOUS -> Unit
         }
         when (event) {
             is RuntimeEvent -> publish(snapshot.copy(
@@ -289,10 +408,35 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
                     crouching = event.crouching,
                     keyboardCrouch = event.keyboardCrouch,
                     keyboardAds = event.keyboardAds,
+                    context = event.context,
+                    inputMode = event.inputMode,
+                ),
+                activeContext = event.context,
+                inputMode = event.inputMode,
+                apexRuntime = null,
+                lastError = null,
+            ))
+            is ApexRuntimeEvent -> publish(snapshot.copy(
+                connected = true,
+                status = "Synchronized with ESP32",
+                activeContext = ControllerContext.APEX,
+                inputMode = event.inputMode,
+                apexRuntime = ApexRuntimeState(
+                    phase = event.phase,
+                    jitterActive = event.jitterActive,
+                    armorArmed = event.armorArmed,
+                    leftButton = event.leftButton,
+                    rightButton = event.rightButton,
+                    shift = event.shift,
+                    interact = event.interact,
+                    jump = event.jump,
+                    move = event.move,
+                    keysReleased = event.keysReleased,
                 ),
                 lastError = null,
             ))
             is ParameterEvent -> {
+                if (event.context != snapshot.activeContext) return
                 val nextRuntime = when (event.key) {
                     "macro_enabled" -> snapshot.runtime?.copy(macroEnabled = event.value == "1")
                     "active_weapon" -> snapshot.runtime?.copy(activeProfile = event.value)
@@ -319,9 +463,25 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
                 status = "Synchronized with ESP32",
                 lastError = null,
             ))
+            is BindCaptureEvent -> {
+                if (pendingCaptureToken == event.token) {
+                    completePendingBindingCapture(Result.success(event.label))
+                }
+            }
             is MetadataEvent -> {
-                publish(snapshot.copy(connected = true, firmware = null, status = "Profile catalog changed"))
-                if (event.changed.contains("profiles", ignoreCase = true)) {
+                val contextChanged = event.context != snapshot.activeContext
+                publish(snapshot.copy(
+                    connected = true,
+                    activeContext = event.context,
+                    inputMode = event.inputMode,
+                    params = if (contextChanged) emptyMap() else snapshot.params,
+                    firmware = if (contextChanged || event.changed.contains("profiles", true)) null else snapshot.firmware,
+                    apexRuntime = if (event.context == ControllerContext.APEX) snapshot.apexRuntime else null,
+                    status = if (contextChanged) "Controller context changed" else "Controller metadata changed",
+                ))
+                if (contextChanged || event.changed.contains("context", true) ||
+                    event.changed.contains("profiles", ignoreCase = true)) {
+                    firmwareAttempted = false
                     refreshInternal(includeRuntime = false, readDeviceDetails = false)
                 }
             }
@@ -331,8 +491,22 @@ class DeviceRepository(private val onChanged: (DeviceSnapshot) -> Unit) : Closea
 
     private fun handleTransportError(error: Throwable) {
         if (client != null) {
+            completePendingBindingCapture(Result.failure(error))
             publish(snapshot.copy(connected = false, status = "Controller event channel failed", lastError = error.message))
         }
+    }
+
+    private fun allocateCaptureToken(): Long {
+        val token = nextCaptureToken.coerceIn(1L, 0xffff_ffffL)
+        nextCaptureToken = if (token == 0xffff_ffffL) 1L else token + 1L
+        return token
+    }
+
+    private fun completePendingBindingCapture(result: Result<String>) {
+        val callback = pendingCaptureCallback ?: return
+        pendingCaptureToken = null
+        pendingCaptureCallback = null
+        callback(result)
     }
 
     @Synchronized

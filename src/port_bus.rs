@@ -14,13 +14,18 @@ use serialport::{SerialPort, SerialPortType};
 use crate::profile_firmware::ProfileFirmware;
 use crate::game_context::{GameId, InputMode, ProtocolContext};
 use crate::controller_events::{
-    event_ack_command, parse_event_line, subscribe_command, ControllerEvent, EventCursor,
-    EventSequenceTracker, SequenceObservation,
+    bind_capture_cancel_command, bind_capture_start_command, event_ack_command,
+    parse_event_line, subscribe_command, ControllerEvent, EventCursor, EventSequenceTracker,
+    SequenceObservation,
 };
 use crate::console_log::{ConsoleKind, ConsoleLog, ConsoleSource};
 
 const PM1_CHUNK_RAW_BYTES: usize = 180;
-const PM1_MAX_LINE_BYTES: usize = 512;
+const PM1_MAX_COMMAND_BYTES: usize = 512;
+// Host diagnostics and full event snapshots legitimately exceed 512 bytes.
+// The ESP/RP link fragments them, so the desktop must size the reassembly
+// boundary to the controller's EVENT_LINE_MAX rather than to one HID burst.
+const PM1_MAX_RESPONSE_BYTES: usize = 2_048;
 const PM1_MAX_TRANSFER_BYTES: usize = 3_500_000;
 const PM1_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 // MI_01's long vendor collection is Report ID 0x11: one report-ID byte plus
@@ -39,11 +44,14 @@ fn is_hidden_retryable_command(request: &str) -> bool {
     command == "Q"
         || command == "T"
         || command.starts_with("S ")
-        || command.starts_with("SET ")
+        || command.starts_with("RT ")
+        || command.starts_with("RV ")
+        || command.starts_with("ZD ")
+        || command == "ZF"
 }
 
 pub fn format_context_command(context: ProtocolContext) -> String {
-    format!("SET CTX {}", context.wire_id())
+    format!("RT {}", context.wire_id())
 }
 
 pub fn parse_parameter_key(key: &str) -> Result<(ProtocolContext, u16), String> {
@@ -157,6 +165,7 @@ pub struct BusInterface {
     event_stop: Option<Arc<AtomicBool>>,
     event_thread: Option<JoinHandle<()>>,
     event_queue: VecDeque<ControllerEvent>,
+    control_event_queue: VecDeque<ControllerEvent>,
     event_sequence: EventSequenceTracker,
     event_error: Option<String>,
     event_resync_required: bool,
@@ -186,6 +195,7 @@ impl BusInterface {
             event_stop: None,
             event_thread: None,
             event_queue: VecDeque::new(),
+            control_event_queue: VecDeque::new(),
             event_sequence: EventSequenceTracker::default(),
             event_error: None,
             event_resync_required: false,
@@ -331,6 +341,7 @@ impl BusInterface {
         self.active_stream = None;
         self.device_path.clear();
         self.event_queue.clear();
+        self.control_event_queue.clear();
         self.event_error = None;
         self.event_sequence = EventSequenceTracker::default();
         self.event_resync_required = false;
@@ -433,7 +444,10 @@ impl BusInterface {
 
     pub fn drain_events(&mut self) -> Vec<ControllerEvent> {
         self.drain_transport_lines();
-        self.event_queue.drain(..).collect()
+        let mut events = Vec::with_capacity(self.control_event_queue.len() + self.event_queue.len());
+        events.extend(self.control_event_queue.drain(..));
+        events.extend(self.event_queue.drain(..));
+        events
     }
 
     pub fn event_resync_required(&self) -> bool { self.event_resync_required }
@@ -454,7 +468,8 @@ impl BusInterface {
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
-        let handle = std::thread::spawn(move || reader_loop(transport, stop_thread, sender));
+        let repaint = self.console_log.clone();
+        let handle = std::thread::spawn(move || reader_loop(transport, stop_thread, sender, repaint));
         self.event_receiver = Some(receiver);
         self.event_stop = Some(stop);
         self.event_thread = Some(handle);
@@ -495,7 +510,7 @@ impl BusInterface {
     #[allow(dead_code)]
     pub fn kinematic_benchmark(&mut self, iterations: u32) -> Result<KinematicBenchmark, String> {
         parse_kinematic_benchmark(&self.request_line_matching(
-            &format!("KIN BENCH {iterations}"),
+            &format!("WK {iterations}"),
             |line| line.starts_with("PM1 KIN BENCH") || line.starts_with("PM1 ERROR"),
         )?)
     }
@@ -596,54 +611,60 @@ impl BusInterface {
         self.save_device_archive_with_progress(bytes, |_, _| {})
     }
 
-    /// Selects the controller-owned context without putting a game name on the
-    /// PM1 wire. Legacy `SET ACTIVE_GAME` remains available for old firmware.
+    /// Selects the controller-owned context through an opaque wire opcode.
     pub fn set_active_context(&mut self, context: ProtocolContext) -> Result<(), String> {
+        let game = match context {
+            ProtocolContext::Primary => GameId::Rust,
+            ProtocolContext::Secondary => GameId::Apex,
+        };
+        if self.authoritative_game == Some(game) && !self.event_resync_required {
+            return Ok(());
+        }
+        // Consume and ACK every frame that predates this command, then remove
+        // it from the UI queue. Otherwise a delayed Apex snapshot can be
+        // applied immediately after a successful switch to Rust and make the
+        // interface visibly roll back before the new metadata arrives.
+        self.drain_transport_lines();
+        self.event_queue.clear();
         let expected = format!("PM1 PARAM_OK ctx {}", context.wire_id());
         let response = self.request_line_matching(&format_context_command(context), |line| {
             line == expected || line.starts_with("PM1 ERROR")
         })?;
         if response == expected {
-            Ok(())
+            if self.event_resync_required {
+                self.subscribe_events(None)?;
+            }
+            self.wait_for_context_event(Some(game), None)
         } else {
             Err(format!("Controller rejected context: {response}"))
         }
     }
 
     /// Writes a neutral numeric field scoped to a controller-owned context.
-    pub fn set_context_parameter(&mut self, field_id: u16, value: &str) -> Result<(), String> {
-        if value.len() > 512 || value.contains(['\r', '\n']) {
-            return Err("Controller parameter is unsafe.".to_string());
+    pub fn begin_bind_capture(&mut self, token: u32) -> Result<(), String> {
+        if token == 0 {
+            return Err("Binding capture token must be nonzero.".to_string());
         }
-        let context = self.authoritative_context().unwrap_or(ProtocolContext::Primary);
-        let key = format!("c{}.f{:02}", context.wire_id(), field_id);
-        let expected = format!("PM1 PARAM_OK {key}");
-        let response = self.request_line_matching(&format!("S {key} {value}"), |line| {
+        let expected = format!("PM1 ZD {token}");
+        let response = self.request_line_matching(&bind_capture_start_command(token), |line| {
             line == expected || line.starts_with("PM1 ERROR")
         })?;
         if response == expected {
             Ok(())
         } else {
-            Err(format!("Controller rejected parameter {key}: {response}"))
+            Err(format!("Controller rejected binding capture: {response}"))
         }
     }
 
-    pub fn authoritative_context(&self) -> Option<ProtocolContext> {
-        self.event_queue.iter().rev().find_map(ControllerEvent::context)
-    }
-
-    pub fn set_active_game(&mut self, game: GameId) -> Result<(), String> {
-        if self.authoritative_game == Some(game) {
-            return Ok(());
-        }
-        let expected = format!("PM1 PARAM_OK active_game {}", game.as_wire());
-        let response = self.request_line_matching(&format!("SET ACTIVE_GAME {}", game.as_wire()), |line| {
-            line == expected || line.starts_with("PM1 ERROR")
+    pub fn cancel_bind_capture(&mut self) -> Result<(), String> {
+        let response = self.request_line_matching(&bind_capture_cancel_command(), |line| {
+            line == "PM1 ZF" || line.starts_with("PM1 ERROR")
         })?;
-        if response != expected {
-            return Err(format!("Controller rejected active game: {response}"));
+        if response == "PM1 ZF" {
+            Ok(())
+        } else {
+            Err(format!("Controller rejected binding capture cancel: {response}"))
         }
-        self.wait_for_context_event(Some(game), None)
     }
 
     pub fn set_input_mode(&mut self, mode: InputMode) -> Result<(), String> {
@@ -651,7 +672,7 @@ impl BusInterface {
             return Ok(());
         }
         let expected = format!("PM1 PARAM_OK input_mode {}", mode.as_wire());
-        let response = self.request_line_matching(&format!("SET INPUT_MODE {}", mode.as_wire()), |line| {
+        let response = self.request_line_matching(&format!("RV {}", mode.as_wire()), |line| {
             line == expected || line.starts_with("PM1 ERROR")
         })?;
         if response != expected {
@@ -663,20 +684,14 @@ impl BusInterface {
     fn wait_for_context_event(&mut self, game: Option<GameId>, mode: Option<InputMode>) -> Result<(), String> {
         let deadline = Instant::now() + PM1_REPLY_TIMEOUT;
         loop {
-            if self.event_queue.iter().any(|event| match event {
-                ControllerEvent::Runtime(runtime) => {
-                    game.map_or(true, |expected| runtime.game == Some(expected)) &&
-                        mode.map_or(true, |expected| runtime.input_mode == Some(expected))
-                }
-                ControllerEvent::ApexRuntime(event) => {
-                    game.is_none() && mode.map_or(true, |expected| event.input_mode == Some(expected))
-                }
-                ControllerEvent::Metadata { game: event_game, input_mode, .. } => {
-                    game.map_or(true, |expected| *event_game == Some(expected)) &&
-                        mode.map_or(true, |expected| *input_mode == Some(expected))
-                }
-                _ => false,
+            if let Some(index) = self.event_queue.iter().position(|event| {
+                event_matches_context(event, game, mode)
             }) {
+                // Events before the matching controller confirmation belong
+                // to the old context. They were ACKed for transport progress,
+                // but must never be replayed into the UI after this method
+                // returns.
+                self.event_queue.drain(..index);
                 return Ok(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -939,7 +954,10 @@ impl BusInterface {
             if trimmed.is_empty()
                 || trimmed.starts_with('\x1b')
                 || (trimmed.len() > 2 && trimmed.as_bytes()[1] == b' ' && trimmed.as_bytes()[2] == b'(' && matches!(trimmed.as_bytes()[0], b'I' | b'W' | b'E' | b'D' | b'V'))
-                || (!trimmed.starts_with("PM1") && !trimmed.starts_with("F ") && !trimmed.starts_with("D "))
+                || (!trimmed.starts_with("PM1")
+                    && !trimmed.starts_with("F ")
+                    && !trimmed.starts_with("D ")
+                    && !trimmed.starts_with("USBH STATUS"))
             {
                 if Instant::now() >= deadline {
                     self.console(ConsoleKind::Rx, line.clone());
@@ -978,17 +996,22 @@ impl BusInterface {
         match parse_event_line(line) {
             Ok(event) => {
                 let cursor = event.cursor();
+                let control_event = matches!(&event, ControllerEvent::BindCapture(_));
+                let observation = self.event_sequence.observe(cursor);
                 // Once a gap or a reboot has been observed, no subsequent
-                // unsolicited frame is authoritative until SUBSCRIBE EVENTS
+                // unsolicited frame is authoritative until the opaque event
+                // subscription command establishes a new synchronization boundary
                 // returns a fresh READY cursor and snapshot.  We still ACK
                 // every frame so the controller's bounded retry queue can
                 // make progress, but keep stale data out of both the
                 // authority mirror and UI event queue.
                 if self.event_resync_required {
+                    if control_event && !matches!(observation, SequenceObservation::Duplicate) {
+                        self.control_event_queue.push_back(event);
+                    }
                     let _ = self.transmit_packet(&event_ack_command(cursor));
                     return;
                 }
-                let observation = self.event_sequence.observe(cursor);
                 match observation {
                     SequenceObservation::Gap | SequenceObservation::BootChanged => {
                         let already_resyncing = self.event_resync_required;
@@ -997,6 +1020,14 @@ impl BusInterface {
                         // apply.  Clear any earlier queued frames as they
                         // belong to the same incomplete stream.
                         self.event_queue.clear();
+                        self.authoritative_game = None;
+                        self.authoritative_input_mode = None;
+                        if control_event {
+                            // A tokenized capture result is self-contained and
+                            // cannot be reconstructed by a state snapshot.
+                            // Preserve it across the state-stream resync.
+                            self.control_event_queue.push_back(event.clone());
+                        }
                         if !already_resyncing {
                             self.console(ConsoleKind::Error, format!("event sequence gap at {}:{}", cursor.boot_id, cursor.sequence));
                         }
@@ -1005,7 +1036,10 @@ impl BusInterface {
                     SequenceObservation::First | SequenceObservation::Contiguous => {}
                 }
                 if !self.event_resync_required && !matches!(observation, SequenceObservation::Duplicate) {
-                    match &event {
+                    if control_event {
+                        self.control_event_queue.push_back(event);
+                    } else {
+                        match &event {
                         ControllerEvent::Runtime(runtime) => {
                             if runtime.game.is_some() {
                                 self.authoritative_game = runtime.game;
@@ -1029,8 +1063,9 @@ impl BusInterface {
                             }
                         }
                         _ => {}
+                        }
+                        self.event_queue.push_back(event);
                     }
-                    self.event_queue.push_back(event);
                 }
                 let _ = self.transmit_packet(&event_ack_command(cursor));
             }
@@ -1058,7 +1093,7 @@ impl BusInterface {
                     }
                 }
                 Ok(1) => {
-                    if output.len() >= PM1_MAX_LINE_BYTES {
+                    if output.len() >= PM1_MAX_RESPONSE_BYTES {
                         return Err("Controller response is too long.".to_string());
                     }
                     output.push(byte[0]);
@@ -1072,7 +1107,7 @@ impl BusInterface {
     }
 
     fn hid_send_line(device: &HidDevice, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() > PM1_MAX_LINE_BYTES {
+        if bytes.len() > PM1_MAX_COMMAND_BYTES {
             return Err("Controller command is too long.".to_string());
         }
         for (index, part) in bytes.chunks(HID_FRAGMENT_BYTES).enumerate() {
@@ -1122,7 +1157,7 @@ impl BusInterface {
     }
 
     fn hid_read_line_with_timeout(device: &HidDevice, timeout: Duration, abort: &AtomicBool) -> Result<String, String> {
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
         let mut output = Vec::with_capacity(96);
         let mut started = false;
         while Instant::now() < deadline {
@@ -1154,11 +1189,17 @@ impl BusInterface {
             if flags & HID_FLAG_START != 0 {
                 output.clear();
                 started = true;
+                // `timeout` is the idle poll interval used by the long-lived
+                // reader, not the budget for a whole fragmented line. Once a
+                // START report arrives, allow the reliable ESP->RP->USB
+                // stop-and-wait transport to deliver every remaining
+                // fragment of a 1 KiB snapshot or host diagnostic.
+                deadline = Instant::now() + PM1_REPLY_TIMEOUT;
             }
             if !started {
                 continue;
             }
-            if output.len() + count > PM1_MAX_LINE_BYTES {
+            if output.len() + count > PM1_MAX_RESPONSE_BYTES {
                 return Err("Controller response is too long.".to_string());
             }
             output.extend_from_slice(&report[3..3 + count]);
@@ -1185,6 +1226,32 @@ impl BusInterface {
     }
 }
 
+fn event_matches_context(
+    event: &ControllerEvent,
+    game: Option<GameId>,
+    mode: Option<InputMode>,
+) -> bool {
+    match event {
+        ControllerEvent::Runtime(runtime) => {
+            game.map_or(true, |expected| runtime.game == Some(expected))
+                && mode.map_or(true, |expected| runtime.input_mode == Some(expected))
+        }
+        ControllerEvent::ApexRuntime(event) => {
+            game.map_or(true, |expected| expected == GameId::Apex)
+                && mode.map_or(true, |expected| event.input_mode == Some(expected))
+        }
+        ControllerEvent::Metadata {
+            game: event_game,
+            input_mode,
+            ..
+        } => {
+            game.map_or(true, |expected| *event_game == Some(expected))
+                && mode.map_or(true, |expected| *input_mode == Some(expected))
+        }
+        _ => false,
+    }
+}
+
 fn parse_event_ready_cursor(line: &str) -> Option<EventCursor> {
     let fields = line.split_whitespace().collect::<Vec<_>>();
     if fields.len() < 5 || fields[0] != "PM1" || fields[1] != "EVENTS" || fields[2] != "READY" {
@@ -1195,7 +1262,12 @@ fn parse_event_ready_cursor(line: &str) -> Option<EventCursor> {
     Some(EventCursor { boot_id, sequence })
 }
 
-fn reader_loop(transport: ReaderTransport, stop: Arc<AtomicBool>, sender: Sender<TransportLine>) {
+fn reader_loop(
+    transport: ReaderTransport,
+    stop: Arc<AtomicBool>,
+    sender: Sender<TransportLine>,
+    repaint: Option<ConsoleLog>,
+) {
     let mut transport = transport;
     loop {
         if stop.load(Ordering::Acquire) {
@@ -1212,11 +1284,17 @@ fn reader_loop(transport: ReaderTransport, stop: Arc<AtomicBool>, sender: Sender
                 if sender.send(TransportLine::Line(line)).is_err() {
                     break;
                 }
+                if let Some(log) = &repaint {
+                    log.request_repaint();
+                }
             }
             Err(error) if error == "Controller did not answer in time." => continue,
             Err(_error) if stop.load(Ordering::Acquire) => break,
             Err(error) => {
                 let _ = sender.send(TransportLine::Error(error));
+                if let Some(log) = &repaint {
+                    log.request_repaint();
+                }
                 break;
             }
         }
@@ -1227,9 +1305,7 @@ pub type SharedBus = Arc<Mutex<BusInterface>>;
 
 #[cfg(test)]
 mod tests {
-    use crate::controller_events::ControllerEvent;
-    use crate::game_context::{GameId, InputMode};
-    use crate::game_context::ProtocolContext;
+    use crate::game_context::{GameId, InputMode, ProtocolContext};
     use super::{
         check_capacity, clamp_transfer_progress, parse_pm1_caps, parse_pmfw_data_header,
         parse_hot_parameters_header, parse_hot_parameters_lines, parse_runtime_status,
@@ -1267,6 +1343,38 @@ mod tests {
             .filter(|entry| entry.text.contains("event sequence gap"))
             .count();
         assert_eq!(gap_logs, 1, "a resync epoch should emit one diagnostic");
+    }
+
+    #[test]
+    fn tokenized_binding_capture_survives_a_state_stream_gap() {
+        let mut bus = super::BusInterface::create_instance();
+        bus.accept_event_line(
+            "PM1 EVENT boot=7 seq=10 type=runtime mode=change ctx=0 game=rust input=mouse enabled=1 streaming=0 active_b64=QUs0Nw== crouch=0 k_crouch=0 k_ads=0",
+        );
+        let _ = bus.drain_events();
+
+        bus.accept_event_line(
+            "PM1 EVENT boot=7 seq=12 type=ZG a=41 b=57 c=0 d=Q2FwcyBMb2Nr",
+        );
+
+        assert!(bus.event_resync_required());
+        let events = bus.drain_events();
+        assert!(matches!(
+            events.as_slice(),
+            [crate::controller_events::ControllerEvent::BindCapture(capture)]
+                if capture.token == 41 && capture.label == "Caps Lock"
+        ));
+    }
+
+    #[test]
+    fn context_confirmation_matches_apex_runtime_only_to_apex() {
+        let event = super::parse_event_line(
+            "PM1 EVENT boot=8 seq=21 type=runtime mode=change ctx=1 input=mouse enabled=1 streaming=0 active_b64= crouch=0 k_crouch=0 k_ads=0 phase=1 jitter=0 armor_armed=0 lmb=0 rmb=0 shift=0 e=0 space=0 w=0 keys_released=1",
+        )
+        .unwrap();
+
+        assert!(super::event_matches_context(&event, Some(GameId::Apex), None));
+        assert!(!super::event_matches_context(&event, Some(GameId::Rust), None));
     }
 
     #[test]
@@ -1426,77 +1534,11 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let entries = diagnostics.snapshot(crate::console_log::ConsoleFilter::All);
         assert!(entries.iter().any(|entry| entry.kind == crate::console_log::ConsoleKind::Tx
-            && entry.text == "SUBSCRIBE EVENTS"));
+            && entry.text == "QS"));
         assert!(!entries.iter().any(|entry| entry.kind == crate::console_log::ConsoleKind::Tx
             && entry.text == "T"));
         bus.detach();
         Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires ESP32 controller on COM11"]
-    fn direct_com_pause_bind_emits_one_runtime_edge_and_release_is_coalesced() -> Result<(), String> {
-        let mut bus = super::BusInterface::create_instance();
-        let diagnostics = crate::console_log::ConsoleLog::new();
-        bus.set_console_log(diagnostics.clone());
-        bus.attach("COM11")?;
-        let original = match bus.load_hot_parameters() {
-            Ok(parameters) => parameters,
-            Err(error) => {
-                for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
-                    eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
-                }
-                return Err(error);
-            }
-        };
-        let result = (|| -> Result<(), String> {
-            bus.set_active_context(ProtocolContext::Primary)?;
-            // Establish a known edge even when another ignored integration
-            // test left the controller paused.  The explicit release clears
-            // the chip's held-key latch before the press under test.
-            bus.set_hot_parameter("macro_enabled", "0")?;
-            bus.set_hot_parameter("toggle_bind", "Left Ctrl")?;
-            bus.drain_events();
-            bus.set_hot_parameter("macro_enabled", "1")?;
-            bus.transmit_packet("K Left Ctrl 0")?;
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            bus.drain_events();
-
-            bus.transmit_packet("K Left Ctrl 1")?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
-            let mut runtime_events = Vec::new();
-            while std::time::Instant::now() < deadline {
-                for event in bus.drain_events() {
-                    if let ControllerEvent::Runtime(runtime) = event {
-                        runtime_events.push(runtime);
-                    }
-                }
-                if runtime_events.iter().any(|runtime| !runtime.macro_enabled) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert_eq!(runtime_events.iter().filter(|runtime| !runtime.macro_enabled).count(), 1,
-                "pause press must publish one authoritative disabled runtime event");
-
-            bus.transmit_packet("K Left Ctrl 0")?;
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            let release_events = bus
-                .drain_events()
-                .into_iter()
-                .filter_map(|event| match event {
-                    ControllerEvent::Runtime(runtime) => Some(runtime),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert!(release_events.iter().all(|runtime| !runtime.macro_enabled),
-                "key release must not toggle pause back on: {release_events:?}");
-            Ok(())
-        })();
-        let _ = bus.set_hot_parameter("macro_enabled", original.get("macro_enabled").map(String::as_str).unwrap_or("1"));
-        let _ = bus.set_hot_parameter("toggle_bind", original.get("toggle_bind").map(String::as_str).unwrap_or("Unbound"));
-        bus.detach();
-        result
     }
 
     #[test]
@@ -1558,6 +1600,156 @@ mod tests {
         }
         bus.detach();
         result?;
+        restore
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge"]
+    fn hidden_bridge_accepts_opaque_binding_capture_lifecycle() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        bus.attach(&bridge)?;
+        let result = (|| {
+            bus.begin_bind_capture(0x1357)?;
+            bus.cancel_bind_capture()
+        })();
+        bus.detach();
+        result
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge"]
+    fn hidden_bridge_reassembles_full_host_diagnostics() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        bus.attach(&bridge)?;
+        let status = bus.request_line("H");
+        bus.detach();
+        let status = status?;
+        eprintln!("{status}");
+        assert!(status.starts_with("USBH STATUS "));
+        assert!(status.contains("kbd_reports="));
+        assert!(status.contains("reset_reason="));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge and one physical keyboard press"]
+    fn hidden_bridge_captures_next_physical_keyboard_binding() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        bus.attach(&bridge)?;
+        const TOKEN: u32 = 0x2468;
+        bus.begin_bind_capture(TOKEN)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut captured = None;
+        while std::time::Instant::now() < deadline {
+            for event in bus.drain_events() {
+                if let crate::controller_events::ControllerEvent::BindCapture(event) = event {
+                    if event.token == TOKEN {
+                        captured = Some(event.label);
+                        break;
+                    }
+                }
+            }
+            if captured.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if captured.is_none() {
+            let _ = bus.cancel_bind_capture();
+        }
+        bus.detach();
+        let label = captured.ok_or_else(|| "No physical keyboard edge reached the controller in 60 seconds.".to_string())?;
+        eprintln!("captured physical binding: {label}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the connected RP2040 hidden bridge and physical HID hub"]
+    fn hidden_bridge_context_switches_do_not_replay_stale_game_or_overrun_events() -> Result<(), String> {
+        let bridge = super::BusInterface::scan_controllers()
+            .into_iter()
+            .find(|port| port.starts_with("HID:"))
+            .ok_or_else(|| "RP2040 hidden bridge was not found.".to_string())?;
+        let mut bus = super::BusInterface::create_instance();
+        let diagnostics = crate::console_log::ConsoleLog::new();
+        bus.set_console_log(diagnostics.clone());
+        bus.attach(&bridge)?;
+        let original_game = bus.runtime_status()?.game.unwrap_or(GameId::Rust);
+
+        let outcome = (|| -> Result<(), String> {
+            for context in [
+                ProtocolContext::Secondary,
+                ProtocolContext::Primary,
+                ProtocolContext::Secondary,
+                ProtocolContext::Primary,
+            ] {
+                let expected = if context == ProtocolContext::Secondary {
+                    GameId::Apex
+                } else {
+                    GameId::Rust
+                };
+                bus.set_active_context(context)?;
+                for event in bus.drain_events() {
+                    if let Some(actual) = match event {
+                        crate::controller_events::ControllerEvent::Runtime(event) => event.game,
+                        crate::controller_events::ControllerEvent::ApexRuntime(_) => Some(GameId::Apex),
+                        crate::controller_events::ControllerEvent::Metadata { game, .. } => game,
+                        _ => None,
+                    } {
+                        if actual != expected {
+                            return Err(format!("stale {actual:?} event followed switch to {expected:?}"));
+                        }
+                    }
+                }
+            }
+
+            // Re-enter Apex and intentionally leave the host idle longer than
+            // the former 32-frame overflow window. A stationary 1000 Hz mouse
+            // must not create PM1 runtime events from coordinate reports.
+            bus.set_active_context(ProtocolContext::Secondary)?;
+            let settle_until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while std::time::Instant::now() < settle_until {
+                let _ = bus.drain_events();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let verify_until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < verify_until {
+                let _ = bus.drain_events();
+                if bus.event_resync_required() {
+                    return Err("Apex HID reports overran the controller event stream".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(())
+        })();
+
+        let restore_context = if original_game == GameId::Apex {
+            ProtocolContext::Secondary
+        } else {
+            ProtocolContext::Primary
+        };
+        let restore = bus.set_active_context(restore_context);
+        if let Err(error) = &outcome {
+            for entry in diagnostics.snapshot(crate::console_log::ConsoleFilter::All) {
+                eprintln!("[{} {}] {}", entry.source.label(), entry.kind.label(), entry.text);
+            }
+            eprintln!("context/event regression: {error}");
+        }
+        bus.detach();
+        outcome?;
         restore
     }
 

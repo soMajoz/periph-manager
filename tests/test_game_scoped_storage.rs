@@ -67,15 +67,43 @@ fn apex_hot_parameters_restore_through_neutral_wire_fields() {
 }
 
 #[test]
-fn active_game_switch_acks_before_profile_reload() {
+fn opaque_context_switch_acks_before_profile_reload() {
     let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
         .expect("ESP32 state protocol should be readable");
     let context = source
         .split("bool apply_context_value")
         .nth(1)
-        .and_then(|rest| rest.split("void apply_keyboard_event").next())
-        .expect("active game context handler should be present");
+        .and_then(|rest| rest.split("void arm_bind_capture").next())
+        .expect("opaque context handler should be present");
+    assert!(context.contains("strcmp(key, \"CTX\")"));
     assert!(context.contains("schedule_profile_reload"));
     assert!(!context.contains("load_active_profile_firmware()"));
     assert!(source.contains("state_protocol_process_pending_profile_reload"));
+    assert!(source.contains("profile_reload_blocks_events"));
+}
+
+#[test]
+fn same_value_hot_parameter_rehydrates_volatile_runtime() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
+        .expect("ESP32 state protocol should be readable");
+    let setter = source
+        .split("void set_hot_param")
+        .nth(1)
+        .and_then(|tail| tail.split("void send_hot_param_if_present").next())
+        .expect("hot parameter setter should be present");
+    let same_value = setter
+        .split("strcmp(previous, value) == 0")
+        .nth(1)
+        .and_then(|tail| tail.split("return;").next())
+        .expect("same-value branch should be present");
+    assert!(same_value.contains("apply_hot_parameter_to_runtime"));
+    assert!(!same_value.contains("schedule_hot_parameter_commit"));
+
+    let helper = source
+        .split("void apply_hot_parameter_to_runtime")
+        .nth(1)
+        .and_then(|tail| tail.split("void set_hot_param").next())
+        .expect("runtime application helper should be present");
+    assert!(helper.contains("apex_runtime_apply_parameter"));
+    assert!(helper.contains("profile_runtime_apply_parameter"));
 }

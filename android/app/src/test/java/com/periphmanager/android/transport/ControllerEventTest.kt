@@ -27,6 +27,14 @@ class ControllerEventTest {
     }
 
     @Test
+    fun subscriptionSeedRejectsBufferedFramesOlderThanReadyCursor() {
+        val tracker = EventSequenceTracker()
+        tracker.seed(12, 40)
+        assertEquals(SequenceObservation.STALE, tracker.observe(12, 39))
+        assertEquals(SequenceObservation.CONTIGUOUS, tracker.observe(12, 41))
+    }
+
+    @Test
     fun parsesHostMetadataAndUnknownEvents() {
         assertEquals(
             HostEvent(4, 9, true, true, 2, 1, 8, 41),
@@ -39,6 +47,44 @@ class ControllerEventTest {
         assertEquals(
             RawControllerEvent(4, 11, "error", mapOf("code" to "transport")),
             ControllerEventParser.parse("PM1 EVENT boot=4 seq=11 type=error code=transport"),
+        )
+    }
+
+    @Test
+    fun parsesOpaquePhysicalBindingCaptureEvent() {
+        assertEquals(
+            BindCaptureEvent(9, 23, 41, 57, 1, "Caps Lock"),
+            ControllerEventParser.parse(
+                "PM1 EVENT boot=9 seq=23 type=ZG a=41 b=57 c=1 d=Q2FwcyBMb2Nr",
+            ),
+        )
+    }
+
+    @Test
+    fun parsesApexRuntimeWithEmptyProfileAndKeepsLiveState() {
+        val event = ControllerEventParser.parse(
+            "PM1 EVENT boot=8 seq=21 type=runtime mode=change ctx=1 input=mouse " +
+                "enabled=1 streaming=0 active_b64= crouch=0 k_crouch=0 k_ads=0 " +
+                "phase=3 jitter=1 armor_armed=1 lmb=0 rmb=1 shift=0 e=1 space=0 w=1 keys_released=0",
+        )
+        assertEquals(
+            ApexRuntimeEvent(
+                bootId = 8,
+                sequence = 21,
+                snapshot = false,
+                inputMode = ControllerInputMode.MOUSE,
+                phase = 3,
+                jitterActive = true,
+                armorArmed = true,
+                leftButton = false,
+                rightButton = true,
+                shift = false,
+                interact = true,
+                jump = false,
+                move = true,
+                keysReleased = false,
+            ),
+            event,
         )
     }
 }

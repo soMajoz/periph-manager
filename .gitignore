@@ -6,6 +6,8 @@
 /firmware/esp32s3_usb_host_test/managed_components/
 /firmware/esp32s3_controller/build/
 /firmware/esp32s3_controller/managed_components/
+/firmware/common/build*/
 /firmware/rp2040_mouse_bridge/.pio/
 /firmware/rp2040_mouse_bridge/build/
 .superdesign/tmp/
+/captures/
