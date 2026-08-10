@@ -517,12 +517,16 @@ void emit_host_event()
         // streaming that full line delays ACKs and used to exceed the bridge's
         // all-or-nothing fragment window.
         "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32 " type=host ready=%u active=%u addr=%u iface=%u buttons=%u events=%" PRIu32
-        " kbd_active=%u kbd_addr=%u kbd_iface=%u kbd_reports=%" PRIu32 " kbd_sources=%u reset_reason=%" PRIu32 "\n",
+        " kbd_active=%u kbd_addr=%u kbd_iface=%u kbd_reports=%" PRIu32 " kbd_sources=%u"
+        " heap_int=%" PRIu32 " heap_int_largest=%" PRIu32 " heap_dma=%" PRIu32 " heap_ext=%" PRIu32
+        " reset_reason=%" PRIu32 "\n",
         event_boot_id, event_sequence + 1, status.ready ? 1u : 0u, status.mouse_active ? 1u : 0u,
         status.address, status.interface_number, status.button_count, status.event_count,
         status.keyboard_active ? 1u : 0u, status.keyboard_address,
         status.keyboard_interface_number, status.keyboard_report_count,
-        status.keyboard_source_count, status.reset_reason);
+        status.keyboard_source_count, status.internal_heap_bytes,
+        status.largest_internal_block_bytes, status.dma_heap_bytes,
+        status.external_heap_bytes, status.reset_reason);
     if (written > 0 && static_cast<size_t>(written) < sizeof(line)) append_event_line(line, static_cast<size_t>(written));
 }
 
@@ -1805,6 +1809,8 @@ void send_host_status()
                    " boot_recovery=%u boot_retries=%u boot_recovery_fail=%" PRIu32
                    " hid_tx_ready=%u hid_link_ready=%u hid_probe_attempts=%" PRIu32
                    " kbd_led=%u kbd_led_out=%u kbd_led_rx=%" PRIu32 " kbd_led_ok=%" PRIu32 " kbd_led_fail=%" PRIu32
+                   " heap_int=%" PRIu32 " heap_int_largest=%" PRIu32
+                   " heap_dma=%" PRIu32 " heap_ext=%" PRIu32
                    " reset_reason=%" PRIu32 "\n",
                    status.ready ? 1u : 0u, status.mouse_active ? 1u : 0u, status.address,
                    status.interface_number, status.button_count, status.event_count, status.last_event,
@@ -1830,6 +1836,8 @@ void send_host_status()
                    status.keyboard_led_state, status.keyboard_led_out_endpoint,
                    status.keyboard_led_update_count,
                    status.keyboard_led_apply_count, status.keyboard_led_failure_count,
+                   status.internal_heap_bytes, status.largest_internal_block_bytes,
+                   status.dma_heap_bytes, status.external_heap_bytes,
                    status.reset_reason);
 }
 

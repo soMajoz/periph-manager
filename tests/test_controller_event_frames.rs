@@ -33,7 +33,7 @@ fn game_change_ack_and_runtime_event_use_the_same_wire_value() {
 #[test]
 fn expanded_host_event_keeps_legacy_values_readable() {
     let event = parse_event_line(
-        "PM1 EVENT boot=3 seq=9 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=42 kbd_active=1 kbd_addr=3 kbd_iface=0 kbd_reports=17 attaches=2 detaches=1 open_fail=0 start_fail=0 transfer_err=0 mouse_reports=9001 mouse_q_drop=0 keyboard_q_drop=0 mouse_q_high=4 keyboard_q_high=2 unsupported_reports=0 unsupported_ifaces=1 max_age_us=742 reset_reason=1",
+        "PM1 EVENT boot=3 seq=9 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=42 kbd_active=1 kbd_addr=3 kbd_iface=0 kbd_reports=17 attaches=2 detaches=1 open_fail=0 start_fail=0 transfer_err=0 mouse_reports=9001 mouse_q_drop=0 keyboard_q_drop=0 mouse_q_high=4 keyboard_q_high=2 unsupported_reports=0 unsupported_ifaces=1 max_age_us=742 reset_reason=1 heap_int=120000 heap_int_largest=64000 heap_dma=98000 heap_ext=8380000",
     )
     .unwrap();
     match event {
@@ -44,9 +44,26 @@ fn expanded_host_event_keeps_legacy_values_readable() {
             assert_eq!(host.interface_number, 1);
             assert_eq!(host.button_count, 8);
             assert_eq!(host.event_count, 42);
+            assert_eq!(host.internal_heap_bytes, 120_000);
+            assert_eq!(host.largest_internal_block_bytes, 64_000);
+            assert_eq!(host.dma_heap_bytes, 98_000);
+            assert_eq!(host.external_heap_bytes, 8_380_000);
         }
         other => panic!("unexpected event: {other:?}"),
     }
+}
+
+#[test]
+fn host_heap_fields_reject_negative_and_overflowing_values() {
+    let prefix = "PM1 EVENT boot=3 seq=9 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=42";
+    assert!(parse_event_line(&format!(
+        "{prefix} heap_int=-1 heap_int_largest=1 heap_dma=1 heap_ext=1"
+    ))
+    .is_err());
+    assert!(parse_event_line(&format!(
+        "{prefix} heap_int=4294967296 heap_int_largest=1 heap_dma=1 heap_ext=1"
+    ))
+    .is_err());
 }
 
 #[test]
@@ -81,6 +98,10 @@ fn firmware_host_status_exposes_overload_and_lifecycle_diagnostics() {
         "kbd_led_ok=%",
         "kbd_led_fail=%",
         "reset_reason=%",
+        "heap_int=%",
+        "heap_int_largest=%",
+        "heap_dma=%",
+        "heap_ext=%",
     ] {
         assert!(source.contains(token), "missing diagnostic token {token}");
     }

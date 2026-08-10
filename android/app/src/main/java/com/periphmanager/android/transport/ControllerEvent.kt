@@ -83,6 +83,10 @@ data class HostEvent(
     val interfaceNumber: Int,
     val buttonCount: Int,
     val eventCount: Long,
+    val internalHeapBytes: Long = 0,
+    val largestInternalBlockBytes: Long = 0,
+    val dmaHeapBytes: Long = 0,
+    val externalHeapBytes: Long = 0,
 ) : ControllerEvent
 
 data class BindCaptureEvent(
@@ -160,6 +164,10 @@ object ControllerEventParser {
                 interfaceNumber = values["iface"]?.toIntOrNull() ?: 0,
                 buttonCount = values["buttons"]?.toIntOrNull() ?: 0,
                 eventCount = values["events"]?.toLongOrNull() ?: 0,
+                internalHeapBytes = values.nonNegativeLong("heap_int"),
+                largestInternalBlockBytes = values.nonNegativeLong("heap_int_largest"),
+                dmaHeapBytes = values.nonNegativeLong("heap_dma"),
+                externalHeapBytes = values.nonNegativeLong("heap_ext"),
             )
             type == "ZG" -> BindCaptureEvent(
                 bootId = boot,
@@ -181,6 +189,13 @@ object ControllerEventParser {
         "1" -> true
         "0" -> false
         else -> error("Invalid controller event boolean: $key")
+    }
+
+    private fun Map<String, String>.nonNegativeLong(key: String): Long {
+        val encoded = this[key] ?: return 0L
+        val value = encoded.toLongOrNull()
+        require(value != null && value >= 0L) { "Invalid controller event integer: $key" }
+        return value
     }
 
     private fun String?.decodeBase64(allowEmpty: Boolean = false): String {

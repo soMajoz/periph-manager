@@ -26,6 +26,7 @@ extern "C" {
 #include "freertos/task.h"
 #include "driver/uart.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -2791,6 +2792,14 @@ HostBridgeStatus host_bridge_status()
             keyboard_led_apply_count.load(std::memory_order_relaxed),
         .keyboard_led_failure_count =
             keyboard_led_failure_count.load(std::memory_order_relaxed),
+        .internal_heap_bytes = static_cast<uint32_t>(
+            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        .largest_internal_block_bytes = static_cast<uint32_t>(
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        .dma_heap_bytes = static_cast<uint32_t>(
+            heap_caps_get_free_size(MALLOC_CAP_DMA)),
+        .external_heap_bytes = static_cast<uint32_t>(
+            heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
         .reset_reason = static_cast<uint32_t>(esp_reset_reason()),
     };
 }

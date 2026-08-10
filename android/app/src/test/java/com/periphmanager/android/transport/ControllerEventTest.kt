@@ -2,6 +2,7 @@ package com.periphmanager.android.transport
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 class ControllerEventTest {
     @Test
@@ -48,6 +49,36 @@ class ControllerEventTest {
             RawControllerEvent(4, 11, "error", mapOf("code" to "transport")),
             ControllerEventParser.parse("PM1 EVENT boot=4 seq=11 type=error code=transport"),
         )
+    }
+
+    @Test
+    fun parsesMeasuredInternalDmaAndExternalHeapStatus() {
+        val status = ControllerEventParser.parse(
+            "PM1 EVENT boot=4 seq=9 type=host ready=1 active=1 addr=2 iface=1 " +
+                "buttons=8 events=41 heap_int=120000 heap_int_largest=64000 " +
+                "heap_dma=98000 heap_ext=8380000",
+        ) as HostEvent
+
+        assertEquals(120_000L, status.internalHeapBytes)
+        assertEquals(64_000L, status.largestInternalBlockBytes)
+        assertEquals(98_000L, status.dmaHeapBytes)
+        assertEquals(8_380_000L, status.externalHeapBytes)
+    }
+
+    @Test
+    fun rejectsNegativeAndOverflowingHeapMeasurements() {
+        val prefix =
+            "PM1 EVENT boot=4 seq=9 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=41 "
+        assertFailsWith<IllegalArgumentException> {
+            ControllerEventParser.parse(
+                prefix + "heap_int=-1 heap_int_largest=1 heap_dma=1 heap_ext=1",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ControllerEventParser.parse(
+                prefix + "heap_int=9223372036854775808 heap_int_largest=1 heap_dma=1 heap_ext=1",
+            )
+        }
     }
 
     @Test

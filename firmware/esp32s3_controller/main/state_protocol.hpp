@@ -46,6 +46,10 @@ struct HostBridgeStatus {
     uint32_t keyboard_led_update_count;
     uint32_t keyboard_led_apply_count;
     uint32_t keyboard_led_failure_count;
+    uint32_t internal_heap_bytes;
+    uint32_t largest_internal_block_bytes;
+    uint32_t dma_heap_bytes;
+    uint32_t external_heap_bytes;
     uint32_t reset_reason;
 };
 

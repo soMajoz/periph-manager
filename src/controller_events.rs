@@ -58,6 +58,10 @@ pub struct HostEvent {
     pub interface_number: u8,
     pub button_count: u8,
     pub event_count: u32,
+    pub internal_heap_bytes: u32,
+    pub largest_internal_block_bytes: u32,
+    pub dma_heap_bytes: u32,
+    pub external_heap_bytes: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +190,11 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
             button_count: parse_u8_value(values.get("buttons"), "buttons")?,
             event_count: values.get("events").ok_or_else(|| "Missing events in controller event".to_string())?
                 .parse::<u32>().map_err(|_| "Invalid events in controller event".to_string())?,
+            internal_heap_bytes: parse_optional_u32_value(values.get("heap_int"), "heap_int")?,
+            largest_internal_block_bytes:
+                parse_optional_u32_value(values.get("heap_int_largest"), "heap_int_largest")?,
+            dma_heap_bytes: parse_optional_u32_value(values.get("heap_dma"), "heap_dma")?,
+            external_heap_bytes: parse_optional_u32_value(values.get("heap_ext"), "heap_ext")?,
         })),
         "ZG" => Ok(ControllerEvent::BindCapture(BindCaptureEvent {
             cursor,
@@ -325,6 +334,15 @@ fn parse_u32_value(value: Option<&&str>, key: &str) -> Result<u32, String> {
         .parse::<u32>().map_err(|_| format!("Invalid {key} in controller event"))
 }
 
+fn parse_optional_u32_value(value: Option<&&str>, key: &str) -> Result<u32, String> {
+    match value {
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid {key} in controller event")),
+        None => Ok(0),
+    }
+}
+
 fn decode_b64(value: &str) -> Result<String, String> {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
@@ -422,6 +440,10 @@ mod tests {
             interface_number: 1,
             button_count: 8,
             event_count: 41,
+            internal_heap_bytes: 0,
+            largest_internal_block_bytes: 0,
+            dma_heap_bytes: 0,
+            external_heap_bytes: 0,
         }));
     }
 
@@ -439,6 +461,10 @@ mod tests {
             interface_number: 1,
             button_count: 8,
             event_count: 42,
+            internal_heap_bytes: 0,
+            largest_internal_block_bytes: 0,
+            dma_heap_bytes: 0,
+            external_heap_bytes: 0,
         }));
     }
 
