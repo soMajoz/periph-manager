@@ -199,7 +199,7 @@ fn physical_keyboard_bindings_execute_and_capture_inside_the_esp_after_forwardin
     let runtime = queue_block.find("process_physical_keyboard_runtime(physical_merged)").unwrap();
     assert!(forward < runtime, "physical HID forwarding must remain the first action");
     assert!(bridge.contains("profile_runtime_on_keyboard_binding(label, pressed)"));
-    assert!(bridge.contains("apex_runtime_on_physical_keyboard_binding(label, pressed)"));
+    assert!(bridge.contains("apex_runtime_on_physical_keyboard_binding(label, pressed,"));
     assert!(bridge.contains("state_protocol_capture_physical_binding(usage, label)"));
     assert!(protocol.contains("constexpr char OP_BIND_CAPTURE_START[] = \"ZD\""));
     assert!(protocol.contains("constexpr char EVENT_BIND_CAPTURE[] = \"ZG\""));

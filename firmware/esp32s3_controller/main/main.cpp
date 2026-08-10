@@ -1481,7 +1481,8 @@ static void process_physical_key_edge(uint8_t usage, bool pressed)
     if (label == nullptr) return;
     if (state_protocol_active_game() != nullptr &&
         state_protocol_active_game()[0] == 'A') {
-        apex_runtime_on_physical_keyboard_binding(label, pressed);
+        apex_runtime_on_physical_keyboard_binding(label, pressed,
+                                                  esp_timer_get_time());
         if (apex_runtime_has_runtime_change()) {
             state_protocol_mark_runtime_changed();
         }

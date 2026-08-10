@@ -20,10 +20,11 @@ struct ApexRuntimeSnapshot {
 void apex_runtime_reset();
 bool apex_runtime_apply_parameter(uint16_t field_id, const char *value);
 void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_t wheel);
-void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed);
+void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed, int64_t now_us);
 // Physical USB keyboard labels are matched against the controller-owned Apex
 // bind fields. No desktop-side key-to-action table participates.
-void apex_runtime_on_physical_keyboard_binding(const char *label, bool pressed);
+void apex_runtime_on_physical_keyboard_binding(const char *label, bool pressed,
+                                               int64_t now_us);
 // Advances generated keyboard phases by wall-clock deadlines.  Passing the
 // scheduler time instead of advancing once per task iteration guarantees that
 // every HID edge remains visible for at least one USB polling interval.

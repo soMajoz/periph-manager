@@ -1,5 +1,0 @@
-{
-  "caps_press_once": {"bind_id": 3, "press": 1, "release": 0},
-  "release_all": {"keyboard_report": [0, 0, 0, 0, 0, 0, 0, 0]},
-  "armor_requires_idle": {"scroll_lock": 1, "idle_reports": 20, "e_release": 1}
-}

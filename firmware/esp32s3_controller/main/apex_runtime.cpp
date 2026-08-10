@@ -1,7 +1,6 @@
 #include "apex_runtime.hpp"
 #include "apex_parameters.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,6 +15,15 @@ enum ApexPhase : uint8_t {
     PHASE_ARMOR = 5,
 };
 
+enum KeyboardAction : uint8_t {
+    ACTION_NONE = 0,
+    ACTION_E_REPEAT,
+    ACTION_MOVEMENT,
+    ACTION_SUPERGLIDE,
+    ACTION_ROPE,
+    ACTION_ARMOR_E,
+};
+
 constexpr size_t MAX_BIND_BYTES = 48;
 constexpr size_t BINDING_COUNT = 9;
 constexpr uint8_t KEY_E = 0x08;
@@ -23,26 +31,19 @@ constexpr uint8_t KEY_W = 0x1A;
 constexpr uint8_t KEY_C = 0x06;
 constexpr uint8_t KEY_SPACE = 0x2C;
 constexpr uint8_t MOD_LSHIFT = 0x02;
-// 1 kHz keyboards poll every millisecond, but the ESP->RP link and the host IN
-// poll are not phase locked.  Six milliseconds gives every generated state a
-// safe observation window without making Apex actions feel sluggish.
-constexpr int64_t GENERATED_KEY_DWELL_US = 6000;
+constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
+constexpr int64_t E_REPEAT_GAP_US = 5000;
 
 struct ApexState {
     uint8_t previous_buttons = 0;
     uint8_t phase = PHASE_IDLE;
-    uint8_t phase_step = 0;
-    // The persisted field (master) controls whether jitter is allowed at all.
-    // The runtime flag is toggled by the configured CapsLock edge.  Keeping
-    // these separate prevents a disabled feature from being re-enabled by a
-    // stale key event and lets the controller report the actual live state.
     bool jitter_enabled = false;
     bool jitter_active = false;
-    bool e_action_enabled = true;
-    bool armor_enabled = true;
-    bool sequence_enabled = true;
-    bool superglide_enabled = true;
-    bool quick_rope_enabled = true;
+    bool e_action_enabled = false;
+    bool armor_enabled = false;
+    bool sequence_enabled = false;
+    bool superglide_enabled = false;
+    bool quick_rope_enabled = false;
     bool armor_armed = false;
     bool lmb = false;
     bool rmb = false;
@@ -50,6 +51,8 @@ struct ApexState {
     bool e = false;
     bool space = false;
     bool w = false;
+    bool e_action_held = false;
+    bool movement_held = false;
     uint16_t stationary_reports = 0;
     uint16_t armor_idle_reports = 20;
     uint8_t resolution = 0;
@@ -58,14 +61,21 @@ struct ApexState {
     bool mouse_pending = false;
     uint8_t keyboard_report[8] = {};
     bool keyboard_pending = false;
-    int64_t next_phase_step_us = 0;
-    bool changed = true;
     bool keys_released = true;
-    // Fields 12..20 map to neutral runtime bind IDs 1..9.
+    KeyboardAction keyboard_action = ACTION_NONE;
+    KeyboardAction pending_one_shot = ACTION_NONE;
+    uint8_t keyboard_step = 0;
+    uint8_t movement_taps_remaining = 0;
+    uint8_t rope_taps_remaining = 0;
+    uint8_t cadence_index = 0;
+    int64_t next_keyboard_us = 0;
+    int64_t last_now_us = 0;
+    bool changed = true;
     char bindings[BINDING_COUNT][MAX_BIND_BYTES + 1] = {};
 };
 
 ApexState state;
+bool runtime_initialized = false;
 
 bool parse_bool_value(const char *value, bool fallback)
 {
@@ -120,17 +130,36 @@ const char *mouse_button_label(uint8_t button)
 
 void mark_changed() { state.changed = true; }
 
-void clear_keyboard_report()
+uint8_t phase_for_action(KeyboardAction action)
 {
-    memset(state.keyboard_report, 0, sizeof(state.keyboard_report));
-    state.keyboard_pending = true;
-    state.lmb = false;
-    state.rmb = false;
-    state.shift = false;
-    state.e = false;
-    state.space = false;
-    state.w = false;
-    state.keys_released = true;
+    switch (action) {
+        case ACTION_E_REPEAT: return PHASE_E;
+        case ACTION_MOVEMENT: return PHASE_SEQUENCE;
+        case ACTION_SUPERGLIDE: return PHASE_SUPERGLIDE;
+        case ACTION_ROPE: return PHASE_ROPE;
+        case ACTION_ARMOR_E: return PHASE_ARMOR;
+        default: return PHASE_IDLE;
+    }
+}
+
+uint8_t priority_for_action(KeyboardAction action)
+{
+    switch (action) {
+        case ACTION_ARMOR_E: return 4;
+        case ACTION_SUPERGLIDE:
+        case ACTION_ROPE: return 3;
+        case ACTION_MOVEMENT: return 2;
+        case ACTION_E_REPEAT: return 1;
+        default: return 0;
+    }
+}
+
+bool report_is_neutral()
+{
+    for (size_t index = 0; index < sizeof(state.keyboard_report); ++index) {
+        if (state.keyboard_report[index] != 0) return false;
+    }
+    return true;
 }
 
 void set_keyboard_report(uint8_t modifiers, uint8_t first, uint8_t second = 0)
@@ -140,55 +169,174 @@ void set_keyboard_report(uint8_t modifiers, uint8_t first, uint8_t second = 0)
     state.keyboard_report[2] = first;
     state.keyboard_report[3] = second;
     state.keyboard_pending = true;
-    state.keys_released = false;
-    state.shift = (modifiers & MOD_LSHIFT) != 0;
-    state.e = first == KEY_E || second == KEY_E;
-    state.space = first == KEY_SPACE || second == KEY_SPACE;
-    state.w = first == KEY_W || second == KEY_W;
+    state.keys_released = modifiers == 0 && first == 0 && second == 0;
 }
 
-void begin_phase(ApexPhase phase)
+void clear_keyboard_report()
 {
-    state.phase = phase;
-    state.phase_step = 0;
-    state.next_phase_step_us = 0;
+    set_keyboard_report(0, 0);
+}
+
+KeyboardAction held_background_action()
+{
+    if (state.movement_held && state.sequence_enabled) return ACTION_MOVEMENT;
+    if (state.e_action_held && state.e_action_enabled) return ACTION_E_REPEAT;
+    return ACTION_NONE;
+}
+
+void configure_action(KeyboardAction action, int64_t due_us)
+{
+    state.keyboard_action = action;
+    state.phase = phase_for_action(action);
+    state.keyboard_step = 0;
+    state.next_keyboard_us = due_us;
+    if (action == ACTION_MOVEMENT) state.movement_taps_remaining = 0;
+    if (action == ACTION_ROPE) state.rope_taps_remaining = 3;
     mark_changed();
 }
 
-void advance_phase()
+void finish_action(int64_t now_us)
 {
-    switch (state.phase) {
-        case PHASE_E:
-            if (state.phase_step++ & 1u) clear_keyboard_report();
-            else set_keyboard_report(0, KEY_E);
-            break;
-        case PHASE_SEQUENCE:
-            if (state.phase_step == 0) set_keyboard_report(0, KEY_SPACE);
-            else if (state.phase_step == 1) set_keyboard_report(MOD_LSHIFT, KEY_SPACE);
-            else if (state.phase_step == 2) set_keyboard_report(MOD_LSHIFT, KEY_W);
-            else { clear_keyboard_report(); begin_phase(PHASE_IDLE); }
-            ++state.phase_step;
-            break;
-        case PHASE_SUPERGLIDE:
-            if (state.phase_step == 0) set_keyboard_report(0, KEY_SPACE);
-            else if (state.phase_step == 1) set_keyboard_report(0, KEY_C);
-            else { clear_keyboard_report(); begin_phase(PHASE_IDLE); }
-            ++state.phase_step;
-            break;
-        case PHASE_ROPE:
-            if (state.phase_step == 0) set_keyboard_report(MOD_LSHIFT, KEY_E);
-            else { clear_keyboard_report(); begin_phase(PHASE_IDLE); }
-            ++state.phase_step;
-            break;
-        case PHASE_ARMOR:
-            if (state.phase_step++ == 0) {
+    const KeyboardAction background = held_background_action();
+    if (background == ACTION_NONE) {
+        configure_action(ACTION_NONE, 0);
+        return;
+    }
+    configure_action(background, now_us + GENERATED_KEY_DWELL_US);
+}
+
+void cancel_current_action(int64_t now_us, bool resume_background)
+{
+    if (!state.keys_released || !report_is_neutral()) clear_keyboard_report();
+    const KeyboardAction background = resume_background ? held_background_action() : ACTION_NONE;
+    configure_action(background,
+                     background == ACTION_NONE ? 0 : now_us + GENERATED_KEY_DWELL_US);
+}
+
+void request_one_shot(KeyboardAction action, int64_t now_us)
+{
+    if (action == ACTION_NONE) return;
+    if (state.keyboard_pending) {
+        if (priority_for_action(action) > priority_for_action(state.pending_one_shot)) {
+            state.pending_one_shot = action;
+        }
+        return;
+    }
+    if (priority_for_action(action) < priority_for_action(state.keyboard_action)) return;
+    const bool needs_neutral = !state.keys_released || !report_is_neutral();
+    if (needs_neutral) {
+        clear_keyboard_report();
+        configure_action(action, now_us + GENERATED_KEY_DWELL_US);
+    } else {
+        configure_action(action, now_us);
+    }
+}
+
+void start_background_if_idle(int64_t now_us)
+{
+    if (state.keyboard_action != ACTION_NONE) return;
+    const KeyboardAction background = held_background_action();
+    if (background != ACTION_NONE) configure_action(background, now_us);
+}
+
+void advance_keyboard_action(int64_t now_us)
+{
+    switch (state.keyboard_action) {
+        case ACTION_E_REPEAT:
+            if (!state.e_action_held || !state.e_action_enabled) {
+                cancel_current_action(now_us, true);
+            } else if (state.keyboard_step == 0) {
                 set_keyboard_report(0, KEY_E);
+                state.keyboard_step = 1;
+                state.next_keyboard_us = now_us + GENERATED_KEY_DWELL_US;
+            } else {
+                clear_keyboard_report();
+                state.keyboard_step = 0;
+                state.next_keyboard_us = now_us + E_REPEAT_GAP_US;
+            }
+            break;
+
+        case ACTION_MOVEMENT:
+            if (!state.movement_held || !state.sequence_enabled) {
+                cancel_current_action(now_us, true);
+                break;
+            }
+            switch (state.keyboard_step) {
+                case 0:
+                    set_keyboard_report(0, KEY_SPACE);
+                    state.keyboard_step = 1;
+                    break;
+                case 1:
+                    clear_keyboard_report();
+                    state.keyboard_step = 2;
+                    break;
+                case 2:
+                    set_keyboard_report(MOD_LSHIFT, 0);
+                    state.movement_taps_remaining = static_cast<uint8_t>(3u + state.cadence_index % 5u);
+                    ++state.cadence_index;
+                    state.keyboard_step = 3;
+                    break;
+                case 3:
+                    set_keyboard_report(MOD_LSHIFT, KEY_W);
+                    state.keyboard_step = 4;
+                    break;
+                case 4:
+                    set_keyboard_report(MOD_LSHIFT, 0);
+                    if (state.movement_taps_remaining > 0) --state.movement_taps_remaining;
+                    state.keyboard_step = state.movement_taps_remaining == 0 ? 5 : 3;
+                    break;
+                default:
+                    clear_keyboard_report();
+                    state.keyboard_step = 0;
+                    break;
+            }
+            state.next_keyboard_us = now_us + GENERATED_KEY_DWELL_US;
+            break;
+
+        case ACTION_SUPERGLIDE:
+            if (state.keyboard_step == 0) {
+                set_keyboard_report(0, KEY_SPACE);
+            } else if (state.keyboard_step == 1) {
+                set_keyboard_report(0, KEY_SPACE, KEY_C);
+            } else if (state.keyboard_step == 2) {
+                set_keyboard_report(0, KEY_SPACE);
+            } else {
+                clear_keyboard_report();
+                finish_action(now_us);
+                break;
+            }
+            ++state.keyboard_step;
+            state.next_keyboard_us = now_us + GENERATED_KEY_DWELL_US;
+            break;
+
+        case ACTION_ROPE:
+            if (state.keyboard_step == 0) {
+                set_keyboard_report(0, KEY_SPACE);
+                state.keyboard_step = 1;
+            } else {
+                clear_keyboard_report();
+                if (state.rope_taps_remaining > 0) --state.rope_taps_remaining;
+                if (state.rope_taps_remaining == 0) {
+                    finish_action(now_us);
+                    break;
+                }
+                state.keyboard_step = 0;
+            }
+            state.next_keyboard_us = now_us + GENERATED_KEY_DWELL_US;
+            break;
+
+        case ACTION_ARMOR_E:
+            if (state.keyboard_step == 0) {
+                set_keyboard_report(0, KEY_E);
+                state.keyboard_step = 1;
+                state.next_keyboard_us = now_us + GENERATED_KEY_DWELL_US;
             } else {
                 clear_keyboard_report();
                 state.armor_armed = false;
-                begin_phase(PHASE_IDLE);
+                finish_action(now_us);
             }
             break;
+
         default:
             break;
     }
@@ -198,7 +346,9 @@ void advance_phase()
 
 void apex_runtime_reset()
 {
+    const bool release_needed = runtime_initialized && !state.keys_released;
     state = ApexState{};
+    runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
         const apex_parameter_definition_t *definition = apex_parameter_at(index);
         if (definition != nullptr) {
@@ -206,6 +356,7 @@ void apex_runtime_reset()
                                                definition->default_value);
         }
     }
+    if (release_needed) clear_keyboard_report();
     mark_changed();
 }
 
@@ -270,79 +421,106 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_
         if (label == nullptr) continue;
         for (uint16_t bind_id = 1; bind_id <= 2; ++bind_id) {
             if (!bind_matches(label, state.bindings[bind_id - 1])) continue;
-            if ((pressed & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, true);
-            if ((released & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, false);
+            if ((pressed & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, true, state.last_now_us);
+            if ((released & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, false, state.last_now_us);
         }
     }
     if (wheel > 0 && bind_matches("Wheel Up", state.bindings[8])) {
-        apex_runtime_on_keyboard_binding(9, true);
-        apex_runtime_on_keyboard_binding(9, false);
+        apex_runtime_on_keyboard_binding(9, true, state.last_now_us);
     }
     if (state.armor_enabled && state.armor_armed && (released & (1u << 5)) != 0 &&
-        state.stationary_reports >= state.armor_idle_reports) begin_phase(PHASE_ARMOR);
-    state.previous_buttons = buttons;
-    // Coordinates and stationary-report accounting belong to the 1000 Hz HID
-    // fast path, not to controller state telemetry. Publishing them as a
-    // runtime change can overrun the reliable PM1 event window before the PC
-    // has time to ACK it. Only button state that is actually present in the
-    // public runtime snapshot is an event-worthy transition here.
-    if (state.lmb != previous_lmb || state.rmb != previous_rmb) {
-        mark_changed();
+        state.stationary_reports >= state.armor_idle_reports) {
+        request_one_shot(ACTION_ARMOR_E, state.last_now_us);
     }
+    state.previous_buttons = buttons;
+    if (state.lmb != previous_lmb || state.rmb != previous_rmb) mark_changed();
 }
 
-void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed)
+void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed, int64_t now_us)
 {
+    if (now_us >= 0) state.last_now_us = now_us;
     switch (bind_id) {
-        case 1: if (pressed && state.e_action_enabled) begin_phase(PHASE_E); break;
-        case 2: if (pressed && state.sequence_enabled) begin_phase(PHASE_SEQUENCE); break;
+        case 1:
+            state.e_action_held = pressed;
+            if (pressed && state.e_action_enabled) start_background_if_idle(state.last_now_us);
+            else if (!pressed && state.keyboard_action == ACTION_E_REPEAT) {
+                cancel_current_action(state.last_now_us, true);
+            }
+            break;
+        case 2:
+            state.movement_held = pressed;
+            if (pressed && state.sequence_enabled) {
+                if (state.keyboard_action == ACTION_E_REPEAT) {
+                    request_one_shot(ACTION_MOVEMENT, state.last_now_us);
+                } else {
+                    start_background_if_idle(state.last_now_us);
+                }
+            } else if (!pressed && state.keyboard_action == ACTION_MOVEMENT) {
+                cancel_current_action(state.last_now_us, true);
+            }
+            break;
         case 3:
-            // CapsLock is a runtime toggle, never a second master enable.
-            // Press edges only; key-up must not toggle or clear mouse state.
             if (pressed && state.jitter_enabled) {
                 state.jitter_active = !state.jitter_active;
                 mark_changed();
             }
             break;
-        case 4: if (pressed && state.armor_enabled) { state.armor_armed = true; mark_changed(); } break;
-        case 5: state.shift = pressed; break;
+        case 4:
+            if (pressed && state.armor_enabled) {
+                state.armor_armed = !state.armor_armed;
+                mark_changed();
+            }
+            break;
+        case 5:
+            state.shift = pressed;
+            break;
         case 6:
             state.e = pressed;
-            if (!pressed && state.armor_enabled && state.armor_armed &&
-                state.stationary_reports >= state.armor_idle_reports) {
-                begin_phase(PHASE_ARMOR);
-            } else if (!pressed && state.quick_rope_enabled && state.shift) {
-                begin_phase(PHASE_ROPE);
+            if (pressed && state.quick_rope_enabled && state.shift) {
+                request_one_shot(ACTION_ROPE, state.last_now_us);
+            } else if (!pressed && state.armor_enabled && state.armor_armed &&
+                       state.stationary_reports >= state.armor_idle_reports) {
+                request_one_shot(ACTION_ARMOR_E, state.last_now_us);
             }
             break;
         case 7: state.space = pressed; break;
         case 8: state.w = pressed; break;
-        case 9: if (pressed && state.superglide_enabled) begin_phase(PHASE_SUPERGLIDE); break;
-        default: break;
-    }
-    if (!pressed && (bind_id == 1 || bind_id == 2)) {
-        clear_keyboard_report();
-        begin_phase(PHASE_IDLE);
+        case 9:
+            if (pressed && state.superglide_enabled) {
+                request_one_shot(ACTION_SUPERGLIDE, state.last_now_us);
+            }
+            break;
+        default:
+            break;
     }
     mark_changed();
 }
 
-void apex_runtime_on_physical_keyboard_binding(const char *label, bool pressed)
+void apex_runtime_on_physical_keyboard_binding(const char *label, bool pressed,
+                                               int64_t now_us)
 {
     if (label == nullptr || *label == '\0') return;
     for (uint16_t bind_id = 1; bind_id <= BINDING_COUNT; ++bind_id) {
         if (bind_matches(label, state.bindings[bind_id - 1])) {
-            apex_runtime_on_keyboard_binding(bind_id, pressed);
+            apex_runtime_on_keyboard_binding(bind_id, pressed, now_us);
         }
     }
 }
 
 void apex_runtime_tick(int64_t now_us)
 {
-    if (state.phase == PHASE_IDLE || now_us < 0) return;
-    if (state.next_phase_step_us != 0 && now_us < state.next_phase_step_us) return;
-    advance_phase();
-    state.next_phase_step_us = now_us + GENERATED_KEY_DWELL_US;
+    if (now_us < 0) return;
+    state.last_now_us = now_us;
+    if (state.keyboard_pending) return;
+    if (state.pending_one_shot != ACTION_NONE) {
+        const KeyboardAction requested = state.pending_one_shot;
+        state.pending_one_shot = ACTION_NONE;
+        request_one_shot(requested, now_us);
+        if (state.keyboard_pending) return;
+    }
+    start_background_if_idle(now_us);
+    if (state.keyboard_action == ACTION_NONE || now_us < state.next_keyboard_us) return;
+    advance_keyboard_action(now_us);
 }
 
 bool apex_runtime_take_mouse_delta(int16_t *x, int16_t *y)
