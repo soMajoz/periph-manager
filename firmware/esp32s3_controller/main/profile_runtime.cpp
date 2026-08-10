@@ -240,16 +240,6 @@ int32_t round_kinematic(float value) {
                          : static_cast<int32_t>(ceilf(value - 0.5f));
 }
 
-float smoothstep(float progress) {
-    const float u = fminf(1.0f, fmaxf(0.0f, progress));
-    return u * u * (3.0f - 2.0f * u);
-}
-
-float smoothstep_velocity(float progress) {
-    const float u = fminf(1.0f, fmaxf(0.0f, progress));
-    return 6.0f * u * (1.0f - u);
-}
-
 float smootherstep(float progress) {
     const float u = fminf(1.0f, fmaxf(0.0f, progress));
     return u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
@@ -643,14 +633,21 @@ ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_
     volatile float checksum = 0.0f;
     const int64_t started_us = esp_timer_get_time();
     for (uint32_t index = 0; index < count; ++index) {
+        KinematicPosition position{};
+        uint32_t elapsed_us = 0;
+        // Measure the calculation itself. Runtime deadline counters continue
+        // to include real scheduler/interrupt latency, while this diagnostic
+        // must not randomly fail because another FreeRTOS task preempted it.
+        portENTER_CRITICAL(&profile_runtime_mux);
         const int64_t tick_started_us = esp_timer_get_time();
         const float progress = static_cast<float>(index % 32u) / 31.0f;
-        const KinematicPosition position = kinematic_position(
+        position = kinematic_position(
             96.0f, -48.0f, progress, 1.0f, true, index % 17u,
             static_cast<float>(index) * 1.0f);
-        checksum += position.x * 0.5f + position.y * 0.25f;
-        const uint32_t elapsed_us = static_cast<uint32_t>(
+        elapsed_us = static_cast<uint32_t>(
             fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - tick_started_us)));
+        portEXIT_CRITICAL(&profile_runtime_mux);
+        checksum += position.x * 0.5f + position.y * 0.25f;
         if (elapsed_us > max_us) max_us = elapsed_us;
         if (elapsed_us > 100u) ++over_budget;
     }

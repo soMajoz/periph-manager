@@ -20,8 +20,4 @@ pub fn clear_legacy_local_state() -> Result<(), String> {
     Ok(())
 }
 
-pub fn root() -> PathBuf {
-    PathBuf::from("<memory>")
-}
-
 pub fn cleanup() {}

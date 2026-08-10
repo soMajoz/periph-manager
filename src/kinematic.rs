@@ -6,18 +6,7 @@ pub const MAX_TREMOR_UNITS: f32 = 2.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TremorMode {
     Off,
-    RustBasic,
     RustAdvanced,
-}
-
-pub fn smoothstep(progress: f32) -> f32 {
-    let u = progress.clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
-
-pub fn smoothstep_velocity(progress: f32) -> f32 {
-    let u = progress.clamp(0.0, 1.0);
-    6.0 * u * (1.0 - u)
 }
 
 /// Quintic ease-in/out used by the Rust advanced mode.  Its first and second
@@ -36,30 +25,6 @@ pub fn smootherstep_velocity(progress: f32) -> f32 {
 pub fn smootherstep_acceleration(progress: f32) -> f32 {
     let u = progress.clamp(0.0, 1.0);
     60.0 * u * (u - 1.0) * (2.0 * u - 1.0)
-}
-
-/// Calculate one position on the deterministic kinematic trajectory.
-///
-/// `elapsed_ms` is used only for the 10 Hz tremor phase. `phase_seed` makes
-/// consecutive shots independent without introducing a random source.
-pub fn kinematic_position(
-    target_x: f32,
-    target_y: f32,
-    progress: f32,
-    strength: f32,
-    enabled: bool,
-    phase_seed: u32,
-    elapsed_ms: f32,
-) -> (f32, f32) {
-    kinematic_position_with_mode(
-        target_x,
-        target_y,
-        progress,
-        strength,
-        if enabled { TremorMode::RustBasic } else { TremorMode::Off },
-        phase_seed,
-        elapsed_ms,
-    )
 }
 
 /// Deterministic Rust-only trajectory model.  Apex never calls this path;
@@ -90,7 +55,6 @@ pub fn kinematic_position_with_mode(
             smootherstep_velocity(u),
             smootherstep_acceleration(u),
         ),
-        TremorMode::RustBasic => (smoothstep(u), smoothstep_velocity(u), 0.0),
         TremorMode::Off => (u, 1.0, 0.0),
     };
     let velocity_gate = (velocity / 1.875).clamp(0.0, 1.0);
@@ -162,25 +126,61 @@ pub fn kinematic_segment_position(
 
 #[cfg(test)]
 mod tests {
-    use super::{kinematic_position, kinematic_segment_position, smoothstep, smoothstep_velocity, TremorMode};
+    use super::{
+        kinematic_position_with_mode, kinematic_segment_position, smootherstep,
+        smootherstep_velocity, TremorMode, MAX_TREMOR_UNITS,
+    };
 
     #[test]
-    fn smoothstep_has_zero_velocity_at_both_endpoints() {
-        assert_eq!(smoothstep(0.0), 0.0);
-        assert_eq!(smoothstep(1.0), 1.0);
-        assert_eq!(smoothstep_velocity(0.0), 0.0);
-        assert_eq!(smoothstep_velocity(1.0), 0.0);
+    fn smootherstep_has_zero_velocity_at_both_endpoints() {
+        assert_eq!(smootherstep(0.0), 0.0);
+        assert_eq!(smootherstep(1.0), 1.0);
+        assert_eq!(smootherstep_velocity(0.0), 0.0);
+        assert_eq!(smootherstep_velocity(1.0), 0.0);
     }
 
     #[test]
     fn disabled_kinematic_motion_is_the_linear_baseline() {
-        assert_eq!(kinematic_position(100.0, -50.0, 0.25, 1.0, false, 0, 25.0), (25.0, -12.5));
+        assert_eq!(
+            kinematic_position_with_mode(
+                100.0,
+                -50.0,
+                0.25,
+                1.0,
+                TremorMode::Off,
+                0,
+                25.0,
+            ),
+            (25.0, -12.5)
+        );
     }
 
     #[test]
     fn enabled_kinematic_motion_preserves_the_exact_endpoint() {
-        assert_eq!(kinematic_position(100.0, -50.0, 0.0, 1.0, true, 0, 25.0), (0.0, 0.0));
-        assert_eq!(kinematic_position(100.0, -50.0, 1.0, 1.0, true, 0, 25.0), (100.0, -50.0));
+        assert_eq!(
+            kinematic_position_with_mode(
+                100.0,
+                -50.0,
+                0.0,
+                1.0,
+                TremorMode::RustAdvanced,
+                0,
+                25.0,
+            ),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            kinematic_position_with_mode(
+                100.0,
+                -50.0,
+                1.0,
+                1.0,
+                TremorMode::RustAdvanced,
+                0,
+                25.0,
+            ),
+            (100.0, -50.0)
+        );
     }
 
     #[test]
@@ -188,16 +188,33 @@ mod tests {
         let target = (100.0, -50.0);
         for step in 0..=100 {
             let u = step as f32 / 100.0;
-            let actual = kinematic_position(target.0, target.1, u, 2.0, true, 7, 25.0);
-            let baseline = (target.0 * u, target.1 * u);
-            assert!((actual.0 - baseline.0).abs() <= 12.0);
-            assert!((actual.1 - baseline.1).abs() <= 12.0);
+            let actual = kinematic_position_with_mode(
+                target.0,
+                target.1,
+                u,
+                2.0,
+                TremorMode::RustAdvanced,
+                7,
+                25.0,
+            );
+            let envelope = smootherstep(u);
+            let baseline = (target.0 * envelope, target.1 * envelope);
+            assert!((actual.0 - baseline.0).abs() <= MAX_TREMOR_UNITS);
+            assert!((actual.1 - baseline.1).abs() <= MAX_TREMOR_UNITS);
         }
     }
 
     #[test]
     fn independent_tremor_phases_do_not_force_a_diagonal_line() {
-        let actual = kinematic_position(0.0, 0.0, 0.4, 1.0, true, 3, 25.0);
+        let actual = kinematic_position_with_mode(
+            0.0,
+            0.0,
+            0.4,
+            1.0,
+            TremorMode::RustAdvanced,
+            3,
+            25.0,
+        );
         assert!((actual.0 + actual.1).abs() > 0.001);
     }
 

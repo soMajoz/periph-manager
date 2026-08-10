@@ -4,14 +4,12 @@ use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
 use crate::kinematic::{kinematic_segment_position, TremorMode};
 
-// `kinematic_position` remains the scalar compatibility primitive; the
-// renderer uses its continuous-segment counterpart below so both paths share
-// the same deterministic tremor model.
+// The renderer uses the continuous-segment trajectory so adjacent shots share
+// the same deterministic tremor model without a zero-velocity reset.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HumanizeMode {
     Off,
-    Basic,
     #[allow(dead_code)]
     Advanced,
 }
@@ -153,7 +151,6 @@ impl ProfileEngine {
         let mut output = Vec::new();
         let tremor_mode = match options.humanize {
             HumanizeMode::Off => TremorMode::Off,
-            HumanizeMode::Basic => TremorMode::RustBasic,
             HumanizeMode::Advanced => TremorMode::RustAdvanced,
         };
         for bullet in 0..bullets {

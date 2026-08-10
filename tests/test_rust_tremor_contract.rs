@@ -49,3 +49,22 @@ fn firmware_uses_the_same_rust_only_curve_and_keeps_apex_separate() {
     assert!(firmware.contains("smootherstep_acceleration"));
     assert!(firmware.contains("Apex does not") && firmware.contains("enter profile_runtime"));
 }
+
+#[test]
+fn firmware_benchmark_measures_math_without_scheduler_preemption() {
+    let firmware = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/profile_runtime.cpp",
+    )
+    .unwrap();
+    let benchmark = firmware
+        .split("ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark")
+        .nth(1)
+        .expect("kinematic benchmark implementation");
+    let enter = benchmark.find("portENTER_CRITICAL(&profile_runtime_mux)")
+        .expect("benchmark enters the runtime critical section");
+    let calculate = benchmark.find("position = kinematic_position")
+        .expect("benchmark calculation");
+    let exit = benchmark.find("portEXIT_CRITICAL(&profile_runtime_mux)")
+        .expect("benchmark exits the runtime critical section");
+    assert!(enter < calculate && calculate < exit);
+}
