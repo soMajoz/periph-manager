@@ -21,8 +21,10 @@ namespace {
 constexpr uint8_t KEY_E = 0x08;
 constexpr uint8_t KEY_W = 0x1A;
 constexpr uint8_t KEY_C = 0x06;
+constexpr uint8_t KEY_TAB = 0x2B;
 constexpr uint8_t KEY_SPACE = 0x2C;
 constexpr uint8_t MOD_LSHIFT = 0x02;
+constexpr uint8_t MOUSE_LEFT = 0x01;
 
 void expect_report(uint8_t modifiers, uint8_t first, uint8_t second = 0)
 {
@@ -58,6 +60,46 @@ void reset_runtime_for_test()
     apex_runtime_reset();
     uint8_t release[8] = {};
     (void)apex_runtime_take_keyboard_report(release);
+    ApexMouseOutput mouse_release = {};
+    (void)apex_runtime_take_scheduled_mouse_output(INT64_MAX, &mouse_release);
+}
+
+void expect_mouse_report(int64_t now_us, int16_t x, int16_t y,
+                         uint8_t generated_buttons)
+{
+    ApexMouseOutput output = {};
+    assert(apex_runtime_take_scheduled_mouse_output(now_us, &output));
+    assert(output.x == x);
+    assert(output.y == y);
+    assert(output.generated_buttons == generated_buttons);
+}
+
+void expect_no_mouse_report(int64_t now_us)
+{
+    ApexMouseOutput output = {};
+    assert(!apex_runtime_take_scheduled_mouse_output(now_us, &output));
+}
+
+void physical_mouse(uint8_t buttons, int32_t x, int32_t y, int8_t wheel,
+                    int64_t now_us, int16_t expected_overlay_x,
+                    int16_t expected_overlay_y)
+{
+    int16_t overlay_x = 0;
+    int16_t overlay_y = 0;
+    apex_runtime_on_mouse_report(buttons, x, y, wheel, now_us,
+                                 &overlay_x, &overlay_y);
+    assert(overlay_x == expected_overlay_x);
+    assert(overlay_y == expected_overlay_y);
+}
+
+void start_armor_at_30_ms(const char *resolution)
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(22, resolution));
+    physical_mouse(0, 1, 0, 0, 0, 0, 0);
+    apex_runtime_on_keyboard_binding(4, true, 1);
+    apex_runtime_on_keyboard_binding(6, true, 19999);
+    apex_runtime_on_keyboard_binding(6, false, 20000);
 }
 
 void test_repeated_e_runs_until_bind_release()
@@ -163,6 +205,136 @@ void test_context_reset_releases_generated_keys()
     assert(snapshot.keys_released);
 }
 
+void test_jitter_requires_master_toggle_lmb_and_rmb()
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(7, "1"));
+    apex_runtime_on_keyboard_binding(3, true, 0);
+    physical_mouse(3, 0, 0, 0, 0, 0, 0);
+
+    apex_runtime_on_keyboard_binding(3, true, 1);
+    physical_mouse(1, 0, 0, 0, 1, 0, 0);
+    physical_mouse(2, 0, 0, 0, 2, 0, 0);
+    physical_mouse(3, 0, 0, 0, 3, 0, 1);
+}
+
+void test_jitter_merges_bounded_outward_return_deltas()
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(7, "1"));
+    physical_mouse(3, 0, 0, 0, 0, 0, 1);
+    physical_mouse(3, 0, 0, 0, 999, 0, 0);
+    physical_mouse(3, 0, 0, 0, 1000, -3, 3);
+    physical_mouse(3, 0, 0, 0, 1999, 0, 0);
+    physical_mouse(3, 0, 0, 0, 2000, 3, -3);
+    expect_no_mouse_report(2000);
+}
+
+void test_1000_physical_reports_never_create_1001_jitter_reports()
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(7, "1"));
+    for (int64_t index = 0; index < 1000; ++index) {
+        int16_t overlay_x = 0;
+        int16_t overlay_y = 0;
+        apex_runtime_on_mouse_report(3, 1, -1, 0, index * 1000,
+                                     &overlay_x, &overlay_y);
+        expect_no_mouse_report(index * 1000);
+    }
+}
+
+void test_armor_requires_real_elapsed_idle_window()
+{
+    reset_runtime_for_test();
+    physical_mouse(0, 1, 0, 0, 0, 0, 0);
+    apex_runtime_on_keyboard_binding(4, true, 1);
+    apex_runtime_on_keyboard_binding(6, true, 19000);
+    apex_runtime_on_keyboard_binding(6, false, 19999);
+    expect_no_mouse_report(50000);
+
+    apex_runtime_on_keyboard_binding(6, true, 19999);
+    apex_runtime_on_keyboard_binding(6, false, 20000);
+    expect_no_mouse_report(29999);
+    expect_mouse_report(30000, -580, 14, 0);
+}
+
+void test_armor_1080p_emits_four_moves_clicks_and_tab()
+{
+    start_armor_at_30_ms("1920x1080");
+    expect_mouse_report(30000, -580, 14, 0);
+    expect_mouse_report(43000, 0, 0, MOUSE_LEFT);
+    expect_mouse_report(57000, 0, 0, 0);
+    expect_mouse_report(72000, 0, 58, 0);
+    expect_mouse_report(88000, 0, 0, MOUSE_LEFT);
+    expect_mouse_report(101000, 0, 0, 0);
+    expect_mouse_report(115000, 0, 108, 0);
+    expect_mouse_report(130000, 0, 0, MOUSE_LEFT);
+    expect_mouse_report(146000, 0, 0, 0);
+    expect_mouse_report(159000, 0, 102, 0);
+    expect_mouse_report(173000, 0, 0, MOUSE_LEFT);
+    expect_mouse_report(188000, 0, 0, 0);
+
+    tick_and_expect(188000, 0, KEY_TAB);
+    tick_and_expect(192000, 0, 0);
+    expect_no_mouse_report(300000);
+}
+
+void test_armor_1440p_scales_each_move_by_four_thirds()
+{
+    start_armor_at_30_ms("2560x1440");
+    expect_mouse_report(30000, -773, 19, 0);
+    expect_mouse_report(43000, 0, 0, MOUSE_LEFT);
+    expect_mouse_report(57000, 0, 0, 0);
+    expect_mouse_report(72000, 0, 77, 0);
+    expect_mouse_report(88000, 0, 0, MOUSE_LEFT);
+    expect_mouse_report(101000, 0, 0, 0);
+    expect_mouse_report(115000, 0, 144, 0);
+    expect_mouse_report(130000, 0, 0, MOUSE_LEFT);
+    expect_mouse_report(146000, 0, 0, 0);
+    expect_mouse_report(159000, 0, 136, 0);
+}
+
+void test_physical_motion_cancels_armor_and_releases_click()
+{
+    start_armor_at_30_ms("1920x1080");
+    expect_mouse_report(30000, -580, 14, 0);
+    expect_mouse_report(43000, 0, 0, MOUSE_LEFT);
+
+    physical_mouse(0, 2, 0, 0, 44000, 0, 0);
+    expect_mouse_report(44000, 0, 0, 0);
+    expect_no_mouse_report(300000);
+    apex_runtime_tick(300000);
+    expect_no_report();
+}
+
+void test_armor_suppresses_jitter_overlay()
+{
+    start_armor_at_30_ms("1920x1080");
+    assert(apex_runtime_apply_parameter(7, "1"));
+    physical_mouse(3, 0, 0, 0, 25000, 0, 0);
+    expect_mouse_report(30000, -580, 14, 0);
+}
+
+void test_reset_releases_generated_mouse_button()
+{
+    start_armor_at_30_ms("1920x1080");
+    expect_mouse_report(30000, -580, 14, 0);
+    expect_mouse_report(43000, 0, 0, MOUSE_LEFT);
+    apex_runtime_reset();
+    expect_mouse_report(43000, 0, 0, 0);
+}
+
+void test_disconnect_cancel_releases_generated_keyboard_state()
+{
+    reset_runtime_for_test();
+    apex_runtime_on_keyboard_binding(1, true, 0);
+    tick_and_expect(0, 0, KEY_E);
+    apex_runtime_cancel_generated_output(1);
+    expect_report(0, 0);
+    apex_runtime_tick(10000);
+    expect_no_report();
+}
+
 } // namespace
 
 int main()
@@ -173,5 +345,15 @@ int main()
     test_quick_rope_triggers_once_on_shift_e_press();
     test_one_shot_preempts_and_held_action_resumes();
     test_context_reset_releases_generated_keys();
+    test_jitter_requires_master_toggle_lmb_and_rmb();
+    test_jitter_merges_bounded_outward_return_deltas();
+    test_1000_physical_reports_never_create_1001_jitter_reports();
+    test_armor_requires_real_elapsed_idle_window();
+    test_armor_1080p_emits_four_moves_clicks_and_tab();
+    test_armor_1440p_scales_each_move_by_four_thirds();
+    test_physical_motion_cancels_armor_and_releases_click();
+    test_armor_suppresses_jitter_overlay();
+    test_reset_releases_generated_mouse_button();
+    test_disconnect_cancel_releases_generated_keyboard_state();
     return 0;
 }

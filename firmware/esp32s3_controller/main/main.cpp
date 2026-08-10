@@ -819,6 +819,14 @@ static int16_t clamp_int16(int32_t value, uint8_t *flags)
     return static_cast<int16_t>(value);
 }
 
+static int32_t saturating_add_int32_int16(int32_t value, int16_t overlay)
+{
+    const int64_t sum = static_cast<int64_t>(value) + overlay;
+    if (sum > INT32_MAX) return INT32_MAX;
+    if (sum < INT32_MIN) return INT32_MIN;
+    return static_cast<int32_t>(sum);
+}
+
 static int8_t clamp_int8(int32_t value, uint8_t *flags)
 {
     if (value > INT8_MAX) {
@@ -1425,14 +1433,19 @@ static void persist_profile_runtime_edges()
     }
 }
 
-static void process_physical_mouse_runtime(const MouseEvent &event)
+static void process_physical_mouse_runtime(MouseEvent &event)
 {
     current_physical_buttons.store(event.buttons, std::memory_order_relaxed);
     const bool apex_active = state_protocol_active_game() != nullptr &&
                              state_protocol_active_game()[0] == 'A';
     if (apex_active) {
+        int16_t overlay_x = 0;
+        int16_t overlay_y = 0;
         apex_runtime_on_mouse_report(event.buttons, event.x, event.y,
-                                     static_cast<int8_t>(event.wheel));
+                                     static_cast<int8_t>(event.wheel),
+                                     event.received_us, &overlay_x, &overlay_y);
+        event.x = saturating_add_int32_int16(event.x, overlay_x);
+        event.y = saturating_add_int32_int16(event.y, overlay_y);
         if (apex_runtime_has_runtime_change()) {
             state_protocol_mark_runtime_changed();
         }
@@ -1550,6 +1563,10 @@ static void mouse_uart_task(void *)
             }
             physical_keyboard_sources[keyboard_event.source_index] =
                 keyboard_event.disconnect ? pm_hid_keyboard_report_t{} : keyboard_event.report;
+            if (keyboard_event.disconnect && state_protocol_active_game() != nullptr &&
+                state_protocol_active_game()[0] == 'A') {
+                apex_runtime_cancel_generated_output(keyboard_event.received_us);
+            }
             pm_hid_keyboard_report_t physical_merged = {};
             (void)hid_keyboard_merge_sources(physical_keyboard_sources,
                                              MAX_KEYBOARD_INTERFACES,
@@ -1567,13 +1584,20 @@ static void mouse_uart_task(void *)
             if (event.type == MOUSE_EVENT_REPORT && event.physical) {
                 process_physical_mouse_runtime(event);
                 uint8_t output_buttons = current_physical_buttons.load(std::memory_order_relaxed);
-                if (!(state_protocol_active_game() != nullptr &&
-                      state_protocol_active_game()[0] == 'A')) {
+                if (state_protocol_active_game() != nullptr &&
+                    state_protocol_active_game()[0] == 'A') {
+                    output_buttons = static_cast<uint8_t>(
+                        output_buttons | apex_runtime_generated_mouse_buttons());
+                } else {
                     (void)profile_runtime_take_output_buttons(esp_timer_get_time(), &output_buttons);
                 }
                 event.buttons = output_buttons;
             } else if (event.type == MOUSE_EVENT_DISCONNECTED) {
                 current_physical_buttons.store(0, std::memory_order_relaxed);
+                if (state_protocol_active_game() != nullptr &&
+                    state_protocol_active_game()[0] == 'A') {
+                    apex_runtime_cancel_generated_output(event.received_us);
+                }
                 state_protocol_mark_runtime_changed();
             }
             send_mouse_packet(event);
@@ -1586,6 +1610,17 @@ static void mouse_uart_task(void *)
             // a neutral generated layer on the very first Rust iteration so
             // no synthetic key can remain held across a context switch.
             release_generated_keyboard_state();
+            apex_runtime_cancel_generated_output(now_us);
+            ApexMouseOutput release = {};
+            if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
+                const uint8_t physical_buttons =
+                    current_physical_buttons.load(std::memory_order_relaxed);
+                send_mouse_packet({MOUSE_EVENT_REPORT,
+                                   static_cast<uint8_t>(physical_buttons |
+                                                        release.generated_buttons),
+                                   release.x, release.y, 0, 0,
+                                   MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
+            }
         }
         apex_was_active = apex_active;
         if (apex_active) {
@@ -1598,9 +1633,16 @@ static void mouse_uart_task(void *)
         const bool output_buttons_changed = apex_active ? false : profile_runtime_take_output_buttons(now_us, &output_buttons);
         int16_t macro_x = 0;
         int16_t macro_y = 0;
+        ApexMouseOutput apex_output = {};
         const bool has_macro_event = apex_active
-            ? apex_runtime_take_mouse_delta(&macro_x, &macro_y)
+            ? apex_runtime_take_scheduled_mouse_output(now_us, &apex_output)
             : profile_runtime_take_due(now_us, &macro_x, &macro_y);
+        if (apex_active && has_macro_event) {
+            macro_x = apex_output.x;
+            macro_y = apex_output.y;
+            output_buttons = static_cast<uint8_t>(
+                output_buttons | apex_output.generated_buttons);
+        }
         if (has_macro_event) {
             send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, macro_x, macro_y, 0, 0,
                                MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});

@@ -17,9 +17,17 @@ struct ApexRuntimeSnapshot {
     bool keys_released;
 };
 
+struct ApexMouseOutput {
+    int16_t x;
+    int16_t y;
+    uint8_t generated_buttons;
+};
+
 void apex_runtime_reset();
 bool apex_runtime_apply_parameter(uint16_t field_id, const char *value);
-void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_t wheel);
+void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
+                                  int8_t wheel, int64_t now_us,
+                                  int16_t *overlay_x, int16_t *overlay_y);
 void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed, int64_t now_us);
 // Physical USB keyboard labels are matched against the controller-owned Apex
 // bind fields. No desktop-side key-to-action table participates.
@@ -29,7 +37,10 @@ void apex_runtime_on_physical_keyboard_binding(const char *label, bool pressed,
 // scheduler time instead of advancing once per task iteration guarantees that
 // every HID edge remains visible for at least one USB polling interval.
 void apex_runtime_tick(int64_t now_us);
-bool apex_runtime_take_mouse_delta(int16_t *x, int16_t *y);
+bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
+                                              ApexMouseOutput *output);
+uint8_t apex_runtime_generated_mouse_buttons();
+void apex_runtime_cancel_generated_output(int64_t now_us);
 bool apex_runtime_take_keyboard_report(uint8_t report[8]);
 // True only while a controller-visible Apex state edge is waiting to be
 // published. Mouse coordinates and stationary polling never set this flag.

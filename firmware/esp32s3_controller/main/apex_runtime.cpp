@@ -21,7 +21,7 @@ enum KeyboardAction : uint8_t {
     ACTION_MOVEMENT,
     ACTION_SUPERGLIDE,
     ACTION_ROPE,
-    ACTION_ARMOR_E,
+    ACTION_ARMOR_TAB,
 };
 
 constexpr size_t MAX_BIND_BYTES = 48;
@@ -29,10 +29,17 @@ constexpr size_t BINDING_COUNT = 9;
 constexpr uint8_t KEY_E = 0x08;
 constexpr uint8_t KEY_W = 0x1A;
 constexpr uint8_t KEY_C = 0x06;
+constexpr uint8_t KEY_TAB = 0x2B;
 constexpr uint8_t KEY_SPACE = 0x2C;
 constexpr uint8_t MOD_LSHIFT = 0x02;
+constexpr uint8_t MOUSE_LEFT = 0x01;
 constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
+constexpr int64_t ARMOR_START_DELAY_US = 10000;
+constexpr int64_t JITTER_MIN_DELAY_US = 1000;
+constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
+constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
+constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
 
 struct ApexState {
     uint8_t previous_buttons = 0;
@@ -53,12 +60,21 @@ struct ApexState {
     bool w = false;
     bool e_action_held = false;
     bool movement_held = false;
-    uint16_t stationary_reports = 0;
-    uint16_t armor_idle_reports = 20;
+    uint16_t armor_idle_ms = 20;
     uint8_t resolution = 0;
-    int16_t pending_x = 0;
-    int16_t pending_y = 0;
-    bool mouse_pending = false;
+    bool jitter_engaged = false;
+    uint8_t jitter_step = 0;
+    uint8_t jitter_cadence_index = 0;
+    int16_t jitter_amplitude = 3;
+    int64_t next_jitter_us = 0;
+    int64_t last_nonzero_mouse_us = 0;
+    bool armor_active = false;
+    uint8_t armor_step = 0;
+    uint8_t armor_cadence_index = 0;
+    int64_t next_armor_us = 0;
+    uint8_t generated_mouse_buttons = 0;
+    bool mouse_release_pending = false;
+    int64_t mouse_release_due_us = 0;
     uint8_t keyboard_report[8] = {};
     bool keyboard_pending = false;
     bool keys_released = true;
@@ -137,7 +153,7 @@ uint8_t phase_for_action(KeyboardAction action)
         case ACTION_MOVEMENT: return PHASE_SEQUENCE;
         case ACTION_SUPERGLIDE: return PHASE_SUPERGLIDE;
         case ACTION_ROPE: return PHASE_ROPE;
-        case ACTION_ARMOR_E: return PHASE_ARMOR;
+        case ACTION_ARMOR_TAB: return PHASE_ARMOR;
         default: return PHASE_IDLE;
     }
 }
@@ -145,7 +161,7 @@ uint8_t phase_for_action(KeyboardAction action)
 uint8_t priority_for_action(KeyboardAction action)
 {
     switch (action) {
-        case ACTION_ARMOR_E: return 4;
+        case ACTION_ARMOR_TAB: return 4;
         case ACTION_SUPERGLIDE:
         case ACTION_ROPE: return 3;
         case ACTION_MOVEMENT: return 2;
@@ -179,6 +195,7 @@ void clear_keyboard_report()
 
 KeyboardAction held_background_action()
 {
+    if (state.armor_active) return ACTION_NONE;
     if (state.movement_held && state.sequence_enabled) return ACTION_MOVEMENT;
     if (state.e_action_held && state.e_action_enabled) return ACTION_E_REPEAT;
     return ACTION_NONE;
@@ -216,6 +233,7 @@ void cancel_current_action(int64_t now_us, bool resume_background)
 void request_one_shot(KeyboardAction action, int64_t now_us)
 {
     if (action == ACTION_NONE) return;
+    if (state.armor_active && action != ACTION_ARMOR_TAB) return;
     if (state.keyboard_pending) {
         if (priority_for_action(action) > priority_for_action(state.pending_one_shot)) {
             state.pending_one_shot = action;
@@ -237,6 +255,53 @@ void start_background_if_idle(int64_t now_us)
     if (state.keyboard_action != ACTION_NONE) return;
     const KeyboardAction background = held_background_action();
     if (background != ACTION_NONE) configure_action(background, now_us);
+}
+
+int16_t scale_armor_delta(int16_t delta)
+{
+    if (state.resolution == 0) return delta;
+    const int32_t scaled = static_cast<int32_t>(delta) * 4;
+    return static_cast<int16_t>((scaled + (scaled >= 0 ? 1 : -1)) / 3);
+}
+
+void start_armor(int64_t now_us)
+{
+    if (state.armor_active) return;
+    state.pending_one_shot = ACTION_NONE;
+    if (state.keyboard_action != ACTION_NONE || !state.keys_released ||
+        !report_is_neutral()) {
+        cancel_current_action(now_us, false);
+    }
+    state.armor_active = true;
+    state.armor_step = 0;
+    state.armor_cadence_index = 0;
+    state.next_armor_us = now_us + ARMOR_START_DELAY_US;
+    mark_changed();
+}
+
+void cancel_armor(int64_t now_us)
+{
+    const bool armor_keyboard_active = state.keyboard_action == ACTION_ARMOR_TAB ||
+                                       state.pending_one_shot == ACTION_ARMOR_TAB;
+    if (!state.armor_active && !armor_keyboard_active &&
+        state.generated_mouse_buttons == 0) {
+        return;
+    }
+    state.armor_active = false;
+    state.armor_step = 0;
+    state.next_armor_us = 0;
+    if (state.generated_mouse_buttons != 0) {
+        state.generated_mouse_buttons = 0;
+        state.mouse_release_pending = true;
+        state.mouse_release_due_us = now_us;
+    }
+    if (state.pending_one_shot == ACTION_ARMOR_TAB) {
+        state.pending_one_shot = ACTION_NONE;
+    }
+    if (state.keyboard_action == ACTION_ARMOR_TAB) {
+        cancel_current_action(now_us, true);
+    }
+    mark_changed();
 }
 
 void advance_keyboard_action(int64_t now_us)
@@ -325,14 +390,13 @@ void advance_keyboard_action(int64_t now_us)
             state.next_keyboard_us = now_us + GENERATED_KEY_DWELL_US;
             break;
 
-        case ACTION_ARMOR_E:
+        case ACTION_ARMOR_TAB:
             if (state.keyboard_step == 0) {
-                set_keyboard_report(0, KEY_E);
+                set_keyboard_report(0, KEY_TAB);
                 state.keyboard_step = 1;
                 state.next_keyboard_us = now_us + GENERATED_KEY_DWELL_US;
             } else {
                 clear_keyboard_report();
-                state.armor_armed = false;
                 finish_action(now_us);
             }
             break;
@@ -347,6 +411,8 @@ void advance_keyboard_action(int64_t now_us)
 void apex_runtime_reset()
 {
     const bool release_needed = runtime_initialized && !state.keys_released;
+    const bool mouse_release_needed = runtime_initialized &&
+                                      state.generated_mouse_buttons != 0;
     state = ApexState{};
     runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
@@ -357,6 +423,10 @@ void apex_runtime_reset()
         }
     }
     if (release_needed) clear_keyboard_report();
+    if (mouse_release_needed) {
+        state.mouse_release_pending = true;
+        state.mouse_release_due_us = 0;
+    }
     mark_changed();
 }
 
@@ -369,7 +439,13 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
             state.jitter_enabled = parse_bool_value(value, state.jitter_enabled);
             state.jitter_active = state.jitter_enabled;
             break;
-        case 8: state.armor_enabled = parse_bool_value(value, state.armor_enabled); break;
+        case 8:
+            state.armor_enabled = parse_bool_value(value, state.armor_enabled);
+            if (!state.armor_enabled) {
+                state.armor_armed = false;
+                cancel_armor(state.last_now_us);
+            }
+            break;
         case 9: state.sequence_enabled = parse_bool_value(value, state.sequence_enabled); break;
         case 10: state.superglide_enabled = parse_bool_value(value, state.superglide_enabled); break;
         case 11: state.quick_rope_enabled = parse_bool_value(value, state.quick_rope_enabled); break;
@@ -377,7 +453,7 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
             char *end = nullptr;
             const long idle = strtol(value, &end, 10);
             if (end == value || *end != '\0' || idle < 1 || idle > 1000) return false;
-            state.armor_idle_reports = static_cast<uint16_t>(idle);
+            state.armor_idle_ms = static_cast<uint16_t>(idle);
             break;
         }
         case 22:
@@ -396,24 +472,57 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
     return true;
 }
 
-void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_t wheel)
+void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
+                                  int8_t wheel, int64_t now_us,
+                                  int16_t *overlay_x, int16_t *overlay_y)
 {
+    int16_t jitter_x = 0;
+    int16_t jitter_y = 0;
+    if (now_us >= 0) state.last_now_us = now_us;
+    if (dx != 0 || dy != 0) {
+        state.last_nonzero_mouse_us = state.last_now_us;
+        cancel_armor(state.last_now_us);
+    }
     const bool previous_lmb = state.lmb;
     const bool previous_rmb = state.rmb;
     const uint8_t pressed = buttons & static_cast<uint8_t>(~state.previous_buttons);
     const uint8_t released = state.previous_buttons & static_cast<uint8_t>(~buttons);
     state.lmb = (buttons & 1u) != 0;
     state.rmb = (buttons & 2u) != 0;
-    if (dx == 0 && dy == 0) {
-        if (state.stationary_reports < UINT16_MAX) ++state.stationary_reports;
+    const bool jitter_gate = state.jitter_enabled && state.jitter_active &&
+                             state.lmb && state.rmb && !state.armor_active &&
+                             state.keyboard_action != ACTION_ARMOR_TAB;
+    if (!jitter_gate) {
+        state.jitter_engaged = false;
+        state.jitter_step = 0;
+        state.next_jitter_us = 0;
     } else {
-        state.stationary_reports = 0;
-    }
-    if (state.jitter_enabled && state.jitter_active && state.lmb && state.rmb) {
-        const int16_t overlay = (state.stationary_reports & 1u) == 0 ? 1 : -1;
-        state.pending_x = static_cast<int16_t>(state.pending_x + overlay);
-        state.pending_y = static_cast<int16_t>(state.pending_y - overlay);
-        state.mouse_pending = true;
+        if (!state.jitter_engaged) {
+            state.jitter_engaged = true;
+            state.jitter_step = 0;
+            state.next_jitter_us = state.last_now_us;
+        }
+        if (state.last_now_us >= state.next_jitter_us) {
+            if (state.jitter_step == 0) {
+                jitter_y = static_cast<int16_t>(1u + state.jitter_cadence_index % 3u);
+                state.jitter_step = 1;
+                state.next_jitter_us = state.last_now_us + JITTER_MIN_DELAY_US;
+            } else if (state.jitter_step == 1) {
+                state.jitter_amplitude = static_cast<int16_t>(3u +
+                    state.jitter_cadence_index % 3u);
+                jitter_x = static_cast<int16_t>(-state.jitter_amplitude);
+                jitter_y = state.jitter_amplitude;
+                state.jitter_step = 2;
+                state.next_jitter_us = state.last_now_us + JITTER_MIN_DELAY_US;
+            } else {
+                jitter_x = state.jitter_amplitude;
+                jitter_y = static_cast<int16_t>(-state.jitter_amplitude);
+                state.jitter_step = 1;
+                ++state.jitter_cadence_index;
+                state.next_jitter_us = state.last_now_us +
+                    static_cast<int64_t>(1u + state.jitter_cadence_index % 4u) * 1000;
+            }
+        }
     }
     for (uint8_t button = 0; button < 8; ++button) {
         const uint8_t mask = static_cast<uint8_t>(1u << button);
@@ -421,18 +530,20 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy, int8_
         if (label == nullptr) continue;
         for (uint16_t bind_id = 1; bind_id <= 2; ++bind_id) {
             if (!bind_matches(label, state.bindings[bind_id - 1])) continue;
-            if ((pressed & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, true, state.last_now_us);
-            if ((released & mask) != 0) apex_runtime_on_keyboard_binding(bind_id, false, state.last_now_us);
+            if ((pressed & mask) != 0) {
+                apex_runtime_on_keyboard_binding(bind_id, true, state.last_now_us);
+            }
+            if ((released & mask) != 0) {
+                apex_runtime_on_keyboard_binding(bind_id, false, state.last_now_us);
+            }
         }
     }
     if (wheel > 0 && bind_matches("Wheel Up", state.bindings[8])) {
         apex_runtime_on_keyboard_binding(9, true, state.last_now_us);
     }
-    if (state.armor_enabled && state.armor_armed && (released & (1u << 5)) != 0 &&
-        state.stationary_reports >= state.armor_idle_reports) {
-        request_one_shot(ACTION_ARMOR_E, state.last_now_us);
-    }
     state.previous_buttons = buttons;
+    if (overlay_x != nullptr) *overlay_x = jitter_x;
+    if (overlay_y != nullptr) *overlay_y = jitter_y;
     if (state.lmb != previous_lmb || state.rmb != previous_rmb) mark_changed();
 }
 
@@ -462,12 +573,17 @@ void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed, int64_t no
         case 3:
             if (pressed && state.jitter_enabled) {
                 state.jitter_active = !state.jitter_active;
+                if (!state.jitter_active) {
+                    state.jitter_engaged = false;
+                    state.jitter_step = 0;
+                }
                 mark_changed();
             }
             break;
         case 4:
             if (pressed && state.armor_enabled) {
                 state.armor_armed = !state.armor_armed;
+                if (!state.armor_armed) cancel_armor(state.last_now_us);
                 mark_changed();
             }
             break;
@@ -478,9 +594,13 @@ void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed, int64_t no
             state.e = pressed;
             if (pressed && state.quick_rope_enabled && state.shift) {
                 request_one_shot(ACTION_ROPE, state.last_now_us);
-            } else if (!pressed && state.armor_enabled && state.armor_armed &&
-                       state.stationary_reports >= state.armor_idle_reports) {
-                request_one_shot(ACTION_ARMOR_E, state.last_now_us);
+            } else if (!pressed && state.armor_enabled && state.armor_armed) {
+                const int64_t idle_us = state.last_now_us >= state.last_nonzero_mouse_us
+                    ? state.last_now_us - state.last_nonzero_mouse_us
+                    : 0;
+                if (idle_us >= static_cast<int64_t>(state.armor_idle_ms) * 1000) {
+                    start_armor(state.last_now_us);
+                }
             }
             break;
         case 7: state.space = pressed; break;
@@ -523,15 +643,65 @@ void apex_runtime_tick(int64_t now_us)
     advance_keyboard_action(now_us);
 }
 
-bool apex_runtime_take_mouse_delta(int16_t *x, int16_t *y)
+bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
+                                              ApexMouseOutput *output)
 {
-    if (x == nullptr || y == nullptr || !state.mouse_pending) return false;
-    *x = state.pending_x;
-    *y = state.pending_y;
-    state.pending_x = 0;
-    state.pending_y = 0;
-    state.mouse_pending = false;
+    if (output == nullptr || now_us < 0) return false;
+    output->x = 0;
+    output->y = 0;
+    output->generated_buttons = state.generated_mouse_buttons;
+    if (state.mouse_release_pending && now_us >= state.mouse_release_due_us) {
+        state.mouse_release_pending = false;
+        output->generated_buttons = 0;
+        return true;
+    }
+    if (!state.armor_active || now_us < state.next_armor_us) return false;
+
+    const uint8_t step = state.armor_step;
+    if (step % 3u == 0) {
+        const size_t move_index = step / 3u;
+        output->x = scale_armor_delta(ARMOR_MOVE_X[move_index]);
+        output->y = scale_armor_delta(ARMOR_MOVE_Y[move_index]);
+    } else if (step % 3u == 1) {
+        state.generated_mouse_buttons = MOUSE_LEFT;
+    } else {
+        state.generated_mouse_buttons = 0;
+    }
+    output->generated_buttons = state.generated_mouse_buttons;
+
+    ++state.armor_step;
+    if (state.armor_step >= 12) {
+        state.armor_active = false;
+        state.next_armor_us = 0;
+        request_one_shot(ACTION_ARMOR_TAB, now_us);
+        mark_changed();
+    } else {
+        state.next_armor_us = now_us +
+            ARMOR_GAP_US[state.armor_cadence_index %
+                         (sizeof(ARMOR_GAP_US) / sizeof(ARMOR_GAP_US[0]))];
+        ++state.armor_cadence_index;
+    }
     return true;
+}
+
+uint8_t apex_runtime_generated_mouse_buttons()
+{
+    return state.generated_mouse_buttons;
+}
+
+void apex_runtime_cancel_generated_output(int64_t now_us)
+{
+    if (now_us >= 0) state.last_now_us = now_us;
+    state.e_action_held = false;
+    state.movement_held = false;
+    cancel_armor(state.last_now_us);
+    state.pending_one_shot = ACTION_NONE;
+    if (state.keyboard_action != ACTION_NONE || !state.keys_released ||
+        !report_is_neutral()) {
+        cancel_current_action(state.last_now_us, false);
+    }
+    state.jitter_engaged = false;
+    state.jitter_step = 0;
 }
 
 bool apex_runtime_take_keyboard_report(uint8_t report[8])
@@ -550,7 +720,9 @@ bool apex_runtime_has_runtime_change()
 bool apex_runtime_take_runtime_change(ApexRuntimeSnapshot *snapshot)
 {
     if (snapshot == nullptr || !state.changed) return false;
-    snapshot->phase = state.phase;
+    snapshot->phase = state.armor_active
+        ? static_cast<uint8_t>(PHASE_ARMOR)
+        : state.phase;
     snapshot->jitter_active = state.jitter_enabled && state.jitter_active;
     snapshot->armor_armed = state.armor_armed;
     snapshot->lmb = state.lmb;
