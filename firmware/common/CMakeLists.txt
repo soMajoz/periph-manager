@@ -232,3 +232,18 @@ else()
 endif()
 
 add_test(NAME ble_access_policy COMMAND test_ble_access_policy)
+
+add_executable(test_ble_command_metrics
+    ble_command_metrics.c
+    tests/test_ble_command_metrics.c
+)
+
+target_include_directories(test_ble_command_metrics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_command_metrics PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_command_metrics PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_command_metrics PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME ble_command_metrics COMMAND test_ble_command_metrics)

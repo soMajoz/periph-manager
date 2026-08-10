@@ -1,6 +1,7 @@
 #include "ble_transport.hpp"
 
 #include "ble_access_policy.h"
+#include "ble_command_metrics.h"
 #include "ble_ids.hpp"
 #include "ble_owner_store.hpp"
 #include "ble_pairing_state.h"
@@ -44,6 +45,8 @@ constexpr uint16_t NO_CONNECTION = BLE_HS_CONN_HANDLE_NONE;
 
 struct QueuedCommand {
     size_t length;
+    uint32_t enqueued_ms;
+    uint32_t stream_generation;
     uint8_t data[PM_BLE_RX_CAPACITY];
 };
 
@@ -56,10 +59,12 @@ struct TransportState {
     pm_ble_owner_record_t owner;
     pm_ble_rx_state_t rx;
     pm_ble_tx_state_t tx;
+    pm_ble_command_metrics_t metrics;
     QueuedCommand commands[COMMAND_QUEUE_LENGTH];
     size_t command_read;
     size_t command_write;
     size_t command_count;
+    uint32_t stream_generation;
     uint8_t *reply_storage;
     uint8_t *event_storage;
     uint8_t pending_tx[MAX_NOTIFY_PAYLOAD];
@@ -135,6 +140,7 @@ bool time_reached(uint32_t now, uint32_t deadline)
 
 void reset_streams_locked()
 {
+    ++state.stream_generation;
     pm_ble_rx_reset(&state.rx);
     if (state.reply_storage != nullptr && state.event_storage != nullptr) {
         pm_ble_tx_reset(&state.tx);
@@ -167,9 +173,12 @@ void collect_line_locked(const uint8_t *line, size_t length, void *context)
     }
     QueuedCommand &command = state.commands[state.command_write];
     command.length = length;
+    command.enqueued_ms = now_ms();
+    command.stream_generation = state.stream_generation;
     if (length > 0) memcpy(command.data, line, length);
     state.command_write = (state.command_write + 1) % COMMAND_QUEUE_LENGTH;
     ++state.command_count;
+    pm_ble_command_metrics_observe_queue(&state.metrics, state.command_count);
     increment(state.rx_line_count);
 }
 
@@ -249,6 +258,11 @@ int gatt_access(uint16_t connection_handle, uint16_t,
 
     const uint16_t length = OS_MBUF_PKTLEN(context->om);
     if (length == 0 || length > MAX_NOTIFY_PAYLOAD) {
+        if (length > MAX_NOTIFY_PAYLOAD) {
+            xSemaphoreTake(state.mutex, portMAX_DELAY);
+            pm_ble_command_metrics_record_rx_oversize(&state.metrics);
+            xSemaphoreGive(state.mutex);
+        }
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
     uint8_t bytes[MAX_NOTIFY_PAYLOAD] = {};
@@ -265,6 +279,9 @@ int gatt_access(uint16_t connection_handle, uint16_t,
         &state.rx, bytes, copied, collect_line_locked, &failed);
     if (result != PM_BLE_RX_OK) {
         increment(state.rx_drop_count);
+        if (result == PM_BLE_RX_LINE_TOO_LONG) {
+            pm_ble_command_metrics_record_rx_oversize(&state.metrics);
+        }
         failed = true;
     }
     xSemaphoreGive(state.mutex);
@@ -305,6 +322,9 @@ int gap_event(ble_gap_event *event, void *)
             state.connected = true;
             state.authorized = false;
             state.subscribed = false;
+            if (state.connect_count > 0u) {
+                pm_ble_command_metrics_record_reconnect(&state.metrics);
+            }
             increment(state.connect_count);
         } else {
             state.advertising_refresh_requested = true;
@@ -652,7 +672,10 @@ void service_command_queue()
     if (!present || sink == nullptr || !sink(command.data, command.length)) return;
 
     xSemaphoreTake(state.mutex, portMAX_DELAY);
-    if (state.command_count > 0) {
+    if (state.command_count > 0 &&
+        state.stream_generation == command.stream_generation) {
+        pm_ble_command_metrics_record_completed(
+            &state.metrics, now_ms() - command.enqueued_ms);
         state.command_read = (state.command_read + 1) % COMMAND_QUEUE_LENGTH;
         --state.command_count;
     }
@@ -729,6 +752,7 @@ bool ble_transport_init(BleCommandSink command_sink,
     state.connection_handle = NO_CONNECTION;
     pm_ble_lifecycle_init(&state.lifecycle);
     pm_ble_rx_init(&state.rx);
+    pm_ble_command_metrics_init(&state.metrics);
     state.owner_present = ble_owner_store_load(&state.owner);
     pm_ble_pairing_init(&state.pairing, state.owner_present, now_ms());
     gpio_config_t button = {};
@@ -853,6 +877,7 @@ void ble_transport_event_output(const uint8_t *bytes, size_t length)
 BleTransportStatus ble_transport_status()
 {
     BleTransportStatus status = {};
+    pm_ble_command_metrics_t metrics = {};
     if (!state.initialized) return status;
     xSemaphoreTake(state.mutex, portMAX_DELAY);
     status.radio_running = state.radio_running;
@@ -868,6 +893,7 @@ BleTransportStatus ble_transport_status()
     status.rx_byte_count = state.rx_byte_count;
     status.rx_line_count = state.rx_line_count;
     status.rx_drop_count = state.rx_drop_count;
+    metrics = state.metrics;
     status.tx_byte_count = state.tx_byte_count;
     status.tx_reply_drop_count = state.tx_reply_drop_count;
     status.tx_event_drop_count = state.tx_event_drop_count;
@@ -877,5 +903,11 @@ BleTransportStatus ble_transport_status()
     status.last_start_error_stage = state.last_start_error_stage;
     status.last_start_error_code = state.last_start_error_code;
     xSemaphoreGive(state.mutex);
+    status.rx_oversize_count = metrics.rx_oversize_count;
+    status.command_count = metrics.command_count;
+    status.command_queue_high_water = metrics.queue_high_water;
+    status.command_latency_p95_ms = pm_ble_command_metrics_p95_ms(&metrics);
+    status.command_latency_p99_ms = pm_ble_command_metrics_p99_ms(&metrics);
+    status.reconnect_count = metrics.reconnect_count;
     return status;
 }

@@ -1,0 +1,301 @@
+package com.periphmanager.android.transport
+
+import com.periphmanager.android.state.DeviceRepository
+import com.periphmanager.android.state.DeviceSnapshot
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.nio.charset.StandardCharsets
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class Pm1BleContractTest {
+    @Test
+    fun fragmentedBleStreamSupportsCommandsEventsAndGapResubscribe() {
+        Pm1MemoryRig().use { rig ->
+            val console = SessionConsole()
+            rig.client.setConsole(console)
+
+            assertEquals("OK_SAKURA_V2", rig.client.ping())
+            val events = LinkedBlockingQueue<ControllerEvent>()
+            assertTrue(rig.client.startEventSession(events::offer))
+
+            rig.client.beginBindCapture(7)
+            rig.controller.emitBind(token = 7, usage = 4, label = "A", fragments = listOf(1, 2, 5))
+            val captured = events.poll(1, TimeUnit.SECONDS) as? BindCaptureEvent
+            assertNotNull(captured)
+            assertEquals(7, captured.token)
+            assertEquals(4, captured.usage)
+            assertEquals("A", captured.label)
+            assertTrue(rig.controller.awaitCommand("QX 3 9"))
+
+            rig.client.selectContext(ControllerContext.APEX)
+            val context = events.poll(1, TimeUnit.SECONDS) as? MetadataEvent
+            assertNotNull(context)
+            assertEquals(ControllerContext.APEX, context.context)
+
+            assertEquals(
+                mapOf("sensitivity" to "1.0", "macro_enabled" to "0"),
+                rig.client.hotParams(),
+            )
+
+            rig.controller.emitParameter("sensitivity", "1.25", skipSequence = true)
+            assertTrue(events.poll(1, TimeUnit.SECONDS) is ParameterEvent)
+            assertEquals(3 to 12, rig.client.resubscribeEvents())
+            assertEquals(2, rig.controller.subscribeCount)
+
+            assertTrue(
+                console.snapshot().any { entry ->
+                    entry.kind == SessionConsoleKind.INFO &&
+                        entry.text.matches(Regex("P completed in \\d+ ms"))
+                },
+                "request completion timing must be recorded without response payloads",
+            )
+        }
+    }
+
+    @Test
+    fun repositoryRefreshesFromChipAndConvergesAfterInterleavedPcAndBleUpdates() {
+        Pm1MemoryRig().use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                val initial = snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+                assertEquals("Synchronized with ESP32", initial.status)
+                assertEquals("1.0", initial.params["sensitivity"])
+                assertEquals("AK-47", initial.runtime?.activeProfile)
+                assertEquals(42, initial.host?.eventCount)
+                assertEquals(1_000, initial.capabilities?.totalBytes)
+
+                repository.setParameter("sensitivity", "1.10")
+                assertEquals("1.10", snapshots.awaitSnapshot { it.params["sensitivity"] == "1.10" }.params["sensitivity"])
+
+                rig.controller.applyPcUpdate("sensitivity", "1.20")
+                assertEquals("1.20", snapshots.awaitSnapshot { it.params["sensitivity"] == "1.20" }.params["sensitivity"])
+
+                repository.setParameter("sensitivity", "1.30")
+                val final = snapshots.awaitSnapshot { it.params["sensitivity"] == "1.30" }
+                assertEquals("1.30", final.params["sensitivity"])
+
+                rig.controller.emitParameter("macro_enabled", "1", skipSequence = true)
+                assertTrue(rig.controller.awaitSubscribeCount(2))
+            } finally {
+                repository.close()
+            }
+        }
+    }
+}
+
+private class Pm1MemoryRig : Closeable {
+    private val clientInbound = BleStreamBuffer()
+    private val controllerInbound = BleStreamBuffer()
+    private val clientDuplex = MemoryDuplex("BLE", clientInbound, controllerInbound)
+    private val controllerDuplex = MemoryDuplex("fixture", controllerInbound, clientInbound)
+    val controller = DeterministicPm1Controller(controllerDuplex)
+    val client = Pm1Client(clientDuplex)
+
+    init {
+        controller.start()
+    }
+
+    override fun close() {
+        client.close()
+        controller.close()
+        clientInbound.close()
+        controllerInbound.close()
+    }
+}
+
+private class MemoryDuplex(
+    override val label: String,
+    private val incoming: BleStreamBuffer,
+    private val outgoing: BleStreamBuffer,
+) : Pm1Duplex {
+    private val closed = AtomicBoolean(false)
+
+    override fun read(buffer: ByteArray, timeoutMs: Int): Int = incoming.read(buffer, timeoutMs)
+
+    override fun write(bytes: ByteArray, timeoutMs: Int) {
+        check(!closed.get()) { "memory duplex is closed" }
+        check(outgoing.offer(bytes)) { "memory duplex overflow" }
+    }
+
+    override fun close() {
+        closed.set(true)
+        incoming.close()
+    }
+}
+
+private class DeterministicPm1Controller(
+    private val port: Pm1Duplex,
+) : Closeable {
+    private val running = AtomicBoolean(false)
+    private val commands = CopyOnWriteArrayList<String>()
+    private val pending = ByteArrayOutputStream()
+    private val sendGuard = Any()
+    private var worker: Thread? = null
+    private var sequence = 8
+    private var context = ControllerContext.RUST
+    private val params = linkedMapOf("sensitivity" to "1.0", "macro_enabled" to "0")
+
+    @Volatile var subscribeCount: Int = 0
+        private set
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        worker = Thread({ loop() }, "pm1-memory-controller").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun emitBind(token: Long, usage: Int, label: String, fragments: List<Int>) {
+        sequence += 1
+        send(
+            "PM1 EVENT boot=3 seq=$sequence type=ZG a=$token b=$usage c=2 d=${label.b64()}\n",
+            fragments,
+        )
+    }
+
+    fun emitParameter(key: String, value: String, skipSequence: Boolean = false) {
+        sequence += if (skipSequence) 2 else 1
+        params[key] = value
+        send(
+            "PM1 EVENT boot=3 seq=$sequence type=param key_b64=${key.b64()} " +
+                "value_b64=${value.b64()} ctx=${context.wireId}\n",
+            listOf(2, 1, 7),
+        )
+    }
+
+    fun applyPcUpdate(key: String, value: String) = emitParameter(key, value)
+
+    fun awaitCommand(command: String, timeoutMs: Long = 1_000): Boolean =
+        waitUntil(timeoutMs) { commands.contains(command) }
+
+    fun awaitSubscribeCount(expected: Int, timeoutMs: Long = 1_000): Boolean =
+        waitUntil(timeoutMs) { subscribeCount >= expected }
+
+    override fun close() {
+        running.set(false)
+        port.close()
+        worker?.interrupt()
+        worker = null
+    }
+
+    private fun loop() {
+        val read = ByteArray(128)
+        try {
+            while (running.get()) {
+                val count = port.read(read, 50)
+                if (count <= 0) continue
+                pending.write(read, 0, count)
+                consumeLines()
+            }
+        } catch (_: Exception) {
+            if (running.get()) throw AssertionError("in-memory controller stopped unexpectedly")
+        }
+    }
+
+    private fun consumeLines() {
+        while (true) {
+            val bytes = pending.toByteArray()
+            val newline = bytes.indexOf('\n'.code.toByte())
+            if (newline < 0) return
+            val command = String(bytes, 0, newline, StandardCharsets.UTF_8).trimEnd('\r')
+            pending.reset()
+            pending.write(bytes, newline + 1, bytes.size - newline - 1)
+            if (command.isNotEmpty()) handle(command)
+        }
+    }
+
+    private fun handle(command: String) {
+        commands += command
+        when {
+            command == "P" -> send("OK_SAKURA_V2\n")
+            command.startsWith("ZD ") -> send("PM1 $command\n")
+            command == "ZF" -> send("PM1 ZF\n")
+            command == "QS" -> {
+                subscribeCount += 1
+                send("PM1 EVENTS READY boot=3 seq=$sequence\n")
+            }
+            command.startsWith("QX ") -> Unit
+            command.startsWith("RT ") -> {
+                context = if (command.endsWith(" 1")) ControllerContext.APEX else ControllerContext.RUST
+                send("PM1 PARAM_OK ctx ${context.wireId}\n")
+                sequence += 1
+                send(
+                    "PM1 EVENT boot=3 seq=$sequence type=metadata changed=context " +
+                        "ctx=${context.wireId} input=mouse\n",
+                )
+            }
+            command == "L" -> {
+                send("PM1 PARAMS ${params.size}\n")
+                params.forEach { (key, value) -> send("$key $value\n") }
+                send("PM1 PARAMS END\n")
+            }
+            command == "T" -> send(
+                "PM1 RUNTIME enabled=0 streaming=0 active=AK-47 crouch=0 k_crouch=0 " +
+                    "k_ads=0 game=RUST input=MOUSE\n",
+            )
+            command == "H" -> send("USBH STATUS ready=1 active=1 addr=2 iface=0 buttons=8 events=42\n")
+            command == "Q" -> send("PM1 CAPS 1000 500 128 9\n")
+            command == "F" -> send("PM1 FW_EMPTY\n")
+            command.startsWith("S ") -> {
+                val parts = command.split(' ', limit = 3)
+                val key = parts[1]
+                val value = parts[2]
+                params[key] = value
+                send("PM1 PARAM_OK $key\n")
+                emitParameter(key, value)
+            }
+            else -> send("PM1 ERROR unsupported\n")
+        }
+    }
+
+    private fun send(line: String, fragments: List<Int> = listOf(Int.MAX_VALUE)) {
+        val bytes = line.toByteArray(StandardCharsets.UTF_8)
+        synchronized(sendGuard) {
+            var offset = 0
+            var index = 0
+            while (offset < bytes.size) {
+                val requested = fragments[index % fragments.size].coerceAtLeast(1)
+                val end = minOf(bytes.size, offset + requested)
+                port.write(bytes.copyOfRange(offset, end), 100)
+                offset = end
+                index += 1
+            }
+        }
+    }
+
+    private fun String.b64(): String = Base64.getEncoder().encodeToString(toByteArray(StandardCharsets.UTF_8))
+
+    private fun waitUntil(timeoutMs: Long, condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (condition()) return true
+            Thread.sleep(5)
+        }
+        return condition()
+    }
+}
+
+private fun LinkedBlockingQueue<DeviceSnapshot>.awaitSnapshot(
+    timeoutMs: Long = 2_000,
+    predicate: (DeviceSnapshot) -> Boolean,
+): DeviceSnapshot {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    while (System.nanoTime() < deadline) {
+        val remaining = deadline - System.nanoTime()
+        val next = poll(remaining.coerceAtLeast(1), TimeUnit.NANOSECONDS)
+            ?: break
+        if (predicate(next)) return next
+    }
+    throw AssertionError("matching controller snapshot was not published")
+}

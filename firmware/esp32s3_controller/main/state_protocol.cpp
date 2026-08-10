@@ -255,7 +255,12 @@ void protocol_print(const char *format, ...)
 {
     va_list arguments;
     va_start(arguments, format);
-    char output[1024] = {};
+    // USBH STATUS includes both USB-host health and BLE transport metrics.
+    // Keep enough room for the complete line plus its newline: truncating the
+    // newline leaves every PM1 client waiting forever and desynchronizes the
+    // following command. This remains a fixed stack buffer—no heap work is
+    // introduced on the physical HID/event path.
+    char output[1280] = {};
     const int written = vsnprintf(output, sizeof(output), format, arguments);
     va_end(arguments);
     if (written <= 0) {
@@ -1823,6 +1828,8 @@ void send_host_status()
                    " ble_radio=%u ble_sync=%u ble_adv=%u ble_conn=%u ble_auth=%u ble_owner=%u ble_window=%u"
                    " ble_connects=%" PRIu32 " ble_disconnects=%" PRIu32
                    " ble_rx_bytes=%" PRIu32 " ble_rx_lines=%" PRIu32 " ble_rx_drop=%" PRIu32
+                   " ble_rx_oversize=%" PRIu32 " ble_commands=%" PRIu32 " ble_cmd_q_high=%" PRIu32
+                   " ble_cmd_p95_ms=%" PRIu32 " ble_cmd_p99_ms=%" PRIu32 " ble_reconnects=%" PRIu32
                    " ble_tx_bytes=%" PRIu32 " ble_reply_drop=%" PRIu32 " ble_event_drop=%" PRIu32
                    " ble_security_reject=%" PRIu32 " ble_alloc_fail=%" PRIu32
                    " ble_start_fail=%" PRIu32 " ble_error_stage=%" PRIu32 " ble_error=%" PRId32
@@ -1862,7 +1869,11 @@ void send_host_status()
                    status.ble_pairing_window_open ? 1u : 0u,
                    status.ble_connect_count, status.ble_disconnect_count,
                    status.ble_rx_byte_count, status.ble_rx_line_count,
-                   status.ble_rx_drop_count, status.ble_tx_byte_count,
+                   status.ble_rx_drop_count, status.ble_rx_oversize_count,
+                   status.ble_command_count, status.ble_command_queue_high_water,
+                   status.ble_command_latency_p95_ms,
+                   status.ble_command_latency_p99_ms,
+                   status.ble_reconnect_count, status.ble_tx_byte_count,
                    status.ble_tx_reply_drop_count, status.ble_tx_event_drop_count,
                    status.ble_security_reject_count,
                    status.ble_allocation_failure_count,

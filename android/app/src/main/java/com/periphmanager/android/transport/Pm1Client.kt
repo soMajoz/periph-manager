@@ -1,7 +1,6 @@
 package com.periphmanager.android.transport
 
 import android.util.Base64
-import android.util.Log
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -90,11 +89,10 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
                 line.startsWith("PM1 EVENTS READY") || line.startsWith("PM1 ERROR")
             }
             if (!response.startsWith("PM1 EVENTS READY")) {
-                Log.i(TAG, "Controller does not support event mode: $response")
+                console?.push(SessionConsoleKind.INFO, "controller event mode unavailable")
                 return false
             }
             parseReadyCursor(response)?.let { eventTracker.seed(it.first, it.second) }
-            Log.i(TAG, "PM1 event session synchronized")
             console?.push(SessionConsoleKind.INFO, "event session synchronized")
             return true
         }
@@ -258,7 +256,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
             line == "PM1 PARAM_OK $key" || line.startsWith("PM1 ERROR")
         }
         if (response != "PM1 PARAM_OK $key") {
-            Log.w(TAG, "Unexpected PM1 response for S $key: [$response]")
+            console?.push(SessionConsoleKind.WARN, "controller rejected field $key")
             throw IOException("ESP32 rejected $key: $response")
         }
     }
@@ -339,9 +337,11 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
     }
 
     private fun requestLocked(command: String): String {
-        check(!closed.get()) { "PM1 client is closed" }
-        writeCommand(command)
-        return readSessionLineLocked().also { logResponse(it) }
+        return timedCommand(command) {
+            check(!closed.get()) { "PM1 client is closed" }
+            writeCommand(command)
+            readSessionLineLocked().also { logResponse(it) }
+        }
     }
 
     private fun requestLockedUntil(
@@ -351,33 +351,53 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         resendOnIdle: Boolean = false,
         accepts: (String) -> Boolean,
     ): String {
-        check(!closed.get()) { "PM1 client is closed" }
-        writeCommand(command)
-        var discarded = 0
-        var idleTimeouts = 0
-        while (discarded <= maxDiscardedLines) {
-            val line = try {
-                readSessionLineLocked()
-            } catch (error: IOException) {
-                if (error.message == READ_TIMEOUT_MESSAGE && idleTimeouts < maxIdleTimeouts) {
-                    ++idleTimeouts
-                    if (resendOnIdle) {
-                        writeCommand(command, retry = true)
+        return timedCommand(command) {
+            check(!closed.get()) { "PM1 client is closed" }
+            writeCommand(command)
+            var discarded = 0
+            var idleTimeouts = 0
+            while (discarded <= maxDiscardedLines) {
+                val line = try {
+                    readSessionLineLocked()
+                } catch (error: IOException) {
+                    if (error.message == READ_TIMEOUT_MESSAGE && idleTimeouts < maxIdleTimeouts) {
+                        ++idleTimeouts
+                        if (resendOnIdle) {
+                            writeCommand(command, retry = true)
+                        }
+                        continue
                     }
-                    continue
+                    throw error
                 }
-                throw error
-            }
-            if (accepts(line)) {
-                if (discarded > 0 || idleTimeouts > 0) {
-                    Log.i(TAG, "PM1 stream recovered after $discarded stale line(s) and $idleTimeouts idle interval(s)")
+                if (accepts(line)) {
+                    if (discarded > 0 || idleTimeouts > 0) {
+                        console?.push(
+                            SessionConsoleKind.INFO,
+                            "stream recovered after $discarded stale line(s) and $idleTimeouts idle interval(s)",
+                        )
+                    }
+                    logResponse(line)
+                    return@timedCommand line
                 }
-                logResponse(line)
-                return line
+                ++discarded
             }
-            ++discarded
+            throw IOException("Could not synchronize the PM1 command stream")
         }
-        throw IOException("Could not synchronize the PM1 command stream")
+    }
+
+    private inline fun <T> timedCommand(command: String, action: () -> T): T {
+        val startedNanos = System.nanoTime()
+        val opcode = command.trimStart().substringBefore(' ').ifEmpty { "?" }
+        return try {
+            action().also {
+                val elapsedMs = (System.nanoTime() - startedNanos).coerceAtLeast(0L) / 1_000_000L
+                console?.push(SessionConsoleKind.INFO, "$opcode completed in $elapsedMs ms")
+            }
+        } catch (error: Exception) {
+            val elapsedMs = (System.nanoTime() - startedNanos).coerceAtLeast(0L) / 1_000_000L
+            console?.push(SessionConsoleKind.WARN, "$opcode failed in $elapsedMs ms")
+            throw error
+        }
     }
 
     /**
@@ -466,16 +486,16 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
                 }
                 if (line.startsWith("PM1 EVENT ")) {
                     val event = runCatching { ControllerEventParser.parse(line) }
-                        .onFailure { Log.w(TAG, "Invalid controller event: $line", it) }
+                        .onFailure { console?.push(SessionConsoleKind.WARN, "invalid controller event") }
                         .getOrNull() ?: continue
                     when (eventTracker.observe(event.bootId, event.sequence)) {
                         SequenceObservation.GAP,
                         SequenceObservation.BOOT_CHANGED ->
-                            Log.w(TAG, "PM1 event cursor requires resync: ${event.bootId}/${event.sequence}")
+                            console?.push(SessionConsoleKind.WARN, "event cursor requires resync")
                         else -> Unit
                     }
                     runCatching { eventListener?.invoke(event) }
-                        .onFailure { Log.e(TAG, "Event listener failed", it) }
+                        .onFailure { console?.push(SessionConsoleKind.ERROR, "event listener failed") }
                     sendEventAck(event)
                 } else {
                     responseLines.put(line)
@@ -483,7 +503,6 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
             }
         } catch (error: Throwable) {
             if (!closed.get() && readerRunning.get()) {
-                Log.e(TAG, "PM1 event reader stopped", error)
                 console?.push(SessionConsoleKind.ERROR, error.message ?: "event reader stopped")
                 runCatching { transportErrorListener?.invoke(error) }
             }
@@ -503,7 +522,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
                 runCatching {
                     val command = "$OP_EVENT_ACK ${event.bootId} ${event.sequence}\n"
                     port.write(command.toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
-                }.onFailure { Log.w(TAG, "Unable to ACK PM1 event", it) }
+                }.onFailure { console?.push(SessionConsoleKind.WARN, "unable to acknowledge event") }
             }
         }
     }
@@ -594,7 +613,6 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         private const val OP_BLE_OWNER_RESET = BleIds.OWNER_RESET_OPCODE
         private const val OP_CONTEXT_SELECT = "RT"
         private const val OP_INPUT_MODE_SELECT = "RV"
-        private const val TAG = "Pm1Client"
         private const val READ_TIMEOUT_MS = 250
         // Full state listing is deliberately yielded by ESP32 so physical HID
         // keeps priority. Allow that background operation to finish.

@@ -21,6 +21,12 @@ struct BleTransportStatus {
     uint32_t rx_byte_count;
     uint32_t rx_line_count;
     uint32_t rx_drop_count;
+    uint32_t rx_oversize_count;
+    uint32_t command_count;
+    uint32_t command_queue_high_water;
+    uint32_t command_latency_p95_ms;
+    uint32_t command_latency_p99_ms;
+    uint32_t reconnect_count;
     uint32_t tx_byte_count;
     uint32_t tx_reply_drop_count;
     uint32_t tx_event_drop_count;

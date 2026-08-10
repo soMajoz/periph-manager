@@ -1,6 +1,5 @@
 package com.periphmanager.android.state
 
-import android.util.Log
 import com.periphmanager.android.transport.Capabilities
 import com.periphmanager.android.transport.BindCaptureEvent
 import com.periphmanager.android.transport.ApexRuntimeEvent
@@ -98,10 +97,11 @@ class DeviceRepository(
                     onTransportError = { error -> worker.execute { handleTransportError(error) } },
                 )
             }.onFailure { error ->
-                Log.i(TAG, "Event mode unavailable; using legacy commands", error)
+                console.push(SessionConsoleKind.WARN, error.message ?: "event mode unavailable")
             }.getOrDefault(false)
-            // L/H/Q/F are loaded once at attach. Runtime is supplied by the
-            // initial event snapshot when event mode is available.
+            // L/H/Q/F are loaded once at attach. Runtime is read explicitly
+            // even in event mode so a newly attached transport starts from a
+            // complete controller-owned snapshot before mutations are allowed.
             refreshInternal(includeRuntime = true)
         }
     }
@@ -182,7 +182,7 @@ class DeviceRepository(
         pendingCaptureToken = null
         pendingCaptureCallback = null
         runCatching { client?.cancelBindCapture() }
-            .onFailure { Log.w(TAG, "Unable to cancel controller binding capture", it) }
+            .onFailure { console.push(SessionConsoleKind.WARN, "unable to cancel binding capture") }
     }
 
     fun toggleParameter(key: String) = enqueueWrite {
@@ -311,7 +311,6 @@ class DeviceRepository(
             ))
             if (!eventMode && client === active) refreshInternal(includeRuntime = true, readDeviceDetails = false)
         } catch (error: Exception) {
-            Log.e(TAG, "ESP32 rejected update key=$key value=$value", error)
             console.push(SessionConsoleKind.ERROR, error.message ?: "controller rejected update")
             publish(snapshot.copy(status = "ESP32 rejected the update", lastError = error.message))
         }
@@ -371,7 +370,7 @@ class DeviceRepository(
                         // do not permanently hide modules after one interrupted
                         // PMFW transfer. A later refresh may retry it.
                         firmwareAttempted = false
-                        Log.e(TAG, "Controller PMFW read failed", error)
+                        console.push(SessionConsoleKind.WARN, error.message ?: "profile firmware read failed")
                     }
                     .getOrElse { snapshot.firmware }
             }
@@ -389,7 +388,6 @@ class DeviceRepository(
                 lastError = null,
             ))
         } catch (error: Exception) {
-            Log.e(TAG, "Controller read failed", error)
             console.push(SessionConsoleKind.ERROR, error.message ?: "controller read failed")
             publish(snapshot.copy(
                 connected = false,
@@ -403,7 +401,7 @@ class DeviceRepository(
     private fun applyControllerEvent(event: ControllerEvent) {
         when (eventTracker.observe(event.bootId, event.sequence)) {
             SequenceObservation.GAP, SequenceObservation.BOOT_CHANGED -> {
-                Log.w(TAG, "PM1 event gap detected; requesting a fresh snapshot")
+                console.push(SessionConsoleKind.WARN, "event gap detected; requesting snapshot")
                 // Capture results are tokenized and self-contained; losing one
                 // here would force the user to arm the bind again even though
                 // the physical key reached the controller correctly.
@@ -509,7 +507,7 @@ class DeviceRepository(
                     refreshInternal(includeRuntime = false, readDeviceDetails = false)
                 }
             }
-            is RawControllerEvent -> Log.d(TAG, "PM1 event ${event.type}: ${event.fields}")
+            is RawControllerEvent -> console.push(SessionConsoleKind.INFO, "event ${event.type} ignored")
         }
     }
 
@@ -549,7 +547,4 @@ class DeviceRepository(
         worker.shutdownNow()
     }
 
-    private companion object {
-        const val TAG = "Pm1DeviceRepository"
-    }
 }

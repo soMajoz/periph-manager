@@ -3,15 +3,20 @@
 #include <assert.h>
 #include <stdint.h>
 
-static void one_route_owns_until_commit_or_disconnect(void) {
+static void ble_route_owns_until_commit_or_disconnect(void) {
     pm_transaction_owner_t owner = PM_TRANSACTION_OWNER_INIT;
+    const uint8_t ble_route = 2u;
+    const uint8_t pc_route = 1u;
 
-    assert(pm_transaction_try_acquire(&owner, 2u));
-    assert(pm_transaction_owned_by(&owner, 2u));
-    assert(!pm_transaction_try_acquire(&owner, 1u));
-    assert(!pm_transaction_release_if_owner(&owner, 1u));
-    assert(pm_transaction_release_if_owner(&owner, 2u));
-    assert(pm_transaction_try_acquire(&owner, 1u));
+    assert(pm_transaction_try_acquire(&owner, ble_route));
+    assert(pm_transaction_try_acquire(&owner, ble_route));
+    assert(pm_transaction_owned_by(&owner, ble_route));
+    assert(!pm_transaction_try_acquire(&owner, pc_route));
+    assert(!pm_transaction_release_if_owner(&owner, pc_route));
+    assert(pm_transaction_release_if_owner(&owner, ble_route));
+    assert(pm_transaction_try_acquire(&owner, pc_route));
+    assert(pm_transaction_release_if_owner(&owner, pc_route));
+    assert(pm_transaction_try_acquire(&owner, ble_route));
 }
 
 static void reacquiring_from_the_same_route_is_idempotent(void) {
@@ -55,7 +60,7 @@ static void reset_releases_an_owner_without_knowing_its_route(void) {
 }
 
 int main(void) {
-    one_route_owns_until_commit_or_disconnect();
+    ble_route_owns_until_commit_or_disconnect();
     reacquiring_from_the_same_route_is_idempotent();
     archive_and_firmware_have_independent_owners();
     invalid_routes_never_acquire_match_or_release();

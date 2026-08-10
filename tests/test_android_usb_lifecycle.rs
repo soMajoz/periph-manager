@@ -21,9 +21,18 @@ fn android_usb_attach_reuses_one_long_lived_transport() {
         .next()
         .unwrap();
     assert!(on_destroy.contains("usbTransport.stop()"));
+    let on_stop = activity
+        .split("override fun onStop()")
+        .nth(1)
+        .unwrap()
+        .split("override fun onDestroy()")
+        .next()
+        .unwrap();
+    assert!(on_stop.contains("BleConnectionMode.BLE"));
+    assert!(on_stop.contains("bleTransport.stop()"));
     assert!(
-        !activity.contains("override fun onStop()"),
-        "backgrounding or an attach intent must not tear down the serial session",
+        !on_stop.contains("usbTransport.stop()"),
+        "foreground-only BLE must not tear down the long-lived USB serial session",
     );
 }
 

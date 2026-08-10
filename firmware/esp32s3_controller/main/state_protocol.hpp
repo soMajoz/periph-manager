@@ -62,6 +62,12 @@ struct HostBridgeStatus {
     uint32_t ble_rx_byte_count;
     uint32_t ble_rx_line_count;
     uint32_t ble_rx_drop_count;
+    uint32_t ble_rx_oversize_count;
+    uint32_t ble_command_count;
+    uint32_t ble_command_queue_high_water;
+    uint32_t ble_command_latency_p95_ms;
+    uint32_t ble_command_latency_p99_ms;
+    uint32_t ble_reconnect_count;
     uint32_t ble_tx_byte_count;
     uint32_t ble_tx_reply_drop_count;
     uint32_t ble_tx_event_drop_count;
