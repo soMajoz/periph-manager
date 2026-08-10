@@ -141,3 +141,33 @@ else()
 endif()
 
 add_test(NAME apex_runtime COMMAND test_apex_runtime)
+
+add_executable(test_ble_pairing_state
+    ble_pairing_state.c
+    tests/test_ble_pairing_state.c
+)
+
+target_include_directories(test_ble_pairing_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_pairing_state PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_pairing_state PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_pairing_state PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME ble_pairing_state COMMAND test_ble_pairing_state)
+
+add_executable(test_ble_owner_record
+    ble_owner_record.c
+    tests/test_ble_owner_record.c
+)
+
+target_include_directories(test_ble_owner_record PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_owner_record PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_owner_record PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_owner_record PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME ble_owner_record COMMAND test_ble_owner_record)
