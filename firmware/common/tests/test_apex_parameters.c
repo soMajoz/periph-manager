@@ -1,0 +1,51 @@
+#include "apex_parameters.h"
+
+#include <assert.h>
+#include <stddef.h>
+#include <string.h>
+
+static void test_complete_effective_catalog(void)
+{
+    assert(apex_parameter_count() == 17u);
+
+    const apex_parameter_definition_t *first = apex_parameter_find(6u);
+    const apex_parameter_definition_t *x1 = apex_parameter_find(12u);
+    const apex_parameter_definition_t *wheel = apex_parameter_find(20u);
+    const apex_parameter_definition_t *resolution = apex_parameter_find(22u);
+
+    assert(first != NULL);
+    assert(strcmp(first->storage_key, "apex_e_action") == 0);
+    assert(strcmp(first->default_value, "1") == 0);
+    assert(x1 != NULL);
+    assert(strcmp(x1->storage_key, "apex_x1") == 0);
+    assert(strcmp(x1->default_value, "Mouse 4") == 0);
+    assert(wheel != NULL);
+    assert(strcmp(wheel->storage_key, "apex_wheel") == 0);
+    assert(strcmp(wheel->default_value, "Wheel Up") == 0);
+    assert(resolution != NULL);
+    assert(strcmp(resolution->storage_key, "apex_resolution") == 0);
+    assert(strcmp(resolution->default_value, "1920x1080") == 0);
+    assert(apex_parameter_find(5u) == NULL);
+    assert(apex_parameter_find(23u) == NULL);
+}
+
+static void test_catalog_is_unique_and_ascending(void)
+{
+    uint16_t previous = 0u;
+    for (size_t index = 0; index < apex_parameter_count(); ++index) {
+        const apex_parameter_definition_t *definition = apex_parameter_at(index);
+        assert(definition != NULL);
+        assert(definition->field_id > previous);
+        assert(definition->storage_key != NULL && definition->storage_key[0] != '\0');
+        assert(definition->default_value != NULL);
+        previous = definition->field_id;
+    }
+    assert(apex_parameter_at(apex_parameter_count()) == NULL);
+}
+
+int main(void)
+{
+    test_complete_effective_catalog();
+    test_catalog_is_unique_and_ascending();
+    return 0;
+}

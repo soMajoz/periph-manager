@@ -125,11 +125,13 @@ endif()
 add_test(NAME hid_keyboard_bindings COMMAND test_hid_keyboard_bindings)
 
 add_executable(test_apex_runtime
+    apex_parameters.c
     ../esp32s3_controller/main/apex_runtime.cpp
     tests/test_apex_runtime.cpp
 )
 
 target_include_directories(test_apex_runtime PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../esp32s3_controller/main
 )
 target_compile_features(test_apex_runtime PRIVATE cxx_std_11)
@@ -141,6 +143,21 @@ else()
 endif()
 
 add_test(NAME apex_runtime COMMAND test_apex_runtime)
+
+add_executable(test_apex_parameters
+    apex_parameters.c
+    tests/test_apex_parameters.c
+)
+
+target_include_directories(test_apex_parameters PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_apex_parameters PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_apex_parameters PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_apex_parameters PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME apex_parameters COMMAND test_apex_parameters)
 
 add_executable(test_ble_pairing_state
     ble_pairing_state.c

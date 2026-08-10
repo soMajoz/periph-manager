@@ -5,6 +5,7 @@
 #include "state_protocol.hpp"
 #include "profile_runtime.hpp"
 #include "apex_runtime.hpp"
+#include "apex_parameters.h"
 #include "protocol_transaction_owner.h"
 
 #include <ctype.h>
@@ -77,17 +78,6 @@ const char *const PARAM_KEYS[] = {
     "humanizer_enabled", "humanizer_strength", "cycle_bind", "toggle_bind",
     "macro_enabled", "ads_only", "ads_bind", "active_weapon", "profile_order", "profile_names",
     "hipfire_en", "stp_crouch", "stp_stand", nullptr,
-};
-// Apex keeps its own game-scoped names internally so the controller can
-// restore settings without ever mixing them into the Rust namespace.  The
-// PM1 wire format deliberately exposes these through the neutral c1.f06..22
-// fields (see decode_neutral_parameter_key) rather than leaking game-specific
-// storage names to a host client.
-const char *const APEX_PARAMETER_KEYS[] = {
-    "apex_e_action", "apex_jitter", "apex_armor", "apex_sequence",
-    "apex_superglide", "apex_quick_rope", "apex_x1", "apex_x2",
-    "apex_caps", "apex_scroll", "apex_shift", "apex_e", "apex_space",
-    "apex_w", "apex_wheel", "apex_armor_idle", "apex_resolution", nullptr,
 };
 const char *const WEAPON_NAMES[] = {
     "AK47", "LR300", "MP5A4", "THOMPSON", "Custom_SMG", "HMLMG", "M249", "SAR",
@@ -925,9 +915,16 @@ void migrate_hot_parameters_to_littlefs()
     bool changed = false;
     const char *games[] = {"rust", "apex"};
     for (const char *game : games) {
-        const char *const *keys = strcmp(game, "apex") == 0 ? APEX_PARAMETER_KEYS : PARAM_KEYS;
-        for (size_t index = 0; keys[index] != nullptr; ++index) {
-            if (!migrate_hot_parameter_value_to_littlefs(game, keys[index], changed)) return;
+        if (strcmp(game, "apex") == 0) {
+            for (size_t index = 0; index < apex_parameter_count(); ++index) {
+                const apex_parameter_definition_t *definition = apex_parameter_at(index);
+                if (definition == nullptr ||
+                    !migrate_hot_parameter_value_to_littlefs(game, definition->storage_key, changed)) return;
+            }
+        } else {
+            for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+                if (!migrate_hot_parameter_value_to_littlefs(game, PARAM_KEYS[index], changed)) return;
+            }
         }
         if (strcmp(game, "rust") == 0) {
             char key[PARAM_KEY_MAX_LEN + 1] = {};
@@ -948,11 +945,20 @@ void remove_hot_parameter_files()
 {
     const char *games[] = {"rust", "apex"};
     for (const char *game : games) {
-        const char *const *keys = strcmp(game, "apex") == 0 ? APEX_PARAMETER_KEYS : PARAM_KEYS;
-        for (size_t index = 0; keys[index] != nullptr; ++index) {
-            char path[PARAM_KEY_MAX_LEN + 64] = {};
-            hot_parameter_path_for_game(game, keys[index], path, sizeof(path));
-            remove(path);
+        if (strcmp(game, "apex") == 0) {
+            for (size_t index = 0; index < apex_parameter_count(); ++index) {
+                const apex_parameter_definition_t *definition = apex_parameter_at(index);
+                if (definition == nullptr) continue;
+                char path[PARAM_KEY_MAX_LEN + 64] = {};
+                hot_parameter_path_for_game(game, definition->storage_key, path, sizeof(path));
+                remove(path);
+            }
+        } else {
+            for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
+                char path[PARAM_KEY_MAX_LEN + 64] = {};
+                hot_parameter_path_for_game(game, PARAM_KEYS[index], path, sizeof(path));
+                remove(path);
+            }
         }
         if (strcmp(game, "rust") == 0) {
             char key[PARAM_KEY_MAX_LEN + 1] = {};
@@ -1306,11 +1312,14 @@ void apply_runtime_parameters()
 {
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
     if (active_game_is_apex()) {
-        for (size_t index = 0; APEX_PARAMETER_KEYS[index] != nullptr; ++index) {
-            if (hot_parameter_string(APEX_PARAMETER_KEYS[index], value, sizeof(value))) {
-                const uint16_t field = static_cast<uint16_t>(index + 6u);
-                apex_runtime_apply_parameter(field, value);
+        for (size_t index = 0; index < apex_parameter_count(); ++index) {
+            const apex_parameter_definition_t *definition = apex_parameter_at(index);
+            if (definition == nullptr) continue;
+            if (!hot_parameter_string(definition->storage_key, value, sizeof(value))) {
+                strncpy(value, definition->default_value, sizeof(value) - 1);
+                value[sizeof(value) - 1] = '\0';
             }
+            apex_runtime_apply_parameter(definition->field_id, value);
             vTaskDelay(1);
         }
         return;
@@ -1581,26 +1590,8 @@ bool decode_neutral_parameter_key(const char *wire_key, uint8_t &context, uint16
     field = static_cast<uint16_t>(parsed_field);
     const char *mapped = nullptr;
     if (context == 1) {
-        switch (field) {
-            case 6: mapped = "apex_e_action"; break;
-            case 7: mapped = "apex_jitter"; break;
-            case 8: mapped = "apex_armor"; break;
-            case 9: mapped = "apex_sequence"; break;
-            case 10: mapped = "apex_superglide"; break;
-            case 11: mapped = "apex_quick_rope"; break;
-            case 12: mapped = "apex_x1"; break;
-            case 13: mapped = "apex_x2"; break;
-            case 14: mapped = "apex_caps"; break;
-            case 15: mapped = "apex_scroll"; break;
-            case 16: mapped = "apex_shift"; break;
-            case 17: mapped = "apex_e"; break;
-            case 18: mapped = "apex_space"; break;
-            case 19: mapped = "apex_w"; break;
-            case 20: mapped = "apex_wheel"; break;
-            case 21: mapped = "apex_armor_idle"; break;
-            case 22: mapped = "apex_resolution"; break;
-            default: break;
-        }
+        const apex_parameter_definition_t *definition = apex_parameter_find(field);
+        if (definition != nullptr) mapped = definition->storage_key;
     } else {
         switch (field) {
             case 0: mapped = "sensitivity"; break;
@@ -1743,31 +1734,28 @@ void send_hot_param_if_present(const char *key)
     }
 }
 
-void send_apex_hot_param_if_present(size_t index)
+void send_apex_effective_parameter(size_t index)
 {
-    if (APEX_PARAMETER_KEYS[index] == nullptr) return;
+    const apex_parameter_definition_t *definition = apex_parameter_at(index);
+    if (definition == nullptr) return;
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
-    if (hot_parameter_string(APEX_PARAMETER_KEYS[index], value, sizeof(value))) {
-        // Keep the host-facing key neutral.  Field ids 06..22 are already
-        // decoded back to the game-scoped storage names by set_hot_param.
-        protocol_print("c1.f%02u %s\n", static_cast<unsigned>(index + 6u), value);
+    if (!hot_parameter_string(definition->storage_key, value, sizeof(value))) {
+        strncpy(value, definition->default_value, sizeof(value) - 1);
+        value[sizeof(value) - 1] = '\0';
     }
+    // Keep the host-facing key neutral. The catalog maps it back to the
+    // game-scoped storage name inside set_hot_param.
+    protocol_print("c1.f%02u %s\n", static_cast<unsigned>(definition->field_id), value);
 }
 
 void send_hot_params()
 {
     if (command_route_cancelled()) return;
     if (active_game_is_apex()) {
-        uint32_t count = 0;
-        for (size_t index = 0; APEX_PARAMETER_KEYS[index] != nullptr; ++index) {
+        protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(apex_parameter_count()));
+        for (size_t index = 0; index < apex_parameter_count(); ++index) {
             if (command_route_cancelled()) return;
-            if (hot_parameter_has_string(APEX_PARAMETER_KEYS[index])) ++count;
-            if ((index & 0x0Fu) == 0) vTaskDelay(1);
-        }
-        protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count));
-        for (size_t index = 0; APEX_PARAMETER_KEYS[index] != nullptr; ++index) {
-            if (command_route_cancelled()) return;
-            send_apex_hot_param_if_present(index);
+            send_apex_effective_parameter(index);
             if ((index & 0x0Fu) == 0) vTaskDelay(1);
         }
         protocol_print("PM1 PARAMS END\n");

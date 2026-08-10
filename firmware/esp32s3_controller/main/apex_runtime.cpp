@@ -1,4 +1,5 @@
 #include "apex_runtime.hpp"
+#include "apex_parameters.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -79,17 +80,6 @@ void copy_binding(size_t index, const char *value)
     if (index >= BINDING_COUNT || value == nullptr) return;
     strncpy(state.bindings[index], value, MAX_BIND_BYTES);
     state.bindings[index][MAX_BIND_BYTES] = '\0';
-}
-
-void set_default_bindings()
-{
-    static const char *const defaults[BINDING_COUNT] = {
-        "Mouse 4", "Mouse 5", "Caps Lock", "Scroll Lock", "Left Shift",
-        "E", "Space", "W", "Wheel Up",
-    };
-    for (size_t index = 0; index < BINDING_COUNT; ++index) {
-        copy_binding(index, defaults[index]);
-    }
 }
 
 bool bind_matches(const char *received, const char *configured)
@@ -209,7 +199,13 @@ void advance_phase()
 void apex_runtime_reset()
 {
     state = ApexState{};
-    set_default_bindings();
+    for (size_t index = 0; index < apex_parameter_count(); ++index) {
+        const apex_parameter_definition_t *definition = apex_parameter_at(index);
+        if (definition != nullptr) {
+            (void)apex_runtime_apply_parameter(definition->field_id,
+                                               definition->default_value);
+        }
+    }
     mark_changed();
 }
 

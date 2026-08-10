@@ -3,6 +3,7 @@ set(COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/../../common")
 idf_component_register(
     SRCS "main.cpp" "state_protocol.cpp" "profile_runtime.cpp" "apex_runtime.cpp"
          "ble_owner_store.cpp" "ble_transport.cpp"
+         "${COMMON_DIR}/apex_parameters.c"
          "${COMMON_DIR}/hid_keyboard_state.c"
          "${COMMON_DIR}/hid_keyboard_led_protocol.c"
          "${COMMON_DIR}/hid_keyboard_led_mailbox.c"
