@@ -171,3 +171,18 @@ else()
 endif()
 
 add_test(NAME ble_owner_record COMMAND test_ble_owner_record)
+
+add_executable(test_ble_stream_core
+    ble_stream_core.c
+    tests/test_ble_stream_core.c
+)
+
+target_include_directories(test_ble_stream_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_stream_core PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_stream_core PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_stream_core PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME ble_stream_core COMMAND test_ble_stream_core)
