@@ -1,0 +1,6 @@
+{
+  "plain_b64": "eyJwYWNrcyI6eyJUZXN0Ijp7Ik1ldGhvZCI6InBhY2tzL1Rlc3QvTWV0aG9kLnBtZXRob2QifX19",
+  "salt_hex": "000102030405060708090a0b0c0d0e0f",
+  "nonce_hex": "101112131415161718191a1b",
+  "encrypted_b64": "AQABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhurmiDNTxqVq8ugai2it1ByJlBeULcurlIXsHnO5WYIyowoaCUULc4mbYDRurT3XagdUGPtL/vHhAQuZO58rytgpc2Z/V5taUIP"
+}

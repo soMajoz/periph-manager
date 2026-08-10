@@ -122,6 +122,9 @@ class ControllerArchiveTest {
 
         val deleted = ControllerArchiveEditor.deletePreset(saved, "Desk")
         assertEquals(emptyMap(), deleted.presets)
+        val renamed = ControllerArchiveEditor.renamePreset(saved, "Desk", "  Game  ")
+        assertEquals(setOf("Game"), renamed.presets.keys)
+        assertEquals("Game", renamed.presets.getValue("Game").name)
         assertFailsWith<IllegalArgumentException> {
             ControllerArchiveEditor.savePreset(original, preset("   "))
         }

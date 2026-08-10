@@ -3,6 +3,7 @@ package com.periphmanager.android.transport
 import com.periphmanager.android.state.DeviceRepository
 import com.periphmanager.android.state.DeviceSnapshot
 import com.periphmanager.android.state.ControllerArchiveCodec
+import com.periphmanager.android.state.ControllerMethodVault
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.nio.charset.StandardCharsets
@@ -203,6 +204,46 @@ class Pm1BleContractTest {
                 repository.deletePreset("Desk", results::offer)
                 assertEquals("Preset deleted from ESP32", results.poll(2, TimeUnit.SECONDS))
                 assertTrue(rig.controller.awaitArchive { "Desk" !in it.presets })
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
+    @Test
+    fun repositoryImportsExportsAndDeletesControllerOwnedMethodPacks() {
+        val archiveBytes = """
+            {"format_version":2,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
+             "control_state":{"selected_weapon":"AK-47"},"apex_settings":null,
+             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{}}
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val methodBytes = """
+            {"macros":{"tap":{"steps":[[1,-2],[3,4]],"delay_ms":7}}}
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        Pm1MemoryRig(archiveBytes = archiveBytes).use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val results = LinkedBlockingQueue<String>()
+            val exports = LinkedBlockingQueue<ByteArray?>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+
+                repository.importMethodPacks(listOf("alpha.json" to methodBytes), results::offer)
+                assertEquals("Imported 1 method into alpha on ESP32", results.poll(5, TimeUnit.SECONDS))
+                assertTrue(rig.controller.awaitArchive(5_000) {
+                    ControllerMethodVault.listPacks(it.macroVault) == mapOf("alpha" to listOf("tap"))
+                })
+
+                repository.exportMethodPack("alpha", exports::offer)
+                val exported = requireNotNull(exports.poll(5, TimeUnit.SECONDS))
+                assertTrue(String(exported, StandardCharsets.UTF_8).contains("\"tap\""))
+
+                repository.deleteMethodPack("alpha", results::offer)
+                assertEquals("Deleted alpha from ESP32", results.poll(5, TimeUnit.SECONDS))
+                assertTrue(rig.controller.awaitArchive(5_000) {
+                    ControllerMethodVault.listPacks(it.macroVault).isEmpty()
+                })
             } finally {
                 repository.close()
             }

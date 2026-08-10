@@ -35,6 +35,7 @@ data class DeviceSnapshot(
     val params: Map<String, String> = emptyMap(),
     val firmware: ProfileFirmware? = null,
     val archive: ControllerArchive? = null,
+    val methodPacks: Map<String, List<String>> = emptyMap(),
     val activeContext: ControllerContext = ControllerContext.RUST,
     val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
     val apexRuntime: ApexRuntimeState? = null,
@@ -282,7 +283,11 @@ class DeviceRepository(
             }
             active.saveDeviceArchive(ControllerArchiveCodec.encode(decoded))
             archiveAttempted = true
-            publish(snapshot.copy(archive = decoded, status = "Controller archive uploaded"))
+            publish(snapshot.copy(
+                archive = decoded,
+                methodPacks = methodPackSummary(decoded),
+                status = "Controller archive uploaded",
+            ))
             refreshInternal(includeRuntime = !eventMode)
             onDone("Device archive uploaded")
         } catch (error: Exception) {
@@ -340,6 +345,26 @@ class DeviceRepository(
         }
     }
 
+    fun renamePreset(currentName: String, newName: String, onDone: (String) -> Unit = {}) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onDone(reason)
+            return@execute
+        }
+        try {
+            val active = client ?: throw IllegalStateException("Controller is not connected")
+            val archive = snapshot.archive
+                ?: throw IllegalStateException("No controller archive is available for this context")
+            val updated = ControllerArchiveEditor.renamePreset(archive, currentName, newName)
+            persistControllerArchive(active, updated, "Preset renamed on ESP32")
+            onDone("Preset renamed on ESP32")
+        } catch (error: Exception) {
+            val message = error.message ?: "Preset rename failed"
+            publish(snapshot.copy(status = "Preset rename failed", lastError = message))
+            onDone(message)
+        }
+    }
+
     fun applyPreset(name: String) = enqueueWrite {
         val preset = snapshot.archive?.presets?.get(name)
             ?: return@enqueueWrite publish(snapshot.copy(status = "Preset was not found on ESP32"))
@@ -360,6 +385,72 @@ class DeviceRepository(
             writeParameter(profileKey(activeProfile, "muzzle"), preset.muzzle)
         }
         publish(snapshot.copy(status = "Preset applied by ESP32", lastError = null))
+    }
+
+    fun importMethodPacks(
+        files: List<Pair<String, ByteArray>>,
+        onDone: (String) -> Unit = {},
+    ) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onDone(reason)
+            return@execute
+        }
+        try {
+            require(files.isNotEmpty()) { "No method-pack files were selected" }
+            val active = client ?: throw IllegalStateException("Controller is not connected")
+            var updated = snapshot.archive
+                ?: throw IllegalStateException("No controller archive is available for this context")
+            var methodCount = 0
+            val packNames = linkedSetOf<String>()
+            files.forEach { (fileName, bytes) ->
+                val imported = ControllerMethodVault.importPack(updated, fileName, bytes)
+                updated = imported.archive
+                methodCount += imported.methodNames.size
+                packNames += imported.packName
+            }
+            val destination = if (packNames.size == 1) packNames.single() else "${packNames.size} packs"
+            val noun = if (methodCount == 1) "method" else "methods"
+            val message = "Imported $methodCount $noun into $destination on ESP32"
+            persistControllerArchive(active, updated, message)
+            onDone(message)
+        } catch (error: Exception) {
+            val message = error.message ?: "Method-pack import failed"
+            publish(snapshot.copy(status = "Method-pack import failed", lastError = message))
+            onDone(message)
+        }
+    }
+
+    fun exportMethodPack(packName: String, onData: (ByteArray?) -> Unit) = worker.execute {
+        try {
+            val archive = snapshot.archive
+                ?: throw IllegalStateException("No controller archive is available for this context")
+            onData(ControllerMethodVault.exportPack(archive.macroVault, packName))
+        } catch (error: Exception) {
+            publish(snapshot.copy(status = "Method-pack export failed", lastError = error.message))
+            onData(null)
+        }
+    }
+
+    fun deleteMethodPack(packName: String, onDone: (String) -> Unit = {}) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            publish(snapshot.copy(status = reason))
+            onDone(reason)
+            return@execute
+        }
+        try {
+            val active = client ?: throw IllegalStateException("Controller is not connected")
+            val archive = snapshot.archive
+                ?: throw IllegalStateException("No controller archive is available for this context")
+            val updated = ControllerMethodVault.deletePack(archive, packName)
+            val message = "Deleted $packName from ESP32"
+            persistControllerArchive(active, updated, message)
+            onDone(message)
+        } catch (error: Exception) {
+            val message = error.message ?: "Method-pack delete failed"
+            publish(snapshot.copy(status = "Method-pack delete failed", lastError = message))
+            onDone(message)
+        }
     }
 
     private fun writeParameter(key: String, value: String) {
@@ -414,7 +505,21 @@ class DeviceRepository(
     ) {
         active.saveDeviceArchive(ControllerArchiveCodec.encode(updated))
         archiveAttempted = true
-        publish(snapshot.copy(archive = updated, status = status, lastError = null))
+        publish(snapshot.copy(
+            archive = updated,
+            methodPacks = methodPackSummary(updated),
+            status = status,
+            lastError = null,
+        ))
+    }
+
+    private fun methodPackSummary(archive: ControllerArchive?): Map<String, List<String>> {
+        if (archive == null) return emptyMap()
+        return runCatching { ControllerMethodVault.listPacks(archive.macroVault) }
+            .onFailure { error ->
+                console.push(SessionConsoleKind.WARN, error.message ?: "controller method-pack index read failed")
+            }
+            .getOrDefault(emptyMap())
     }
 
     private fun enqueueWrite(action: () -> Unit) {
@@ -584,6 +689,7 @@ class DeviceRepository(
                 params = params,
                 firmware = firmware,
                 archive = archive,
+                methodPacks = methodPackSummary(archive),
                 activeContext = runtime?.context ?: snapshot.activeContext,
                 inputMode = runtime?.inputMode ?: snapshot.inputMode,
                 lastError = null,
@@ -707,6 +813,7 @@ class DeviceRepository(
                     params = if (contextChanged) emptyMap() else snapshot.params,
                     firmware = if (contextChanged || event.changed.contains("profiles", true)) null else snapshot.firmware,
                     archive = if (contextChanged || event.changed.contains("archive", true)) null else snapshot.archive,
+                    methodPacks = if (contextChanged || event.changed.contains("archive", true)) emptyMap() else snapshot.methodPacks,
                     apexRuntime = if (event.context == ControllerContext.APEX) snapshot.apexRuntime else null,
                     status = if (contextChanged) "Controller context changed" else "Controller metadata changed",
                 ))

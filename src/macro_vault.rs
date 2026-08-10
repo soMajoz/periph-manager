@@ -271,6 +271,9 @@ fn parse_amc(raw: &str, fallback_name: &str) -> Vec<MacroDefinition> {
 #[cfg(test)]
 mod tests {
     use super::MacroVault;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use serde_json::Value;
     use std::fs;
 
     #[test]
@@ -283,5 +286,15 @@ mod tests {
         let archive = MacroVault::export_archive().expect("archive");
         assert!(!archive.pack_files.is_empty());
         assert!(MacroVault::list_packs().iter().any(|name| name == &format!("periph-method-test-{}", std::process::id())));
+    }
+
+    #[test]
+    fn android_and_desktop_share_the_same_vault_crypto_format() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../android/app/src/test/resources/vault_crypto_vector.json"
+        )).expect("shared vault fixture");
+        let plain = STANDARD.decode(fixture["plain_b64"].as_str().unwrap()).unwrap();
+        let encrypted = STANDARD.decode(fixture["encrypted_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(super::decrypt(&encrypted).expect("desktop decrypts Android vector"), plain);
     }
 }

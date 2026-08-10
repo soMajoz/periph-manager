@@ -60,6 +60,16 @@ object ControllerArchiveEditor {
         require(name in archive.presets) { "Preset was not found" }
         return archive.copy(presets = archive.presets - name)
     }
+
+    fun renamePreset(archive: ControllerArchive, currentName: String, requestedName: String): ControllerArchive {
+        val preset = archive.presets[currentName] ?: throw IllegalArgumentException("Preset was not found")
+        val newName = requestedName.trim()
+        require(newName.isNotEmpty()) { "Preset name cannot be empty" }
+        require(newName == currentName || newName !in archive.presets) { "Preset $newName already exists" }
+        return archive.copy(
+            presets = ((archive.presets - currentName) + (newName to preset.copy(name = newName))).toSortedMap(),
+        )
+    }
 }
 
 /** Strict v1/v2 codec for the archive stored by ESP32-S3. */

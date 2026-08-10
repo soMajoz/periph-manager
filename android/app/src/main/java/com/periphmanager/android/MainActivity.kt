@@ -7,6 +7,8 @@ import android.hardware.usb.UsbDevice
 import android.net.Uri
 import android.os.Bundle
 import android.content.pm.PackageManager
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.ViewGroup
 import android.widget.EditText
@@ -153,7 +155,17 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             DashboardView.Action.ImportArchive -> openFile(REQUEST_IMPORT_ARCHIVE, "application/octet-stream")
             DashboardView.Action.CreatePreset -> promptPresetName()
             is DashboardView.Action.ApplyPreset -> repository.applyPreset(action.name)
+            is DashboardView.Action.RenamePreset -> promptPresetRename(action.name)
             is DashboardView.Action.DeletePreset -> confirmPresetDelete(action.name)
+            DashboardView.Action.ImportMethodFiles -> openMethodFiles()
+            DashboardView.Action.ImportMethodFolder -> openMethodFolder()
+            is DashboardView.Action.ExportMethodPack -> repository.exportMethodPack(action.name) { bytes ->
+                runOnUiThread {
+                    if (bytes == null) toast("Unable to export method pack", true)
+                    else createDocument(bytes, "application/json", "${safeDocumentName(action.name)}.json")
+                }
+            }
+            is DashboardView.Action.DeleteMethodPack -> confirmMethodPackDelete(action.name)
         }
     }
 
@@ -305,6 +317,40 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             .show()
     }
 
+    private fun promptPresetRename(currentName: String) {
+        val input = EditText(this).apply {
+            setText(currentName)
+            selectAll()
+            inputType = InputType.TYPE_CLASS_TEXT
+            isSingleLine = true
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Rename preset")
+            .setView(input)
+            .setPositiveButton("RENAME") { _, _ ->
+                val newName = input.text.toString().trim()
+                if (newName.isEmpty()) toast("Preset name is required", true)
+                else repository.renamePreset(currentName, newName) { message ->
+                    runOnUiThread { toast(message, message != "Preset renamed on ESP32") }
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    private fun confirmMethodPackDelete(name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete method pack $name?")
+            .setMessage("The encrypted pack and all its methods will be removed from the ESP32 archive.")
+            .setPositiveButton("DELETE") { _, _ ->
+                repository.deleteMethodPack(name) { message ->
+                    runOnUiThread { toast(message, message != "Deleted $name from ESP32") }
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
     private fun nudge(key: String, amount: Double) {
         val current = dashboard.numericValue(key) ?: return
         val next = (current + amount).coerceIn(
@@ -363,6 +409,24 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         }, requestCode)
     }
 
+    private fun openMethodFiles() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }, REQUEST_IMPORT_METHOD_FILES)
+    }
+
+    private fun openMethodFolder() {
+        startActivityForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+            ),
+            REQUEST_IMPORT_METHOD_FOLDER,
+        )
+    }
+
     private fun createDocument(bytes: ByteArray, mime: String, name: String) {
         pendingDocumentBytes = bytes
         startActivityForResult(
@@ -378,22 +442,24 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
     @Deprecated("Deprecated in Android API Activity; retained for API 23 compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != RESULT_OK || data?.data == null) return
-        val uri = data.data ?: return
+        if (resultCode != RESULT_OK || data == null) return
+        val uri = data.data
         try {
             when (requestCode) {
                 REQUEST_IMPORT_FIRMWARE -> {
-                    val bytes = readUri(uri)
+                    val bytes = readUri(requireNotNull(uri) { "No firmware file was selected" })
                     ProfileFirmwareParser.parse(bytes)
                     pendingFirmware = bytes
                     toast("PMFW validated; tap UPLOAD to send it to ESP32")
                 }
-                REQUEST_IMPORT_ARCHIVE -> repository.uploadArchive(readUri(uri)) { message ->
+                REQUEST_IMPORT_ARCHIVE -> repository.uploadArchive(readUri(requireNotNull(uri) { "No archive file was selected" })) { message ->
                     runOnUiThread { toast(message, message != "Device archive uploaded") }
                 }
+                REQUEST_IMPORT_METHOD_FILES -> importMethodUris(selectedUris(data))
+                REQUEST_IMPORT_METHOD_FOLDER -> importMethodFolder(requireNotNull(uri) { "No method folder was selected" })
                 REQUEST_CREATE_DOCUMENT -> {
                     val bytes = pendingDocumentBytes ?: return
-                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    contentResolver.openOutputStream(requireNotNull(uri) { "No export location was selected" })?.use { it.write(bytes) }
                     pendingDocumentBytes = null
                     toast("Export saved")
                 }
@@ -410,6 +476,85 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         return bytes
     }
 
+    private fun selectedUris(data: Intent): List<Uri> {
+        val result = linkedSetOf<Uri>()
+        data.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) result += clip.getItemAt(index).uri
+        }
+        data.data?.let(result::add)
+        return result.toList()
+    }
+
+    private fun importMethodUris(uris: List<Uri>) {
+        try {
+            val files = uris.map { uri -> displayName(uri) to readUri(uri) }
+                .filter { (name, _) -> supportedMethodFile(name) }
+            require(files.isNotEmpty()) { "Select at least one .json or .amc file" }
+            require(files.size <= 128) { "A maximum of 128 method files can be imported at once" }
+            require(files.sumOf { it.second.size.toLong() } <= MAX_METHOD_IMPORT_BYTES) {
+                "Selected method files are too large"
+            }
+            repository.importMethodPacks(files) { message ->
+                runOnUiThread { toast(message, !message.startsWith("Imported ")) }
+            }
+        } catch (error: Exception) {
+            toast(error.message ?: "Unable to read method files", true)
+        }
+    }
+
+    private fun importMethodFolder(treeUri: Uri) {
+        try {
+            val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeId)
+            val files = mutableListOf<Pair<String, ByteArray>>()
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+            )
+            contentResolver.query(children, projection, null, null, null)?.use { cursor ->
+                val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(mimeColumn) == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    val name = cursor.getString(nameColumn)
+                    if (!supportedMethodFile(name)) continue
+                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(idColumn))
+                    files += name to readUri(childUri)
+                }
+            }
+            importMethodUrisFromBytes(files)
+        } catch (error: Exception) {
+            toast(error.message ?: "Unable to read method folder", true)
+        }
+    }
+
+    private fun importMethodUrisFromBytes(files: List<Pair<String, ByteArray>>) {
+        require(files.isNotEmpty()) { "No supported .json or .amc files found" }
+        require(files.size <= 128) { "A maximum of 128 method files can be imported at once" }
+        require(files.sumOf { it.second.size.toLong() } <= MAX_METHOD_IMPORT_BYTES) {
+            "Selected method files are too large"
+        }
+        repository.importMethodPacks(files) { message ->
+            runOnUiThread { toast(message, !message.startsWith("Imported ")) }
+        }
+    }
+
+    private fun displayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) return cursor.getString(0)
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "method.json"
+    }
+
+    private fun supportedMethodFile(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("json", "amc")
+
+    private fun safeDocumentName(name: String): String = name.map { char ->
+        if (char.isLetterOrDigit() || char == '-' || char == '_') char else '_'
+    }.joinToString("").ifEmpty { "method-pack" }
+
     private fun toast(message: String, error: Boolean = false) {
         Toast.makeText(this, message, if (error) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     }
@@ -421,5 +566,8 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         const val REQUEST_IMPORT_ARCHIVE = 101
         const val REQUEST_CREATE_DOCUMENT = 102
         const val REQUEST_BLE_PERMISSIONS = 103
+        const val REQUEST_IMPORT_METHOD_FILES = 104
+        const val REQUEST_IMPORT_METHOD_FOLDER = 105
+        const val MAX_METHOD_IMPORT_BYTES = 3_000_000L
     }
 }

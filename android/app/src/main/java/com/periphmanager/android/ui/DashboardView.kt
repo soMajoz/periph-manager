@@ -72,7 +72,12 @@ class DashboardView(context: Context) : View(context) {
         data object ImportArchive : Action
         data object CreatePreset : Action
         data class ApplyPreset(val name: String) : Action
+        data class RenamePreset(val name: String) : Action
         data class DeletePreset(val name: String) : Action
+        data object ImportMethodFiles : Action
+        data object ImportMethodFolder : Action
+        data class ExportMethodPack(val name: String) : Action
+        data class DeleteMethodPack(val name: String) : Action
     }
 
     var onAction: ((Action) -> Unit)? = null
@@ -93,7 +98,8 @@ class DashboardView(context: Context) : View(context) {
         val nextLayoutKey = "${page}:${profiles().size}:${activeProfileId()}:" +
             "${availability.sights.size}:${availability.muzzles.size}:" +
             "${availability.burst}:${availability.gas}:${availability.extendedMags}:" +
-            "${snapshot.archive?.presets?.size ?: 0}"
+            "${snapshot.archive?.presets?.size ?: 0}:" +
+            "${snapshot.methodPacks.size}:${snapshot.methodPacks.values.sumOf { it.size }}"
         if (nextLayoutKey != measuredLayoutKey) {
             measuredLayoutKey = nextLayoutKey
             requestLayout()
@@ -135,9 +141,10 @@ class DashboardView(context: Context) : View(context) {
         // profile/module cards still grow with the controller-owned package.
         val controlHeight = 1208f + profileCount * 45f + moduleRows * 35f
         val presetCardHeight = maxOf(190f, 128f + (snapshot.archive?.presets?.size ?: 0) * 94f)
+        val methodCardHeight = maxOf(190f, 128f + snapshot.methodPacks.size * 94f)
         val desiredDp = when (page) {
             Page.CONTROL -> controlHeight + 45f
-            Page.PRESETS -> 220f + presetCardHeight
+            Page.PRESETS -> 240f + presetCardHeight + methodCardHeight
             else -> 980f
         }
         val desiredHeight = dp(desiredDp).toInt()
@@ -520,29 +527,51 @@ class DashboardView(context: Context) : View(context) {
         val cardWidth = width - padding * 2f
         val y = dp(150f)
         val presets = snapshot.archive?.presets.orEmpty().toSortedMap()
-        val cardHeight = dp(maxOf(190f, 128f + presets.size * 94f))
-        card(canvas, padding, y, cardWidth, cardHeight)
+        val presetCardHeightDp = maxOf(190f, 128f + presets.size * 94f)
+        card(canvas, padding, y, cardWidth, dp(presetCardHeightDp))
         sectionTitle(canvas, "SAVED PRESETS", padding + dp(14f), y + dp(25f))
         text(canvas, "Stored in the controller archive; the phone keeps no copy", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
         button(canvas, RectF(padding + dp(14f), y + dp(66f), padding + cardWidth - dp(14f), y + dp(103f)), "SAVE CURRENT ON ESP32", Action.CreatePreset)
         if (presets.isEmpty()) {
             text(canvas, "No presets stored for this game", padding + dp(14f), y + dp(145f), 12f, MUTED, false)
-            return
+        } else {
+            presets.values.forEachIndexed { index, preset ->
+                val row = y + dp(118f + index * 94f)
+                text(canvas, preset.name, padding + dp(14f), row + dp(18f), 13f, TEXT, true)
+                text(
+                    canvas,
+                    "SENS ${preset.sensitivity}  ·  ADS ${preset.adsSensitivity}  ·  FOV ${preset.fov}  ·  ${preset.delayMs} ms",
+                    padding + dp(14f),
+                    row + dp(40f),
+                    10f,
+                    MUTED,
+                    false,
+                )
+                val actionWidth = (cardWidth - dp(36f)) / 3f
+                button(canvas, RectF(padding + dp(14f), row + dp(49f), padding + dp(14f) + actionWidth, row + dp(81f)), "APPLY", Action.ApplyPreset(preset.name))
+                button(canvas, RectF(padding + dp(18f) + actionWidth, row + dp(49f), padding + dp(18f) + actionWidth * 2f, row + dp(81f)), "RENAME", Action.RenamePreset(preset.name))
+                button(canvas, RectF(padding + dp(22f) + actionWidth * 2f, row + dp(49f), padding + cardWidth - dp(14f), row + dp(81f)), "DELETE", Action.DeletePreset(preset.name))
+            }
         }
-        presets.values.forEachIndexed { index, preset ->
-            val row = y + dp(118f + index * 94f)
-            text(canvas, preset.name, padding + dp(14f), row + dp(18f), 13f, TEXT, true)
-            text(
-                canvas,
-                "SENS ${preset.sensitivity}  ·  ADS ${preset.adsSensitivity}  ·  FOV ${preset.fov}  ·  ${preset.delayMs} ms",
-                padding + dp(14f),
-                row + dp(40f),
-                10f,
-                MUTED,
-                false,
-            )
-            button(canvas, RectF(padding + dp(14f), row + dp(49f), padding + cardWidth * 0.62f, row + dp(81f)), "APPLY", Action.ApplyPreset(preset.name))
-            button(canvas, RectF(padding + cardWidth * 0.65f, row + dp(49f), padding + cardWidth - dp(14f), row + dp(81f)), "DELETE", Action.DeletePreset(preset.name))
+
+        val methodY = y + dp(presetCardHeightDp + 10f)
+        val packs = snapshot.methodPacks.toSortedMap()
+        val methodCardHeightDp = maxOf(190f, 128f + packs.size * 94f)
+        card(canvas, padding, methodY, cardWidth, dp(methodCardHeightDp))
+        sectionTitle(canvas, "METHOD PACKS", padding + dp(14f), methodY + dp(25f))
+        text(canvas, "Desktop-compatible encrypted vault stored on ESP32", padding + dp(14f), methodY + dp(50f), 11f, MUTED, false)
+        button(canvas, RectF(padding + dp(14f), methodY + dp(66f), padding + cardWidth / 2f - dp(6f), methodY + dp(103f)), "IMPORT FILES", Action.ImportMethodFiles)
+        button(canvas, RectF(padding + cardWidth / 2f + dp(6f), methodY + dp(66f), padding + cardWidth - dp(14f), methodY + dp(103f)), "IMPORT FOLDER", Action.ImportMethodFolder)
+        if (packs.isEmpty()) {
+            text(canvas, "No method packs stored for this game", padding + dp(14f), methodY + dp(145f), 12f, MUTED, false)
+        } else {
+            packs.entries.forEachIndexed { index, (packName, methods) ->
+                val row = methodY + dp(118f + index * 94f)
+                text(canvas, packName, padding + dp(14f), row + dp(18f), 13f, TEXT, true)
+                text(canvas, methods.joinToString(", ").take(68), padding + dp(14f), row + dp(40f), 10f, MUTED, false)
+                button(canvas, RectF(padding + dp(14f), row + dp(49f), padding + cardWidth * 0.62f, row + dp(81f)), "EXPORT JSON", Action.ExportMethodPack(packName))
+                button(canvas, RectF(padding + cardWidth * 0.65f, row + dp(49f), padding + cardWidth - dp(14f), row + dp(81f)), "DELETE", Action.DeleteMethodPack(packName))
+            }
         }
     }
 
