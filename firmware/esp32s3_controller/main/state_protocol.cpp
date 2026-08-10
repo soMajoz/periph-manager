@@ -5,6 +5,7 @@
 #include "state_protocol.hpp"
 #include "profile_runtime.hpp"
 #include "apex_runtime.hpp"
+#include "protocol_transaction_owner.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -101,14 +102,14 @@ enum class UploadState : uint8_t { Idle, Receiving };
 nvs_handle_t preferences = 0;
 bool storage_ready = false;
 UploadState upload_state = UploadState::Idle;
-StateProtocolRoute upload_owner = StateProtocolRoute::Rp2040;
+pm_transaction_owner_t upload_owner = PM_TRANSACTION_OWNER_INIT;
 FILE *upload_file = nullptr;
 char upload_slot = 'a';
 uint32_t upload_expected_length = 0;
 uint32_t upload_expected_crc = 0;
 uint32_t upload_received = 0;
 UploadState firmware_upload_state = UploadState::Idle;
-StateProtocolRoute firmware_upload_owner = StateProtocolRoute::Rp2040;
+pm_transaction_owner_t firmware_upload_owner = PM_TRANSACTION_OWNER_INIT;
 FILE *firmware_upload_file = nullptr;
 char firmware_upload_slot = 'a';
 uint32_t firmware_upload_expected_length = 0;
@@ -121,6 +122,9 @@ std::atomic<uint32_t> route_generations[STATE_PROTOCOL_ROUTE_COUNT] = {};
 std::atomic<bool> route_stream_active[STATE_PROTOCOL_ROUTE_COUNT] = {};
 StateProtocolRoute command_route = StateProtocolRoute::DirectUart;
 uint32_t command_generation = 0;
+
+static_assert(STATE_PROTOCOL_ROUTE_COUNT == PM_TRANSACTION_ROUTE_COUNT,
+              "transaction owner route count must match state protocol routes");
 
 struct EventRecord {
     uint32_t sequence = 0;
@@ -269,6 +273,10 @@ void protocol_print(const char *format, ...)
 size_t route_index(StateProtocolRoute route) {
     const size_t index = static_cast<size_t>(route);
     return index < STATE_PROTOCOL_ROUTE_COUNT ? index : 0u;
+}
+
+uint8_t route_id(StateProtocolRoute route) {
+    return static_cast<uint8_t>(route);
 }
 
 void encode_event_field(const char *value, char *output, size_t output_size)
@@ -1043,7 +1051,7 @@ void reset_upload(bool remove_file)
         remove(path_for_slot(upload_slot));
     }
     upload_state = UploadState::Idle;
-    upload_owner = StateProtocolRoute::Rp2040;
+    pm_transaction_owner_reset(&upload_owner);
     upload_expected_length = 0;
     upload_expected_crc = 0;
     upload_received = 0;
@@ -1059,7 +1067,7 @@ void reset_firmware_upload(bool remove_file)
         remove(firmware_path_for_slot(firmware_upload_slot));
     }
     firmware_upload_state = UploadState::Idle;
-    firmware_upload_owner = StateProtocolRoute::Rp2040;
+    pm_transaction_owner_reset(&firmware_upload_owner);
     firmware_upload_expected_length = 0;
     firmware_upload_expected_crc = 0;
     firmware_upload_received = 0;
@@ -1117,7 +1125,7 @@ void start_upload(char *payload)
     // final E response reached the host. The next save is authoritative and
     // replaces that incomplete transaction instead of getting stuck forever.
     if (upload_state != UploadState::Idle) {
-        if (upload_owner != current_route) {
+        if (!pm_transaction_owned_by(&upload_owner, route_id(current_route))) {
             send_error("BUSY", "archive upload belongs to another route");
             return;
         }
@@ -1145,10 +1153,16 @@ void start_upload(char *payload)
         send_error("WRITE", "cannot open inactive slot");
         return;
     }
+    if (!pm_transaction_try_acquire(&upload_owner, route_id(current_route))) {
+        fclose(upload_file);
+        upload_file = nullptr;
+        remove(path_for_slot(upload_slot));
+        send_error("BUSY", "archive upload belongs to another route");
+        return;
+    }
     upload_expected_length = length;
     upload_expected_crc = crc;
     upload_received = 0;
-    upload_owner = current_route;
     upload_state = UploadState::Receiving;
     protocol_print("PM1 READY %c\n", upload_slot);
 }
@@ -1156,7 +1170,7 @@ void start_upload(char *payload)
 void append_upload(char *payload)
 {
     if (upload_state != UploadState::Receiving || upload_file == nullptr ||
-        upload_owner != current_route) {
+        !pm_transaction_owned_by(&upload_owner, route_id(current_route))) {
         send_error("STATE", "no upload active");
         return;
     }
@@ -1187,7 +1201,8 @@ void append_upload(char *payload)
 
 void finalize_upload()
 {
-    if (upload_state != UploadState::Receiving || upload_owner != current_route) {
+    if (upload_state != UploadState::Receiving ||
+        !pm_transaction_owned_by(&upload_owner, route_id(current_route))) {
         send_error("STATE", "no upload active");
         return;
     }
@@ -1376,7 +1391,7 @@ void start_firmware_upload(char *payload)
         return;
     }
     if (firmware_upload_state != UploadState::Idle) {
-        if (firmware_upload_owner != current_route) {
+        if (!pm_transaction_owned_by(&firmware_upload_owner, route_id(current_route))) {
             send_error("BUSY", "profile upload belongs to another route");
             return;
         }
@@ -1406,10 +1421,16 @@ void start_firmware_upload(char *payload)
         send_error("WRITE", "cannot open inactive profile firmware slot");
         return;
     }
+    if (!pm_transaction_try_acquire(&firmware_upload_owner, route_id(current_route))) {
+        fclose(firmware_upload_file);
+        firmware_upload_file = nullptr;
+        remove(firmware_path_for_slot(firmware_upload_slot));
+        send_error("BUSY", "profile upload belongs to another route");
+        return;
+    }
     firmware_upload_expected_length = length;
     firmware_upload_expected_crc = crc;
     firmware_upload_received = 0;
-    firmware_upload_owner = current_route;
     firmware_upload_state = UploadState::Receiving;
     protocol_print("PM1 FW_READY %c\n", firmware_upload_slot);
 }
@@ -1417,7 +1438,7 @@ void start_firmware_upload(char *payload)
 void append_firmware_upload(char *payload)
 {
     if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr ||
-        firmware_upload_owner != current_route) {
+        !pm_transaction_owned_by(&firmware_upload_owner, route_id(current_route))) {
         send_error("STATE", "no profile firmware upload active");
         return;
     }
@@ -1446,7 +1467,7 @@ void append_firmware_upload(char *payload)
 void finalize_firmware_upload()
 {
     if (firmware_upload_state != UploadState::Receiving || firmware_upload_file == nullptr ||
-        firmware_upload_owner != current_route) {
+        !pm_transaction_owned_by(&firmware_upload_owner, route_id(current_route))) {
         send_error("STATE", "no profile firmware upload active");
         return;
     }
@@ -2190,8 +2211,12 @@ void state_protocol_reset_route(StateProtocolRoute route)
     bind_captures[route_slot] = {};
     pending_bind_events[route_slot] = {};
     portEXIT_CRITICAL(&event_mux);
-    if (upload_state != UploadState::Idle && upload_owner == route) reset_upload(true);
-    if (firmware_upload_state != UploadState::Idle && firmware_upload_owner == route) {
+    if (upload_state != UploadState::Idle &&
+        pm_transaction_owned_by(&upload_owner, route_id(route))) {
+        reset_upload(true);
+    }
+    if (firmware_upload_state != UploadState::Idle &&
+        pm_transaction_owned_by(&firmware_upload_owner, route_id(route))) {
         reset_firmware_upload(true);
     }
 }

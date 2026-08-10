@@ -9,6 +9,7 @@ idf_component_register(
          "${COMMON_DIR}/hid_keyboard_bindings.c"
          "${COMMON_DIR}/hid_lifecycle_state.c"
          "${COMMON_DIR}/usb_startup_recovery_state.c"
+         "${COMMON_DIR}/protocol_transaction_owner.c"
     INCLUDE_DIRS "." "${COMMON_DIR}"
     PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer
 )

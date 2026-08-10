@@ -55,6 +55,7 @@ using ProtocolOutputCallback = void (*)(const uint8_t *bytes, size_t length);
 enum class StateProtocolRoute : uint8_t {
     Rp2040,
     DirectUart,
+    Ble,
     Count,
 };
 

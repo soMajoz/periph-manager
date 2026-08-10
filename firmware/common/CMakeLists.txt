@@ -186,3 +186,18 @@ else()
 endif()
 
 add_test(NAME ble_stream_core COMMAND test_ble_stream_core)
+
+add_executable(test_protocol_transaction_owner
+    protocol_transaction_owner.c
+    tests/test_protocol_transaction_owner.c
+)
+
+target_include_directories(test_protocol_transaction_owner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_protocol_transaction_owner PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_protocol_transaction_owner PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_protocol_transaction_owner PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME protocol_transaction_owner COMMAND test_protocol_transaction_owner)
