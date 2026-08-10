@@ -67,6 +67,8 @@ struct ApexState {
     uint8_t jitter_cadence_index = 0;
     int16_t jitter_amplitude = 3;
     int64_t next_jitter_us = 0;
+    uint32_t physical_mouse_generation = 0;
+    uint32_t jitter_scheduler_seen_generation = 0;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
     uint8_t armor_step = 0;
@@ -145,6 +147,48 @@ const char *mouse_button_label(uint8_t button)
 }
 
 void mark_changed() { state.changed = true; }
+
+bool jitter_gate_active()
+{
+    return state.jitter_enabled && state.jitter_active &&
+           state.lmb && state.rmb && !state.armor_active &&
+           state.keyboard_action != ACTION_ARMOR_TAB;
+}
+
+void reset_jitter_schedule()
+{
+    state.jitter_engaged = false;
+    state.jitter_step = 0;
+    state.next_jitter_us = 0;
+}
+
+bool take_due_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
+{
+    if (x == nullptr || y == nullptr || !state.jitter_engaged ||
+        !jitter_gate_active() || now_us < state.next_jitter_us) {
+        return false;
+    }
+    if (state.jitter_step == 0) {
+        *y = static_cast<int16_t>(1u + state.jitter_cadence_index % 3u);
+        state.jitter_step = 1;
+        state.next_jitter_us = now_us + JITTER_MIN_DELAY_US;
+    } else if (state.jitter_step == 1) {
+        state.jitter_amplitude = static_cast<int16_t>(3u +
+            state.jitter_cadence_index % 3u);
+        *x = static_cast<int16_t>(-state.jitter_amplitude);
+        *y = state.jitter_amplitude;
+        state.jitter_step = 2;
+        state.next_jitter_us = now_us + JITTER_MIN_DELAY_US;
+    } else {
+        *x = state.jitter_amplitude;
+        *y = static_cast<int16_t>(-state.jitter_amplitude);
+        state.jitter_step = 1;
+        ++state.jitter_cadence_index;
+        state.next_jitter_us = now_us +
+            static_cast<int64_t>(1u + state.jitter_cadence_index % 4u) * 1000;
+    }
+    return true;
+}
 
 uint8_t phase_for_action(KeyboardAction action)
 {
@@ -479,6 +523,7 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
     int16_t jitter_x = 0;
     int16_t jitter_y = 0;
     if (now_us >= 0) state.last_now_us = now_us;
+    ++state.physical_mouse_generation;
     if (dx != 0 || dy != 0) {
         state.last_nonzero_mouse_us = state.last_now_us;
         cancel_armor(state.last_now_us);
@@ -489,40 +534,15 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
     const uint8_t released = state.previous_buttons & static_cast<uint8_t>(~buttons);
     state.lmb = (buttons & 1u) != 0;
     state.rmb = (buttons & 2u) != 0;
-    const bool jitter_gate = state.jitter_enabled && state.jitter_active &&
-                             state.lmb && state.rmb && !state.armor_active &&
-                             state.keyboard_action != ACTION_ARMOR_TAB;
-    if (!jitter_gate) {
-        state.jitter_engaged = false;
-        state.jitter_step = 0;
-        state.next_jitter_us = 0;
+    if (!jitter_gate_active()) {
+        reset_jitter_schedule();
     } else {
         if (!state.jitter_engaged) {
             state.jitter_engaged = true;
             state.jitter_step = 0;
             state.next_jitter_us = state.last_now_us;
         }
-        if (state.last_now_us >= state.next_jitter_us) {
-            if (state.jitter_step == 0) {
-                jitter_y = static_cast<int16_t>(1u + state.jitter_cadence_index % 3u);
-                state.jitter_step = 1;
-                state.next_jitter_us = state.last_now_us + JITTER_MIN_DELAY_US;
-            } else if (state.jitter_step == 1) {
-                state.jitter_amplitude = static_cast<int16_t>(3u +
-                    state.jitter_cadence_index % 3u);
-                jitter_x = static_cast<int16_t>(-state.jitter_amplitude);
-                jitter_y = state.jitter_amplitude;
-                state.jitter_step = 2;
-                state.next_jitter_us = state.last_now_us + JITTER_MIN_DELAY_US;
-            } else {
-                jitter_x = state.jitter_amplitude;
-                jitter_y = static_cast<int16_t>(-state.jitter_amplitude);
-                state.jitter_step = 1;
-                ++state.jitter_cadence_index;
-                state.next_jitter_us = state.last_now_us +
-                    static_cast<int64_t>(1u + state.jitter_cadence_index % 4u) * 1000;
-            }
-        }
+        (void)take_due_jitter_delta(state.last_now_us, &jitter_x, &jitter_y);
     }
     for (uint8_t button = 0; button < 8; ++button) {
         const uint8_t mask = static_cast<uint8_t>(1u << button);
@@ -574,8 +594,7 @@ void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed, int64_t no
             if (pressed && state.jitter_enabled) {
                 state.jitter_active = !state.jitter_active;
                 if (!state.jitter_active) {
-                    state.jitter_engaged = false;
-                    state.jitter_step = 0;
+                    reset_jitter_schedule();
                 }
                 mark_changed();
             }
@@ -647,6 +666,7 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
                                               ApexMouseOutput *output)
 {
     if (output == nullptr || now_us < 0) return false;
+    state.last_now_us = now_us;
     output->x = 0;
     output->y = 0;
     output->generated_buttons = state.generated_mouse_buttons;
@@ -655,33 +675,48 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
         output->generated_buttons = 0;
         return true;
     }
-    if (!state.armor_active || now_us < state.next_armor_us) return false;
+    if (state.armor_active) {
+        if (now_us < state.next_armor_us) return false;
+        const uint8_t step = state.armor_step;
+        if (step % 3u == 0) {
+            const size_t move_index = step / 3u;
+            output->x = scale_armor_delta(ARMOR_MOVE_X[move_index]);
+            output->y = scale_armor_delta(ARMOR_MOVE_Y[move_index]);
+        } else if (step % 3u == 1) {
+            state.generated_mouse_buttons = MOUSE_LEFT;
+        } else {
+            state.generated_mouse_buttons = 0;
+        }
+        output->generated_buttons = state.generated_mouse_buttons;
 
-    const uint8_t step = state.armor_step;
-    if (step % 3u == 0) {
-        const size_t move_index = step / 3u;
-        output->x = scale_armor_delta(ARMOR_MOVE_X[move_index]);
-        output->y = scale_armor_delta(ARMOR_MOVE_Y[move_index]);
-    } else if (step % 3u == 1) {
-        state.generated_mouse_buttons = MOUSE_LEFT;
-    } else {
-        state.generated_mouse_buttons = 0;
+        ++state.armor_step;
+        if (state.armor_step >= 12) {
+            state.armor_active = false;
+            state.next_armor_us = 0;
+            request_one_shot(ACTION_ARMOR_TAB, now_us);
+            mark_changed();
+        } else {
+            state.next_armor_us = now_us +
+                ARMOR_GAP_US[state.armor_cadence_index %
+                             (sizeof(ARMOR_GAP_US) / sizeof(ARMOR_GAP_US[0]))];
+            ++state.armor_cadence_index;
+        }
+        return true;
     }
-    output->generated_buttons = state.generated_mouse_buttons;
-
-    ++state.armor_step;
-    if (state.armor_step >= 12) {
-        state.armor_active = false;
-        state.next_armor_us = 0;
-        request_one_shot(ACTION_ARMOR_TAB, now_us);
-        mark_changed();
-    } else {
-        state.next_armor_us = now_us +
-            ARMOR_GAP_US[state.armor_cadence_index %
-                         (sizeof(ARMOR_GAP_US) / sizeof(ARMOR_GAP_US[0]))];
-        ++state.armor_cadence_index;
+    if (!jitter_gate_active()) {
+        state.jitter_scheduler_seen_generation = state.physical_mouse_generation;
+        reset_jitter_schedule();
+        return false;
     }
-    return true;
+    if (!state.jitter_engaged) return false;
+    if (state.jitter_scheduler_seen_generation != state.physical_mouse_generation) {
+        // The physical report path already had first chance to carry a due
+        // delta. Skip this scheduler pass so a 1000 Hz mouse never receives a
+        // competing jitter stream; fallback starts only on a quiet pass.
+        state.jitter_scheduler_seen_generation = state.physical_mouse_generation;
+        return false;
+    }
+    return take_due_jitter_delta(now_us, &output->x, &output->y);
 }
 
 uint8_t apex_runtime_generated_mouse_buttons()
@@ -700,8 +735,7 @@ void apex_runtime_cancel_generated_output(int64_t now_us)
         !report_is_neutral()) {
         cancel_current_action(state.last_now_us, false);
     }
-    state.jitter_engaged = false;
-    state.jitter_step = 0;
+    reset_jitter_schedule();
 }
 
 bool apex_runtime_take_keyboard_report(uint8_t report[8])

@@ -230,6 +230,20 @@ void test_jitter_merges_bounded_outward_return_deltas()
     expect_no_mouse_report(2000);
 }
 
+void test_jitter_scheduler_continues_when_stationary_mouse_stops_reporting()
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(7, "1"));
+
+    // Corsair Sabre Pro reports the LMB+RMB edge, then can NAK while the
+    // sensor is stationary. The first jitter delta rides that physical
+    // report; later deltas must still follow wall-clock deadlines.
+    physical_mouse(3, 0, 0, 0, 0, 0, 1);
+    expect_no_mouse_report(1999);
+    expect_mouse_report(2000, -3, 3, 0);
+    expect_mouse_report(3000, 3, -3, 0);
+}
+
 void test_1000_physical_reports_never_create_1001_jitter_reports()
 {
     reset_runtime_for_test();
@@ -353,6 +367,7 @@ int main()
     test_context_reset_releases_generated_keys();
     test_jitter_requires_master_toggle_lmb_and_rmb();
     test_jitter_merges_bounded_outward_return_deltas();
+    test_jitter_scheduler_continues_when_stationary_mouse_stops_reporting();
     test_1000_physical_reports_never_create_1001_jitter_reports();
     test_armor_requires_real_elapsed_idle_window();
     test_armor_1080p_emits_four_moves_clicks_and_tab();
