@@ -234,12 +234,18 @@ void test_1000_physical_reports_never_create_1001_jitter_reports()
 {
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
-    for (int64_t index = 0; index < 1000; ++index) {
+    ApexRuntimeSnapshot snapshot = {};
+    assert(apex_runtime_take_runtime_change(&snapshot));
+
+    physical_mouse(3, 1, -1, 0, 0, 0, 1);
+    assert(apex_runtime_take_runtime_change(&snapshot));
+    for (int64_t index = 1; index < 1000; ++index) {
         int16_t overlay_x = 0;
         int16_t overlay_y = 0;
         apex_runtime_on_mouse_report(3, 1, -1, 0, index * 1000,
                                      &overlay_x, &overlay_y);
         expect_no_mouse_report(index * 1000);
+        assert(!apex_runtime_has_runtime_change());
     }
 }
 

@@ -98,6 +98,35 @@ class Pm1BleContractTest {
     }
 
     @Test
+    fun repositoryPreservesCompleteControllerOwnedApexParameters() {
+        val apexParams = linkedMapOf(
+            "c1.f06" to "1", "c1.f07" to "0", "c1.f08" to "1",
+            "c1.f09" to "1", "c1.f10" to "1", "c1.f11" to "1",
+            "c1.f12" to "Mouse 4", "c1.f13" to "Mouse 5",
+            "c1.f14" to "Caps Lock", "c1.f15" to "Scroll Lock",
+            "c1.f16" to "Left Shift", "c1.f17" to "E",
+            "c1.f18" to "Space", "c1.f19" to "W",
+            "c1.f20" to "Wheel Up", "c1.f21" to "20",
+            "c1.f22" to "1920x1080",
+        )
+        Pm1MemoryRig(initialParams = apexParams).use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                val synchronized = snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+                assertEquals(17, synchronized.params.size)
+                assertEquals("Mouse 4", synchronized.params["c1.f12"])
+                assertEquals("Caps Lock", synchronized.params["c1.f14"])
+                assertEquals("Wheel Up", synchronized.params["c1.f20"])
+                assertEquals("1920x1080", synchronized.params["c1.f22"])
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
+    @Test
     fun repositoryWaitsForConfirmationAndSuppressesIntermediateContextUi() {
         Pm1MemoryRig(autoContextEvents = false).use { rig ->
             val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
@@ -287,12 +316,21 @@ class Pm1BleContractTest {
 private class Pm1MemoryRig(
     autoContextEvents: Boolean = true,
     archiveBytes: ByteArray? = null,
+    initialParams: Map<String, String> = linkedMapOf(
+        "sensitivity" to "1.0",
+        "macro_enabled" to "0",
+    ),
 ) : Closeable {
     private val clientInbound = BleStreamBuffer()
     private val controllerInbound = BleStreamBuffer()
     private val clientDuplex = MemoryDuplex("BLE", clientInbound, controllerInbound)
     private val controllerDuplex = MemoryDuplex("fixture", controllerInbound, clientInbound)
-    val controller = DeterministicPm1Controller(controllerDuplex, autoContextEvents, archiveBytes)
+    val controller = DeterministicPm1Controller(
+        controllerDuplex,
+        autoContextEvents,
+        archiveBytes,
+        initialParams,
+    )
     val client = Pm1Client(clientDuplex)
 
     init {
@@ -331,6 +369,7 @@ private class DeterministicPm1Controller(
     private val port: Pm1Duplex,
     private val autoContextEvents: Boolean,
     archiveBytes: ByteArray?,
+    initialParams: Map<String, String>,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val commands = CopyOnWriteArrayList<String>()
@@ -344,7 +383,7 @@ private class DeterministicPm1Controller(
     private var uploadExpectedLength = 0
     private var uploadExpectedCrc = 0L
     private var archiveUpload = ByteArrayOutputStream()
-    private val params = linkedMapOf("sensitivity" to "1.0", "macro_enabled" to "0")
+    private val params = LinkedHashMap(initialParams)
 
     @Volatile var subscribeCount: Int = 0
         private set

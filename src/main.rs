@@ -2884,41 +2884,13 @@ impl TelebotDashboard {
                 _ => None,
             }
         }
-        let mut changed = false;
-        if let Some(field_id) = key.strip_prefix("c1.f").and_then(|value| value.parse::<u16>().ok()) {
-            match field_id {
-                6 => if let Some(v) = flag(value) { self.apex_settings.e_action_enabled = v; changed = true; },
-                7 => if let Some(v) = flag(value) { self.apex_settings.jitter_enabled = v; changed = true; },
-                8 => if let Some(v) = flag(value) { self.apex_settings.armor_enabled = v; changed = true; },
-                9 => if let Some(v) = flag(value) { self.apex_settings.sequence_enabled = v; changed = true; },
-                10 => if let Some(v) = flag(value) { self.apex_settings.superglide_enabled = v; changed = true; },
-                11 => if let Some(v) = flag(value) { self.apex_settings.quick_rope_enabled = v; changed = true; },
-                12 => { self.apex_settings.x1_bind = app_state::normalize_bind(value); changed = true; },
-                13 => { self.apex_settings.x2_bind = app_state::normalize_bind(value); changed = true; },
-                14 => { self.apex_settings.caps_bind = app_state::normalize_bind(value); changed = true; },
-                15 => { self.apex_settings.scroll_bind = app_state::normalize_bind(value); changed = true; },
-                16 => { self.apex_settings.shift_bind = app_state::normalize_bind(value); changed = true; },
-                17 => { self.apex_settings.e_bind = app_state::normalize_bind(value); changed = true; },
-                18 => { self.apex_settings.space_bind = app_state::normalize_bind(value); changed = true; },
-                19 => { self.apex_settings.w_bind = app_state::normalize_bind(value); changed = true; },
-                20 => { self.apex_settings.wheel_up_bind = app_state::normalize_bind(value); changed = true; },
-                21 => if let Ok(v) = value.parse::<u32>() { self.apex_settings.armor_idle_ms = v; changed = true; },
-                22 => {
-                    self.apex_settings.resolution = match value {
-                        "2560x1440" => ApexResolution::R2560x1440,
-                        "1920x1080" => ApexResolution::R1920x1080,
-                        _ => self.apex_settings.resolution,
-                    };
-                    changed = matches!(value, "1920x1080" | "2560x1440");
-                }
-                _ => {}
-            }
-            if changed {
-                self.apex_settings.sanitize();
-            self.profile_status = "Apex parameter synchronized.".to_string();
+        if key.starts_with("c1.f") {
+            if self.apex_settings.apply_neutral_parameter(key, value) {
+                self.profile_status = "Apex parameter synchronized.".to_string();
             }
             return;
         }
+        let mut changed = false;
         match key {
             "sensitivity" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.sensitivity = v; changed = true; }),
             "ads_sensitivity" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.ads_sensitivity = v; changed = true; }),

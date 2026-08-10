@@ -18,20 +18,14 @@ fn apex_runtime_event_is_controller_owned() {
 }
 
 #[test]
-fn physical_hid_marks_runtime_only_for_visible_state_edges() {
+fn rust_physical_hid_marks_runtime_only_for_visible_state_edges() {
     let bridge = std::fs::read_to_string(
         "firmware/esp32s3_controller/main/main.cpp",
     )
     .unwrap();
-    let apex = std::fs::read_to_string(
-        "firmware/esp32s3_controller/main/apex_runtime.cpp",
-    )
-    .unwrap();
-
     assert!(bridge.contains("rust_runtime_visible_state_changed(before, after)"));
     assert!(bridge.contains("apex_runtime_has_runtime_change()"));
     assert!(!bridge.contains(
         "profile_runtime_on_keyboard_binding(label, pressed);\n    }\n    if (pressed)"
     ));
-    assert!(apex.contains("Coordinates and stationary-report accounting belong to the 1000 Hz HID"));
 }

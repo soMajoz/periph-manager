@@ -382,13 +382,26 @@ class DashboardView(context: Context) : View(context) {
     }
 
     private fun activeCheckboxRow(canvas: Canvas, x: Float, y: Float, label: String, key: String) {
-        checkbox(canvas, x + dp(14f), y + dp(9f), boolParam(key), Action.ToggleParam(key))
+        val controllerValuePresent = key in snapshot.params
+        checkbox(
+            canvas,
+            x + dp(14f),
+            y + dp(9f),
+            controllerValuePresent && boolParam(key),
+            if (controllerValuePresent) Action.ToggleParam(key) else null,
+        )
         text(canvas, label, x + dp(40f), y + dp(21f), 12f, TEXT, false)
     }
 
     private fun bindingButton(canvas: Canvas, x: Float, y: Float, width: Float, key: String, title: String) {
-        val value = snapshot.params[key] ?: "Unbound"
-        button(canvas, RectF(x, y + dp(3f), x + width, y + dp(31f)), value, Action.SetParam(key, title, value), false)
+        val value = snapshot.params[key]
+        button(
+            canvas,
+            RectF(x, y + dp(3f), x + width, y + dp(31f)),
+            value ?: "—",
+            value?.let { Action.SetParam(key, title, it) },
+            false,
+        )
     }
 
     private fun deviceStateCard(canvas: Canvas, x: Float, y: Float, width: Float) {
@@ -427,10 +440,16 @@ class DashboardView(context: Context) : View(context) {
         sectionTitle(canvas, "APEX ACTIONS", padding + dp(14f), y + dp(25f))
         text(canvas, "Controller-owned action switches and physical bindings", padding + dp(14f), y + dp(47f), 10f, MUTED, false)
         var row = y + dp(58f)
-        val resolution = snapshot.params["c1.f22"] ?: "1920x1080"
+        val resolution = snapshot.params["c1.f22"]
         text(canvas, "Resolution", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
-        button(canvas, RectF(padding + cardWidth - dp(190f), row + dp(4f), padding + cardWidth - dp(12f), row + dp(34f)), resolution,
-            Action.ChooseParam("c1.f22", "Resolution", resolution, listOf("1920x1080", "2560x1440")))
+        button(
+            canvas,
+            RectF(padding + cardWidth - dp(190f), row + dp(4f), padding + cardWidth - dp(12f), row + dp(34f)),
+            resolution ?: "—",
+            resolution?.let {
+                Action.ChooseParam("c1.f22", "Resolution", it, listOf("1920x1080", "2560x1440"))
+            },
+        )
         row += dp(38f)
         for ((key, label) in listOf(
             "c1.f06" to "E action",
@@ -636,12 +655,13 @@ class DashboardView(context: Context) : View(context) {
             key == "humanizer_strength" || key == "hipfire_mult" ||
             key == "stp_crouch" || key == "stp_stand" || key == "c1.f21"
         ) {
-            val displayValue = displayParam(key)
+            val controllerValue = snapshot.params[key]
+            val displayValue = controllerValue?.let { displayParam(key) } ?: "—"
             button(
                 canvas,
                 RectF(x + width - dp(190f), top + dp(4f), x + width - dp(12f), top + dp(34f)),
                 displayValue,
-                Action.SetParam(key, label, displayValue),
+                controllerValue?.let { Action.SetParam(key, label, displayValue) },
                 false,
             )
             return
@@ -813,7 +833,7 @@ class DashboardView(context: Context) : View(context) {
         if (action != null) hitTargets += bounds to action
     }
 
-    private fun checkbox(canvas: Canvas, x: Float, y: Float, checked: Boolean, action: Action) {
+    private fun checkbox(canvas: Canvas, x: Float, y: Float, checked: Boolean, action: Action?) {
         val bounds = RectF(x, y, x + dp(16f), y + dp(16f))
         paint.color = if (checked) SELECTED else SURFACE_RAISED
         canvas.drawRoundRect(bounds, dp(5f), dp(5f), paint)
@@ -829,7 +849,9 @@ class DashboardView(context: Context) : View(context) {
             paint.strokeCap = Paint.Cap.BUTT
         }
         paint.style = Paint.Style.FILL
-        hitTargets += RectF(x - dp(5f), y - dp(5f), x + dp(21f), y + dp(21f)) to action
+        if (action != null) {
+            hitTargets += RectF(x - dp(5f), y - dp(5f), x + dp(21f), y + dp(21f)) to action
+        }
     }
 
     private fun statusPill(canvas: Canvas, x: Float, y: Float, label: String, active: Boolean) {

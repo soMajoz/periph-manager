@@ -19,6 +19,46 @@ fn apex_defaults_do_not_construct_a_rust_profile_or_tremor() {
 }
 
 #[test]
+fn complete_neutral_snapshot_populates_every_apex_bind() {
+    let mut settings = ApexSettings::default();
+    let bindings = [
+        ("c1.f12", "Mouse 6"),
+        ("c1.f13", "Mouse 7"),
+        ("c1.f14", "Num Lock"),
+        ("c1.f15", "Pause"),
+        ("c1.f16", "Right Shift"),
+        ("c1.f17", "F"),
+        ("c1.f18", "Left Alt"),
+        ("c1.f19", "S"),
+        ("c1.f20", "Wheel Down"),
+    ];
+    for (key, value) in bindings {
+        assert!(settings.apply_neutral_parameter(key, value));
+    }
+    assert_eq!(settings.x1_bind, "Mouse 6");
+    assert_eq!(settings.x2_bind, "Mouse 7");
+    assert_eq!(settings.caps_bind, "Num Lock");
+    assert_eq!(settings.scroll_bind, "Pause");
+    assert_eq!(settings.shift_bind, "Right Shift");
+    assert_eq!(settings.e_bind, "F");
+    assert_eq!(settings.space_bind, "Left Alt");
+    assert_eq!(settings.w_bind, "S");
+    assert_eq!(settings.wheel_up_bind, "Wheel Down");
+    assert!(!settings.apply_neutral_parameter("c0.f12", "ignored"));
+}
+
+#[test]
+fn neutral_apex_parameter_validation_rejects_invalid_controller_values() {
+    let mut settings = ApexSettings::default();
+    assert!(!settings.apply_neutral_parameter("c1.f06", "maybe"));
+    assert!(settings.e_action_enabled);
+    assert!(!settings.apply_neutral_parameter("c1.f21", "0"));
+    assert_eq!(settings.armor_idle_ms, 20);
+    assert!(!settings.apply_neutral_parameter("c1.f22", "3840x2160"));
+    assert_eq!(settings.resolution, ApexResolution::R1920x1080);
+}
+
+#[test]
 fn legacy_archive_is_migrated_to_primary_context_only() {
     let legacy = serde_json::json!({
         "format_version": 1,

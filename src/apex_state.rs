@@ -74,6 +74,65 @@ impl Default for ApexSettings {
 }
 
 impl ApexSettings {
+    pub fn apply_neutral_parameter(&mut self, key: &str, value: &str) -> bool {
+        fn flag(value: &str) -> Option<bool> {
+            match value.trim() {
+                "1" | "true" | "on" => Some(true),
+                "0" | "false" | "off" => Some(false),
+                _ => None,
+            }
+        }
+
+        let Some(field_id) = key
+            .strip_prefix("c1.f")
+            .and_then(|field| field.parse::<u16>().ok())
+        else {
+            return false;
+        };
+        match field_id {
+            6 => self.e_action_enabled = match flag(value) { Some(value) => value, None => return false },
+            7 => self.jitter_enabled = match flag(value) { Some(value) => value, None => return false },
+            8 => self.armor_enabled = match flag(value) { Some(value) => value, None => return false },
+            9 => self.sequence_enabled = match flag(value) { Some(value) => value, None => return false },
+            10 => self.superglide_enabled = match flag(value) { Some(value) => value, None => return false },
+            11 => self.quick_rope_enabled = match flag(value) { Some(value) => value, None => return false },
+            12..=20 => {
+                if value.trim().is_empty() {
+                    return false;
+                }
+                let normalized = normalize_bind(value);
+                match field_id {
+                    12 => self.x1_bind = normalized,
+                    13 => self.x2_bind = normalized,
+                    14 => self.caps_bind = normalized,
+                    15 => self.scroll_bind = normalized,
+                    16 => self.shift_bind = normalized,
+                    17 => self.e_bind = normalized,
+                    18 => self.space_bind = normalized,
+                    19 => self.w_bind = normalized,
+                    20 => self.wheel_up_bind = normalized,
+                    _ => unreachable!(),
+                }
+            }
+            21 => {
+                let Ok(idle_ms) = value.parse::<u32>() else { return false };
+                if !(1..=1_000).contains(&idle_ms) {
+                    return false;
+                }
+                self.armor_idle_ms = idle_ms;
+            }
+            22 => {
+                self.resolution = match value {
+                    "1920x1080" => ApexResolution::R1920x1080,
+                    "2560x1440" => ApexResolution::R2560x1440,
+                    _ => return false,
+                };
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub fn sanitize(&mut self) {
         self.armor_idle_ms = self.armor_idle_ms.clamp(1, 1_000);
         for bind in [
