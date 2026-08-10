@@ -12,6 +12,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -91,14 +92,70 @@ class Pm1BleContractTest {
             }
         }
     }
+
+    @Test
+    fun repositoryWaitsForConfirmationAndSuppressesIntermediateContextUi() {
+        Pm1MemoryRig(autoContextEvents = false).use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+
+                repository.selectContext(ControllerContext.APEX)
+                assertTrue(rig.controller.awaitCommand("RT 1"))
+                repository.selectContext(ControllerContext.RUST)
+                assertFalse(
+                    rig.controller.awaitCommand("RT 0", timeoutMs = 150),
+                    "the final request must wait until the in-flight selection is confirmed",
+                )
+
+                rig.controller.emitMetadata(ControllerContext.APEX)
+                assertTrue(rig.controller.awaitCommand("RT 0"))
+                val intermediate = mutableListOf<DeviceSnapshot>()
+                snapshots.drainTo(intermediate)
+                assertTrue(
+                    intermediate.none { it.activeContext == ControllerContext.APEX },
+                    "an intermediate controller context must not repaint the final requested UI",
+                )
+
+                rig.controller.emitMetadata(ControllerContext.RUST)
+                val confirmed = snapshots.awaitSnapshot {
+                    it.activeContext == ControllerContext.RUST && it.status == "Synchronized with ESP32"
+                }
+                assertEquals(ControllerContext.RUST, confirmed.activeContext)
+
+                repository.selectInputMode(ControllerInputMode.JOYSTICK)
+                assertTrue(rig.controller.awaitCommand("RV JOYSTICK"))
+                repository.selectInputMode(ControllerInputMode.MOUSE)
+                assertFalse(rig.controller.awaitCommand("RV MOUSE", timeoutMs = 150))
+
+                rig.controller.emitMetadata(
+                    ControllerContext.RUST,
+                    ControllerInputMode.JOYSTICK,
+                )
+                assertTrue(rig.controller.awaitCommand("RV MOUSE"))
+                rig.controller.emitMetadata(
+                    ControllerContext.RUST,
+                    ControllerInputMode.MOUSE,
+                )
+                val inputConfirmed = snapshots.awaitSnapshot {
+                    it.inputMode == ControllerInputMode.MOUSE && it.status == "Synchronized with ESP32"
+                }
+                assertEquals(ControllerInputMode.MOUSE, inputConfirmed.inputMode)
+            } finally {
+                repository.close()
+            }
+        }
+    }
 }
 
-private class Pm1MemoryRig : Closeable {
+private class Pm1MemoryRig(autoContextEvents: Boolean = true) : Closeable {
     private val clientInbound = BleStreamBuffer()
     private val controllerInbound = BleStreamBuffer()
     private val clientDuplex = MemoryDuplex("BLE", clientInbound, controllerInbound)
     private val controllerDuplex = MemoryDuplex("fixture", controllerInbound, clientInbound)
-    val controller = DeterministicPm1Controller(controllerDuplex)
+    val controller = DeterministicPm1Controller(controllerDuplex, autoContextEvents)
     val client = Pm1Client(clientDuplex)
 
     init {
@@ -135,6 +192,7 @@ private class MemoryDuplex(
 
 private class DeterministicPm1Controller(
     private val port: Pm1Duplex,
+    private val autoContextEvents: Boolean,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val commands = CopyOnWriteArrayList<String>()
@@ -143,6 +201,7 @@ private class DeterministicPm1Controller(
     private var worker: Thread? = null
     private var sequence = 8
     private var context = ControllerContext.RUST
+    private var inputMode = ControllerInputMode.MOUSE
     private val params = linkedMapOf("sensitivity" to "1.0", "macro_enabled" to "0")
 
     @Volatile var subscribeCount: Int = 0
@@ -175,6 +234,19 @@ private class DeterministicPm1Controller(
     }
 
     fun applyPcUpdate(key: String, value: String) = emitParameter(key, value)
+
+    fun emitMetadata(
+        selectedContext: ControllerContext,
+        selectedInputMode: ControllerInputMode = inputMode,
+    ) {
+        context = selectedContext
+        inputMode = selectedInputMode
+        sequence += 1
+        send(
+            "PM1 EVENT boot=3 seq=$sequence type=metadata changed=context " +
+                "ctx=${context.wireId} input=${inputMode.wireValue}\n",
+        )
+    }
 
     fun awaitCommand(command: String, timeoutMs: Long = 1_000): Boolean =
         waitUntil(timeoutMs) { commands.contains(command) }
@@ -229,11 +301,16 @@ private class DeterministicPm1Controller(
             command.startsWith("RT ") -> {
                 context = if (command.endsWith(" 1")) ControllerContext.APEX else ControllerContext.RUST
                 send("PM1 PARAM_OK ctx ${context.wireId}\n")
-                sequence += 1
-                send(
-                    "PM1 EVENT boot=3 seq=$sequence type=metadata changed=context " +
-                        "ctx=${context.wireId} input=mouse\n",
-                )
+                if (autoContextEvents) emitMetadata(context)
+            }
+            command.startsWith("RV ") -> {
+                inputMode = if (command.endsWith(" JOYSTICK")) {
+                    ControllerInputMode.JOYSTICK
+                } else {
+                    ControllerInputMode.MOUSE
+                }
+                send("PM1 PARAM_OK input_mode ${inputMode.wireValue}\n")
+                if (autoContextEvents) emitMetadata(context, inputMode)
             }
             command == "L" -> {
                 send("PM1 PARAMS ${params.size}\n")
@@ -242,7 +319,7 @@ private class DeterministicPm1Controller(
             }
             command == "T" -> send(
                 "PM1 RUNTIME enabled=0 streaming=0 active=AK-47 crouch=0 k_crouch=0 " +
-                    "k_ads=0 game=RUST input=MOUSE\n",
+                    "k_ads=0 game=${context.name} input=${inputMode.wireValue}\n",
             )
             command == "H" -> send("USBH STATUS ready=1 active=1 addr=2 iface=0 buttons=8 events=42\n")
             command == "Q" -> send("PM1 CAPS 1000 500 128 9\n")

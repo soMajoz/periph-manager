@@ -22,6 +22,7 @@ import com.periphmanager.android.transport.SequenceObservation
 import java.io.Closeable
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 data class DeviceSnapshot(
     val connected: Boolean = false,
@@ -72,6 +73,8 @@ class DeviceRepository(
     private var nextCaptureToken = 1L
     private var pendingCaptureToken: Long? = null
     private var pendingCaptureCallback: ((Result<String>) -> Unit)? = null
+    private val contextSelection = ConfirmedSelection<ControllerContext>()
+    private val inputSelection = ConfirmedSelection<ControllerInputMode>()
 
     fun attach(newClient: Pm1Client) {
         worker.execute {
@@ -83,6 +86,8 @@ class DeviceRepository(
             firmwareAttempted = false
             pendingProfileId = null
             profileWriteScheduled = false
+            contextSelection.reset()
+            inputSelection.reset()
             completePendingBindingCapture(Result.failure(IllegalStateException("Controller session replaced")))
             publish(DeviceSnapshot(
                 connected = true,
@@ -113,6 +118,8 @@ class DeviceRepository(
             eventMode = false
             pendingProfileId = null
             profileWriteScheduled = false
+            contextSelection.reset()
+            inputSelection.reset()
             completePendingBindingCapture(Result.failure(IllegalStateException(message)))
             publish(DeviceSnapshot(status = message))
             console.push(SessionConsoleKind.WARN, message)
@@ -134,24 +141,14 @@ class DeviceRepository(
         writeParameter("macro_enabled", if (current) "0" else "1")
     }
 
-    fun selectContext(context: ControllerContext) = enqueueWrite {
-        val active = client ?: return@enqueueWrite publish(snapshot.copy(status = "Controller is not connected"))
-        try {
-            active.selectContext(context)
-            publish(snapshot.copy(status = "Waiting for controller context", lastError = null))
-        } catch (error: Exception) {
-            publish(snapshot.copy(status = "Context switch failed", lastError = error.message))
-        }
+    fun selectContext(context: ControllerContext) {
+        val next = contextSelection.request(context) ?: return
+        worker.execute { sendContextSelection(next) }
     }
 
-    fun selectInputMode(mode: ControllerInputMode) = enqueueWrite {
-        val active = client ?: return@enqueueWrite publish(snapshot.copy(status = "Controller is not connected"))
-        try {
-            active.selectInputMode(mode)
-            publish(snapshot.copy(status = "Waiting for controller input mode", lastError = null))
-        } catch (error: Exception) {
-            publish(snapshot.copy(status = "Input mode switch failed", lastError = error.message))
-        }
+    fun selectInputMode(mode: ControllerInputMode) {
+        val next = inputSelection.request(mode) ?: return
+        worker.execute { sendInputSelection(next) }
     }
 
     fun setParameter(key: String, value: String) = enqueueWrite { writeParameter(key, value) }
@@ -326,6 +323,94 @@ class DeviceRepository(
         }
     }
 
+    private fun sendContextSelection(target: ControllerContext) {
+        mutationBlockReason()?.let { reason ->
+            val next = contextSelection.failed(target)
+            publish(snapshot.copy(status = reason))
+            if (next != null) sendContextSelection(next)
+            return
+        }
+        val active = client
+        if (active == null) {
+            val next = contextSelection.failed(target)
+            publish(snapshot.copy(status = "Controller is not connected"))
+            if (next != null) sendContextSelection(next)
+            return
+        }
+        try {
+            active.selectContext(target)
+            publish(snapshot.copy(status = "Waiting for controller context", lastError = null))
+            if (eventMode) scheduleSelectionRecovery(active, target, null)
+            else recoverAuthoritativeSelection(active)
+        } catch (error: Exception) {
+            val next = contextSelection.failed(target)
+            publish(snapshot.copy(status = "Context switch failed", lastError = error.message))
+            if (next != null) sendContextSelection(next)
+        }
+    }
+
+    private fun sendInputSelection(target: ControllerInputMode) {
+        mutationBlockReason()?.let { reason ->
+            val next = inputSelection.failed(target)
+            publish(snapshot.copy(status = reason))
+            if (next != null) sendInputSelection(next)
+            return
+        }
+        val active = client
+        if (active == null) {
+            val next = inputSelection.failed(target)
+            publish(snapshot.copy(status = "Controller is not connected"))
+            if (next != null) sendInputSelection(next)
+            return
+        }
+        try {
+            active.selectInputMode(target)
+            publish(snapshot.copy(status = "Waiting for controller input mode", lastError = null))
+            if (eventMode) scheduleSelectionRecovery(active, null, target)
+            else recoverAuthoritativeSelection(active)
+        } catch (error: Exception) {
+            val next = inputSelection.failed(target)
+            publish(snapshot.copy(status = "Input mode switch failed", lastError = error.message))
+            if (next != null) sendInputSelection(next)
+        }
+    }
+
+    private fun scheduleSelectionRecovery(
+        active: Pm1Client,
+        context: ControllerContext?,
+        input: ControllerInputMode?,
+    ) {
+        worker.schedule({
+            if (client !== active || !eventMode) return@schedule
+            val stillWaiting = context?.let(contextSelection::awaiting) == true ||
+                input?.let(inputSelection::awaiting) == true
+            if (stillWaiting) recoverAuthoritativeSelection(active)
+        }, SELECTION_CONFIRMATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun recoverAuthoritativeSelection(active: Pm1Client) {
+        runCatching { active.runtime() }
+            .onSuccess { runtime ->
+                if (acceptSelection(runtime.context, runtime.inputMode)) {
+                    refreshInternal(includeRuntime = true, readDeviceDetails = false)
+                }
+            }
+            .onFailure { error ->
+                console.push(SessionConsoleKind.WARN, error.message ?: "selection confirmation timed out")
+            }
+    }
+
+    private fun acceptSelection(
+        context: ControllerContext,
+        input: ControllerInputMode,
+    ): Boolean {
+        val contextObservation = contextSelection.observe(context)
+        val inputObservation = inputSelection.observe(input)
+        contextObservation.next?.let(::sendContextSelection)
+        inputObservation.next?.let(::sendInputSelection)
+        return contextObservation.publish && inputObservation.publish
+    }
+
     private fun mutationBlockReason(): String? = DeviceMutationGate.blockReason(
         connected = snapshot.connected,
         synchronizing = snapshot.synchronizing,
@@ -420,43 +505,49 @@ class DeviceRepository(
             SequenceObservation.FIRST, SequenceObservation.CONTIGUOUS -> Unit
         }
         when (event) {
-            is RuntimeEvent -> publish(snapshot.copy(
-                connected = true,
-                status = "Synchronized with ESP32",
-                runtime = RuntimeState(
-                    macroEnabled = event.macroEnabled,
-                    streaming = event.streaming,
-                    activeProfile = event.activeProfile.ifEmpty { "—" },
-                    crouching = event.crouching,
-                    keyboardCrouch = event.keyboardCrouch,
-                    keyboardAds = event.keyboardAds,
-                    context = event.context,
+            is RuntimeEvent -> {
+                if (!acceptSelection(event.context, event.inputMode)) return
+                publish(snapshot.copy(
+                    connected = true,
+                    status = "Synchronized with ESP32",
+                    runtime = RuntimeState(
+                        macroEnabled = event.macroEnabled,
+                        streaming = event.streaming,
+                        activeProfile = event.activeProfile.ifEmpty { "—" },
+                        crouching = event.crouching,
+                        keyboardCrouch = event.keyboardCrouch,
+                        keyboardAds = event.keyboardAds,
+                        context = event.context,
+                        inputMode = event.inputMode,
+                    ),
+                    activeContext = event.context,
                     inputMode = event.inputMode,
-                ),
-                activeContext = event.context,
-                inputMode = event.inputMode,
-                apexRuntime = null,
-                lastError = null,
-            ))
-            is ApexRuntimeEvent -> publish(snapshot.copy(
-                connected = true,
-                status = "Synchronized with ESP32",
-                activeContext = ControllerContext.APEX,
-                inputMode = event.inputMode,
-                apexRuntime = ApexRuntimeState(
-                    phase = event.phase,
-                    jitterActive = event.jitterActive,
-                    armorArmed = event.armorArmed,
-                    leftButton = event.leftButton,
-                    rightButton = event.rightButton,
-                    shift = event.shift,
-                    interact = event.interact,
-                    jump = event.jump,
-                    move = event.move,
-                    keysReleased = event.keysReleased,
-                ),
-                lastError = null,
-            ))
+                    apexRuntime = null,
+                    lastError = null,
+                ))
+            }
+            is ApexRuntimeEvent -> {
+                if (!acceptSelection(ControllerContext.APEX, event.inputMode)) return
+                publish(snapshot.copy(
+                    connected = true,
+                    status = "Synchronized with ESP32",
+                    activeContext = ControllerContext.APEX,
+                    inputMode = event.inputMode,
+                    apexRuntime = ApexRuntimeState(
+                        phase = event.phase,
+                        jitterActive = event.jitterActive,
+                        armorArmed = event.armorArmed,
+                        leftButton = event.leftButton,
+                        rightButton = event.rightButton,
+                        shift = event.shift,
+                        interact = event.interact,
+                        jump = event.jump,
+                        move = event.move,
+                        keysReleased = event.keysReleased,
+                    ),
+                    lastError = null,
+                ))
+            }
             is ParameterEvent -> {
                 if (event.context != snapshot.activeContext) return
                 val nextRuntime = when (event.key) {
@@ -491,6 +582,7 @@ class DeviceRepository(
                 }
             }
             is MetadataEvent -> {
+                if (!acceptSelection(event.context, event.inputMode)) return
                 val contextChanged = event.context != snapshot.activeContext
                 publish(snapshot.copy(
                     connected = true,
@@ -513,6 +605,8 @@ class DeviceRepository(
 
     private fun handleTransportError(error: Throwable) {
         if (client != null) {
+            contextSelection.reset()
+            inputSelection.reset()
             completePendingBindingCapture(Result.failure(error))
             publish(snapshot.copy(
                 connected = false,
@@ -545,6 +639,10 @@ class DeviceRepository(
     override fun close() {
         worker.execute { client?.close(); client = null }
         worker.shutdownNow()
+    }
+
+    private companion object {
+        const val SELECTION_CONFIRMATION_TIMEOUT_MS = 1_500L
     }
 
 }
