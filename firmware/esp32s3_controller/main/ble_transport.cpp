@@ -3,8 +3,10 @@
 #include "ble_access_policy.h"
 #include "ble_command_metrics.h"
 #include "ble_ids.hpp"
+#include "ble_notification_state.h"
 #include "ble_owner_store.hpp"
 #include "ble_pairing_state.h"
+#include "ble_start_diagnostics.h"
 #include "ble_stream_core.h"
 
 #include <algorithm>
@@ -78,7 +80,7 @@ struct TransportState {
     bool connected;
     bool authorized;
     bool subscribed;
-    bool notification_inflight;
+    pm_ble_notification_state_t notification;
     bool owner_present;
     bool owner_reset_requested;
     bool route_reset_requested;
@@ -97,9 +99,7 @@ struct TransportState {
     uint32_t tx_event_drop_count;
     uint32_t security_reject_count;
     uint32_t allocation_failure_count;
-    uint32_t start_failure_count;
-    uint32_t last_start_error_stage;
-    int32_t last_start_error_code;
+    pm_ble_start_diagnostics_t start_diagnostics;
 };
 
 TransportState state = {};
@@ -149,7 +149,7 @@ void reset_streams_locked()
     state.command_write = 0;
     state.command_count = 0;
     state.pending_tx_length = 0;
-    state.notification_inflight = false;
+    pm_ble_notification_reset(&state.notification);
 }
 
 void request_route_reset_locked()
@@ -368,7 +368,7 @@ int gap_event(ble_gap_event *event, void *)
     case BLE_GAP_EVENT_NOTIFY_TX:
         if (event->notify_tx.attr_handle == tx_value_handle) {
             xSemaphoreTake(state.mutex, portMAX_DELAY);
-            state.notification_inflight = false;
+            pm_ble_notification_complete(&state.notification);
             if (event->notify_tx.status != 0) increment(state.tx_event_drop_count);
             xSemaphoreGive(state.mutex);
         }
@@ -426,7 +426,14 @@ void start_advertising()
     fields.uuids128 = const_cast<ble_uuid128_t *>(&SERVICE_UUID);
     fields.num_uuids128 = 1;
     fields.uuids128_is_complete = 1;
-    if (ble_gap_adv_set_fields(&fields) != 0) return;
+    const int fields_result = ble_gap_adv_set_fields(&fields);
+    if (fields_result != 0) {
+        xSemaphoreTake(state.mutex, portMAX_DELAY);
+        pm_ble_start_diagnostics_record(&state.start_diagnostics, 6u,
+                                        fields_result);
+        xSemaphoreGive(state.mutex);
+        return;
+    }
 
     ble_gap_adv_params parameters = {};
     parameters.conn_mode = BLE_GAP_CONN_MODE_UND;
@@ -435,7 +442,14 @@ void start_advertising()
         ble_addr_t address = {};
         address.type = owner.address_type;
         memcpy(address.val, owner.identity_address, sizeof(address.val));
-        if (ble_gap_wl_set(&address, 1) != 0) return;
+        const int whitelist_result = ble_gap_wl_set(&address, 1);
+        if (whitelist_result != 0) {
+            xSemaphoreTake(state.mutex, portMAX_DELAY);
+            pm_ble_start_diagnostics_record(&state.start_diagnostics, 7u,
+                                            whitelist_result);
+            xSemaphoreGive(state.mutex);
+            return;
+        }
         parameters.filter_policy = BLE_HCI_ADV_FILT_CONN;
     } else {
         (void)ble_gap_wl_set(nullptr, 0);
@@ -446,6 +460,11 @@ void start_advertising()
                                          gap_event, nullptr);
     xSemaphoreTake(state.mutex, portMAX_DELAY);
     state.advertising = result == 0;
+    if (result == 0) {
+        pm_ble_start_diagnostics_success(&state.start_diagnostics);
+    } else {
+        pm_ble_start_diagnostics_record(&state.start_diagnostics, 8u, result);
+    }
     xSemaphoreGive(state.mutex);
 }
 
@@ -491,8 +510,8 @@ bool allocate_transport_buffers()
         state.reply_storage = nullptr;
         state.event_storage = nullptr;
         increment(state.allocation_failure_count);
-        state.last_start_error_stage = 1;
-        state.last_start_error_code = ESP_ERR_NO_MEM;
+        pm_ble_start_diagnostics_record(&state.start_diagnostics, 1u,
+                                        ESP_ERR_NO_MEM);
         return false;
     }
     pm_ble_tx_init(&state.tx, state.reply_storage, REPLY_STORAGE_SIZE,
@@ -514,9 +533,8 @@ bool start_radio()
     const esp_err_t init_result = nimble_port_init();
     if (init_result != ESP_OK) {
         release_transport_buffers();
-        increment(state.start_failure_count);
-        state.last_start_error_stage = 2;
-        state.last_start_error_code = init_result;
+        pm_ble_start_diagnostics_record(&state.start_diagnostics, 2u,
+                                        init_result);
         return false;
     }
     ble_hs_cfg.reset_cb = on_reset;
@@ -546,9 +564,8 @@ bool start_radio()
     if (host_result != 0) {
         (void)nimble_port_deinit();
         release_transport_buffers();
-        increment(state.start_failure_count);
-        state.last_start_error_stage = error_stage;
-        state.last_start_error_code = host_result;
+        pm_ble_start_diagnostics_record(&state.start_diagnostics, error_stage,
+                                        host_result);
         return false;
     }
     ble_store_config_init();
@@ -559,8 +576,7 @@ bool start_radio()
     state.connected = false;
     state.authorized = false;
     state.subscribed = false;
-    state.last_start_error_stage = 0;
-    state.last_start_error_code = 0;
+    pm_ble_start_diagnostics_success(&state.start_diagnostics);
     reset_streams_locked();
     xSemaphoreGive(state.mutex);
     nimble_port_freertos_init(host_task);
@@ -688,7 +704,7 @@ void service_notification()
     size_t length = 0;
     xSemaphoreTake(state.mutex, portMAX_DELAY);
     if (state.connected && state.authorized && state.subscribed &&
-        !state.notification_inflight) {
+        !state.notification.in_flight) {
         if (state.pending_tx_length == 0) {
             const uint16_t mtu = ble_att_mtu(state.connection_handle);
             const size_t capacity = std::min(
@@ -699,6 +715,9 @@ void service_notification()
         }
         connection = state.connection_handle;
         length = state.pending_tx_length;
+        if (length > 0) {
+            (void)pm_ble_notification_try_begin(&state.notification);
+        }
     }
     xSemaphoreGive(state.mutex);
     if (connection == NO_CONNECTION || length == 0) return;
@@ -707,6 +726,8 @@ void service_notification()
                                              static_cast<uint16_t>(length));
     if (buffer == nullptr) {
         xSemaphoreTake(state.mutex, portMAX_DELAY);
+        pm_ble_notification_finish_attempt(&state.notification,
+                                           false, true);
         increment(state.allocation_failure_count);
         xSemaphoreGive(state.mutex);
         return;
@@ -714,14 +735,15 @@ void service_notification()
     const int result = ble_gatts_notify_custom(connection, tx_value_handle,
                                                 buffer);
     xSemaphoreTake(state.mutex, portMAX_DELAY);
-    if (result == 0 && state.connected &&
-        state.connection_handle == connection) {
+    const bool same_connection = state.connected &&
+                                 state.connection_handle == connection;
+    pm_ble_notification_finish_attempt(&state.notification,
+                                       result == 0, same_connection);
+    if (result == 0 && same_connection) {
         add(state.tx_byte_count, length);
         state.pending_tx_length = 0;
-        state.notification_inflight = true;
-    } else if (!state.connected || state.connection_handle != connection) {
+    } else if (!same_connection) {
         state.pending_tx_length = 0;
-        state.notification_inflight = false;
     }
     xSemaphoreGive(state.mutex);
 }
@@ -899,9 +921,9 @@ BleTransportStatus ble_transport_status()
     status.tx_event_drop_count = state.tx_event_drop_count;
     status.security_reject_count = state.security_reject_count;
     status.allocation_failure_count = state.allocation_failure_count;
-    status.start_failure_count = state.start_failure_count;
-    status.last_start_error_stage = state.last_start_error_stage;
-    status.last_start_error_code = state.last_start_error_code;
+    status.start_failure_count = state.start_diagnostics.failure_count;
+    status.last_start_error_stage = state.start_diagnostics.last_error_stage;
+    status.last_start_error_code = state.start_diagnostics.last_error_code;
     xSemaphoreGive(state.mutex);
     status.rx_oversize_count = metrics.rx_oversize_count;
     status.command_count = metrics.command_count;

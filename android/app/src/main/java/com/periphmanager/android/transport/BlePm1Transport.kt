@@ -346,7 +346,10 @@ class BlePm1Transport(
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(bondReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            // Bluetooth broadcasts originate from the privileged Bluetooth app,
+            // not from this process or the Android system UID. NOT_EXPORTED makes
+            // Android 13+ silently reject BOND_STATE_CHANGED from that app.
+            context.registerReceiver(bondReceiver, filter, receiverFlagsForSdk(Build.VERSION.SDK_INT))
         } else {
             @Suppress("DEPRECATION")
             context.registerReceiver(bondReceiver, filter)
@@ -378,8 +381,11 @@ class BlePm1Transport(
             getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
         }
 
-    private companion object {
-        const val OWNER_SCAN_MS = 10_000L
-        const val PAIR_SCAN_MS = 60_000L
+    companion object {
+        private const val OWNER_SCAN_MS = 10_000L
+        private const val PAIR_SCAN_MS = 60_000L
+
+        internal fun receiverFlagsForSdk(sdk: Int): Int =
+            if (sdk >= Build.VERSION_CODES.TIRAMISU) Context.RECEIVER_EXPORTED else 0
     }
 }

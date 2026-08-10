@@ -247,3 +247,31 @@ else()
 endif()
 
 add_test(NAME ble_command_metrics COMMAND test_ble_command_metrics)
+
+add_executable(test_ble_start_diagnostics
+    ble_start_diagnostics.c
+    tests/test_ble_start_diagnostics.c
+)
+
+target_include_directories(test_ble_start_diagnostics PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_start_diagnostics PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_start_diagnostics PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_start_diagnostics PRIVATE -Wall -Wextra -Werror)
+endif()
+
+add_test(NAME ble_start_diagnostics COMMAND test_ble_start_diagnostics)
+
+add_executable(test_ble_notification_state
+    tests/test_ble_notification_state.c
+    ble_notification_state.c
+)
+target_include_directories(test_ble_notification_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_ble_notification_state PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_ble_notification_state PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_ble_notification_state PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME ble_notification_state COMMAND test_ble_notification_state)

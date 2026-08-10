@@ -39,3 +39,25 @@ fn ble_command_completion_cannot_pop_a_new_connection_command() {
     assert!(transport.contains("command.stream_generation = state.stream_generation;"));
     assert!(transport.contains("state.stream_generation == command.stream_generation"));
 }
+
+#[test]
+fn ble_controller_keeps_an_activity_for_advertising() {
+    let defaults = std::fs::read_to_string(
+        "firmware/esp32s3_controller/sdkconfig.defaults",
+    )
+    .expect("controller sdkconfig defaults should be readable");
+    let value = |key: &str| {
+        defaults
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("missing numeric setting {key}"))
+    };
+
+    let controller_activities = value("CONFIG_BT_CTRL_BLE_MAX_ACT=");
+    let connection_slots = value("CONFIG_BT_NIMBLE_MAX_CONNECTIONS=");
+    assert!(
+        controller_activities >= connection_slots + 1,
+        "the controller needs one activity for each connection slot plus advertising"
+    );
+}

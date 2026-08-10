@@ -17,6 +17,8 @@ idf_component_register(
          "${COMMON_DIR}/ble_lifecycle_state.c"
          "${COMMON_DIR}/ble_access_policy.c"
          "${COMMON_DIR}/ble_command_metrics.c"
+         "${COMMON_DIR}/ble_notification_state.c"
+         "${COMMON_DIR}/ble_start_diagnostics.c"
     INCLUDE_DIRS "." "${COMMON_DIR}"
     PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer bt
 )
