@@ -34,6 +34,7 @@ data class DeviceSnapshot(
     val capabilities: Capabilities? = null,
     val params: Map<String, String> = emptyMap(),
     val firmware: ProfileFirmware? = null,
+    val archive: ControllerArchive? = null,
     val activeContext: ControllerContext = ControllerContext.RUST,
     val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
     val apexRuntime: ApexRuntimeState? = null,
@@ -67,6 +68,7 @@ class DeviceRepository(
     private var eventMode = false
     private var eventTracker = EventSequenceTracker()
     private var firmwareAttempted = false
+    private var archiveAttempted = false
     private var snapshot = DeviceSnapshot()
     private var pendingProfileId: String? = null
     private var profileWriteScheduled = false
@@ -84,6 +86,7 @@ class DeviceRepository(
             eventMode = false
             eventTracker = EventSequenceTracker()
             firmwareAttempted = false
+            archiveAttempted = false
             pendingProfileId = null
             profileWriteScheduled = false
             contextSelection.reset()
@@ -273,7 +276,13 @@ class DeviceRepository(
         }
         try {
             val active = client ?: throw IllegalStateException("Controller is not connected")
-            active.saveDeviceArchive(bytes)
+            val decoded = ControllerArchiveCodec.decode(bytes)
+            require(decoded.context == snapshot.activeContext) {
+                "Archive context does not match the active controller context"
+            }
+            active.saveDeviceArchive(ControllerArchiveCodec.encode(decoded))
+            archiveAttempted = true
+            publish(snapshot.copy(archive = decoded, status = "Controller archive uploaded"))
             refreshInternal(includeRuntime = !eventMode)
             onDone("Device archive uploaded")
         } catch (error: Exception) {
@@ -459,6 +468,17 @@ class DeviceRepository(
                     }
                     .getOrElse { snapshot.firmware }
             }
+            val archive = if (archiveAttempted) {
+                snapshot.archive
+            } else {
+                runCatching { active.loadDeviceArchive()?.let(ControllerArchiveCodec::decode) }
+                    .onSuccess { archiveAttempted = true }
+                    .onFailure { error ->
+                        archiveAttempted = false
+                        console.push(SessionConsoleKind.WARN, error.message ?: "controller archive read failed")
+                    }
+                    .getOrElse { snapshot.archive }
+            }
             publish(snapshot.copy(
                 connected = true,
                 synchronizing = false,
@@ -468,6 +488,7 @@ class DeviceRepository(
                 capabilities = capabilities,
                 params = params,
                 firmware = firmware,
+                archive = archive,
                 activeContext = runtime?.context ?: snapshot.activeContext,
                 inputMode = runtime?.inputMode ?: snapshot.inputMode,
                 lastError = null,
@@ -590,12 +611,15 @@ class DeviceRepository(
                     inputMode = event.inputMode,
                     params = if (contextChanged) emptyMap() else snapshot.params,
                     firmware = if (contextChanged || event.changed.contains("profiles", true)) null else snapshot.firmware,
+                    archive = if (contextChanged || event.changed.contains("archive", true)) null else snapshot.archive,
                     apexRuntime = if (event.context == ControllerContext.APEX) snapshot.apexRuntime else null,
                     status = if (contextChanged) "Controller context changed" else "Controller metadata changed",
                 ))
                 if (contextChanged || event.changed.contains("context", true) ||
-                    event.changed.contains("profiles", ignoreCase = true)) {
+                    event.changed.contains("profiles", ignoreCase = true) ||
+                    event.changed.contains("archive", ignoreCase = true)) {
                     firmwareAttempted = false
+                    if (contextChanged || event.changed.contains("archive", true)) archiveAttempted = false
                     refreshInternal(includeRuntime = false, readDeviceDetails = false)
                 }
             }

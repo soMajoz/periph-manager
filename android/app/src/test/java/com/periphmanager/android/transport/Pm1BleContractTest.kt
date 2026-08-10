@@ -2,6 +2,7 @@ package com.periphmanager.android.transport
 
 import com.periphmanager.android.state.DeviceRepository
 import com.periphmanager.android.state.DeviceSnapshot
+import com.periphmanager.android.state.ControllerArchiveCodec
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.nio.charset.StandardCharsets
@@ -10,6 +11,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.CRC32
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -148,14 +150,44 @@ class Pm1BleContractTest {
             }
         }
     }
+
+    @Test
+    fun repositoryLoadsAndDecodesTheControllerArchiveDuringSynchronization() {
+        val archiveBytes = """
+            {"format_version":2,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
+             "control_state":{"selected_weapon":"AK-47"},"apex_settings":null,
+             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{}}
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        Pm1MemoryRig(archiveBytes = archiveBytes).use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                val synchronized = snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+                assertEquals(
+                    "AK-47",
+                    synchronized.archive?.controlState?.get("selected_weapon"),
+                )
+                assertEquals(
+                    ControllerArchiveCodec.decode(archiveBytes).context,
+                    synchronized.archive?.context,
+                )
+            } finally {
+                repository.close()
+            }
+        }
+    }
 }
 
-private class Pm1MemoryRig(autoContextEvents: Boolean = true) : Closeable {
+private class Pm1MemoryRig(
+    autoContextEvents: Boolean = true,
+    archiveBytes: ByteArray? = null,
+) : Closeable {
     private val clientInbound = BleStreamBuffer()
     private val controllerInbound = BleStreamBuffer()
     private val clientDuplex = MemoryDuplex("BLE", clientInbound, controllerInbound)
     private val controllerDuplex = MemoryDuplex("fixture", controllerInbound, clientInbound)
-    val controller = DeterministicPm1Controller(controllerDuplex, autoContextEvents)
+    val controller = DeterministicPm1Controller(controllerDuplex, autoContextEvents, archiveBytes)
     val client = Pm1Client(clientDuplex)
 
     init {
@@ -193,6 +225,7 @@ private class MemoryDuplex(
 private class DeterministicPm1Controller(
     private val port: Pm1Duplex,
     private val autoContextEvents: Boolean,
+    private val archiveBytes: ByteArray?,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val commands = CopyOnWriteArrayList<String>()
@@ -324,6 +357,7 @@ private class DeterministicPm1Controller(
             command == "H" -> send("USBH STATUS ready=1 active=1 addr=2 iface=0 buttons=8 events=42\n")
             command == "Q" -> send("PM1 CAPS 1000 500 128 9\n")
             command == "F" -> send("PM1 FW_EMPTY\n")
+            command == "G" -> sendArchive()
             command.startsWith("S ") -> {
                 val parts = command.split(' ', limit = 3)
                 val key = parts[1]
@@ -349,6 +383,17 @@ private class DeterministicPm1Controller(
                 index += 1
             }
         }
+    }
+
+    private fun sendArchive() {
+        val bytes = archiveBytes ?: return send("PM1 EMPTY\n")
+        val crc = CRC32().apply { update(bytes) }.value
+        send("PM1 DATA ${bytes.size} $crc\n")
+        bytes.asList().chunked(96).forEach { chunk ->
+            val raw = chunk.toByteArray()
+            send("D ${Base64.getEncoder().encodeToString(raw)}\n", listOf(3, 7, 1))
+        }
+        send("PM1 END\n")
     }
 
     private fun String.b64(): String = Base64.getEncoder().encodeToString(toByteArray(StandardCharsets.UTF_8))

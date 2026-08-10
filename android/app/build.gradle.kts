@@ -39,4 +39,5 @@ dependencies {
     // Java-only USB host serial stack: works without root or a kernel driver.
     implementation("com.github.mik3y:usb-serial-for-android:3.10.0")
     testImplementation(kotlin("test"))
+    testImplementation("org.json:json:20250517")
 }

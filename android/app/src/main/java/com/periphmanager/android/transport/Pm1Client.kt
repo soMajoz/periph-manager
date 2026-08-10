@@ -1,6 +1,5 @@
 package com.periphmanager.android.transport
 
-import android.util.Base64
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -415,7 +414,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         while (offset < bytes.size) {
             val end = minOf(offset + CHUNK_RAW_BYTES, bytes.size)
             val chunk = bytes.copyOfRange(offset, end)
-            val response = requestLocked("$command ${Base64.encodeToString(chunk, Base64.NO_WRAP)}")
+            val response = requestLocked("$command ${PmBase64.encode(chunk)}")
             if (!response.startsWith(responsePrefix)) throw IOException("Unexpected transfer response: $response")
             completed += chunk.size
             progress(completed, bytes.size)
@@ -433,7 +432,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
             if (!line.startsWith(prefix)) throw IOException("Unexpected transfer line: $line")
             val encoded = line.removePrefix(prefix)
             val decoded = try {
-                Base64.decode(encoded, Base64.DEFAULT)
+                PmBase64.decode(encoded)
             } catch (error: IllegalArgumentException) {
                 throw IOException("Invalid base64 transfer chunk", error)
             }
