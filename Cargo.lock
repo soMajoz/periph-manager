@@ -2726,6 +2726,7 @@ dependencies = [
  "eframe",
  "egui",
  "hidapi",
+ "image",
  "once_cell",
  "parking_lot",
  "pbkdf2",
