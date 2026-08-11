@@ -43,6 +43,7 @@ data class DeviceSnapshot(
     val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
     val apexRuntime: ApexRuntimeState? = null,
     val gamepadMapping: GamepadMappingSnapshot? = null,
+    val gamepadMappingFresh: Boolean = false,
     val lastError: String? = null,
 )
 
@@ -258,6 +259,7 @@ class DeviceRepository(
             publish(snapshot.copy(
                 status = "Waiting for controller mapping confirmation",
                 gamepadMapping = gamepadMappingModel.confirmed,
+                gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                 lastError = null,
             ))
             scheduleGamepadMappingRecovery(active, expected)
@@ -267,6 +269,7 @@ class DeviceRepository(
                 publish(snapshot.copy(
                     status = "Controller mapping confirmation is delayed",
                     gamepadMapping = gamepadMappingModel.confirmed,
+                    gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                     lastError = error.message,
                 ))
                 pendingGamepadMutationRevision?.let { scheduleGamepadMappingRecovery(active, it) }
@@ -276,6 +279,7 @@ class DeviceRepository(
                 publish(snapshot.copy(
                     status = "Controller mapping change rejected",
                     gamepadMapping = gamepadMappingModel.confirmed,
+                    gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                     lastError = error.message,
                 ))
             }
@@ -900,6 +904,7 @@ class DeviceRepository(
                 activeContext = runtime?.context ?: snapshot.activeContext,
                 inputMode = runtime?.inputMode ?: snapshot.inputMode,
                 gamepadMapping = gamepadMappingModel.confirmed,
+                gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                 lastError = null,
             ))
         } catch (error: Exception) {
@@ -920,6 +925,7 @@ class DeviceRepository(
                 gamepadMappingModel.markEventGap()
                 publish(snapshot.copy(
                     gamepadMapping = gamepadMappingModel.confirmed,
+                    gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                     status = "Controller event gap; refreshing mapping",
                 ))
                 // Capture results are tokenized and self-contained; losing one
@@ -1044,6 +1050,7 @@ class DeviceRepository(
                     methodPacks = if (contextChanged || event.changed.contains("archive", true)) emptyMap() else snapshot.methodPacks,
                     apexRuntime = if (event.context == ControllerContext.APEX) snapshot.apexRuntime else null,
                     gamepadMapping = gamepadMappingModel.confirmed,
+                    gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                     status = if (contextChanged) "Controller context changed" else "Controller metadata changed",
                 ))
                 if (contextChanged || event.changed.contains("context", true) ||
@@ -1071,6 +1078,7 @@ class DeviceRepository(
                 synchronizing = false,
                 status = "Controller event channel failed",
                 gamepadMapping = gamepadMappingModel.confirmed,
+                gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                 lastError = error.message,
             ))
         }
@@ -1126,6 +1134,7 @@ class DeviceRepository(
         publish(snapshot.copy(
             connected = true,
             gamepadMapping = gamepadMappingModel.confirmed,
+            gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
             status = "Controller mapping confirmed",
             lastError = null,
         ))
@@ -1146,6 +1155,7 @@ class DeviceRepository(
                     completePendingGamepadMutation(Result.failure(error))
                     publish(snapshot.copy(
                         gamepadMapping = gamepadMappingModel.confirmed,
+                        gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                         status = "Controller mapping change rejected",
                         lastError = error.message,
                     ))
@@ -1155,6 +1165,7 @@ class DeviceRepository(
                 console.push(SessionConsoleKind.WARN, error.message ?: "gamepad mapping refresh failed")
                 publish(snapshot.copy(
                     gamepadMapping = gamepadMappingModel.confirmed,
+                    gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                     status = "Controller mapping refresh failed",
                     lastError = error.message,
                 ))

@@ -9,6 +9,8 @@ import android.view.MotionEvent
 import android.view.View
 import com.periphmanager.android.BleConnectionMode
 import com.periphmanager.android.state.DeviceSnapshot
+import com.periphmanager.android.state.GamepadMappingSnapshot
+import com.periphmanager.android.transport.GamepadCaptureEvent
 import com.periphmanager.android.transport.ControllerContext
 import com.periphmanager.android.transport.ControllerInputMode
 import com.periphmanager.android.transport.FirmwareProfile
@@ -80,6 +82,8 @@ class DashboardView(context: Context) : View(context) {
         data object ImportMethodFolder : Action
         data class ExportMethodPack(val name: String) : Action
         data class DeleteMethodPack(val name: String) : Action
+        data object OpenGamepadBinder : Action
+        data class Gamepad(val action: GamepadBinderExternalAction) : Action
     }
 
     var onAction: ((Action) -> Unit)? = null
@@ -93,9 +97,21 @@ class DashboardView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val hitTargets = mutableListOf<Pair<RectF, Action>>()
     private var measuredLayoutKey = ""
+    private val gamepadGeometry by lazy { GamepadGeometry.load(context.assets) }
+    private val gamepadRenderer by lazy { GamepadBinderRenderer(context.assets, density) }
+    private val gamepadBinder = GamepadBinderState()
 
     fun render(next: DeviceSnapshot) {
+        val sessionLost = snapshot.connected && !next.connected
         snapshot = next
+        if (gamepadBinder.open) {
+            if (sessionLost) gamepadBinder.replaceSession()
+            if (next.gamepadMappingFresh) {
+                next.gamepadMapping?.let(gamepadBinder::acceptConfirmed)
+            } else if (gamepadBinder.fresh) {
+                gamepadBinder.markEventGap()
+            }
+        }
         val availability = moduleAvailability(activeProfileId())
         val nextLayoutKey = "${page}:${profiles().size}:${activeProfileId()}:" +
             "${availability.sights.size}:${availability.muzzles.size}:" +
@@ -125,6 +141,30 @@ class DashboardView(context: Context) : View(context) {
     }
 
     fun numericValue(key: String): Double? = snapshot.params[key]?.toDoubleOrNull()
+
+    fun openGamepadBinder(mapping: GamepadMappingSnapshot? = snapshot.gamepadMapping) {
+        gamepadBinder.open(mapping)
+        if (!snapshot.gamepadMappingFresh && gamepadBinder.fresh) gamepadBinder.markEventGap()
+        postInvalidateOnAnimation()
+    }
+
+    fun acceptGamepadCapture(result: Result<GamepadCaptureEvent>) {
+        result.onSuccess { event ->
+            if (!gamepadBinder.acceptCapture(event)) {
+                gamepadBinder.showError("Controller returned a capture for another control")
+            }
+        }.onFailure { error ->
+            gamepadBinder.rejectPending(error.message ?: "Gamepad capture failed")
+        }
+        postInvalidateOnAnimation()
+    }
+
+    fun acceptGamepadMutation(result: Result<Long>) {
+        result.onFailure { error ->
+            gamepadBinder.rejectPending(error.message ?: "Gamepad mapping change failed")
+        }
+        postInvalidateOnAnimation()
+    }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
@@ -169,6 +209,20 @@ class DashboardView(context: Context) : View(context) {
         val padding = dp(16f)
         canvas.drawColor(BACKGROUND)
         hitTargets.clear()
+
+        if (gamepadBinder.open) {
+            val parentView = parent as? View
+            val top = parentView?.scrollY?.toFloat() ?: 0f
+            val viewportHeight = parentView?.height?.toFloat()?.takeIf { it > 0f } ?: height.toFloat()
+            gamepadRenderer.render(
+                canvas,
+                RectF(0f, top, width, top + viewportHeight),
+                gamepadBinder,
+                gamepadGeometry,
+            )
+            snapshot.transfer?.let { drawTransferOverlay(canvas, width, it) }
+            return
+        }
 
         text(canvas, "PERIPHERAL MANAGER", padding, dp(30f), 20f, TEXT, true)
         text(canvas, "DEVICE CONTROL PANEL · ESP32 IS STATE AUTHORITY", padding, dp(51f), 10f, MUTED, false)
@@ -542,12 +596,19 @@ class DashboardView(context: Context) : View(context) {
             }
         }
         y += dp(248f)
-        card(canvas, padding, y, cardWidth, dp(170f))
+        card(canvas, padding, y, cardWidth, dp(224f))
         sectionTitle(canvas, "INPUT SETTINGS", padding + dp(14f), y + dp(25f))
         text(canvas, "Output mode is stored and confirmed by ESP32-S3", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
         button(canvas, RectF(padding + dp(14f), y + dp(72f), padding + cardWidth / 2f - dp(6f), y + dp(110f)), "MOUSE", Action.InputMode(ControllerInputMode.MOUSE), snapshot.inputMode == ControllerInputMode.MOUSE)
         button(canvas, RectF(padding + cardWidth / 2f + dp(6f), y + dp(72f), padding + cardWidth - dp(14f), y + dp(110f)), "JOYSTICK", Action.InputMode(ControllerInputMode.JOYSTICK), snapshot.inputMode == ControllerInputMode.JOYSTICK)
         text(canvas, "Keyboard interface: enumerated and controller-managed", padding + dp(14f), y + dp(142f), 10f, TEXT, false)
+        text(canvas, "Physical mappings are stored and confirmed by ESP32-S3", padding + dp(14f), y + dp(166f), 10f, MUTED, false)
+        button(
+            canvas,
+            RectF(padding + dp(14f), y + dp(180f), padding + cardWidth - dp(14f), y + dp(214f)),
+            "OPEN GAMEPAD BINDINGS",
+            Action.OpenGamepadBinder,
+        )
     }
 
     private fun drawPresets(canvas: Canvas, width: Float, padding: Float) {
@@ -870,9 +931,26 @@ class DashboardView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (snapshot.transfer != null) return true
+        if (gamepadBinder.open) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+            if (event.action == MotionEvent.ACTION_UP) {
+                gamepadRenderer.tapAt(event.x, event.y)?.let(::handleGamepadTap)
+                performClick()
+            }
+            return true
+        }
         if (event.action != MotionEvent.ACTION_UP) return true
         val target = hitTargets.asReversed().firstOrNull { it.first.contains(event.x, event.y) }
         target?.second?.let { action ->
+            if (action == Action.OpenGamepadBinder) {
+                openGamepadBinder()
+                onAction?.invoke(action)
+                if (!gamepadBinder.fresh) {
+                    onAction?.invoke(Action.Gamepad(GamepadBinderExternalAction.Refresh))
+                }
+                performClick()
+                return true
+            }
             if (action is Action.Tab) {
                 page = action.page
                 requestLayout()
@@ -891,6 +969,49 @@ class DashboardView(context: Context) : View(context) {
             performClick()
         }
         return true
+    }
+
+    private fun handleGamepadTap(tap: GamepadBinderTap) {
+        try {
+            val action = when (tap) {
+                GamepadBinderTap.Close -> gamepadBinder.close()
+                is GamepadBinderTap.Select -> {
+                    gamepadBinder.select(tap.target)
+                    null
+                }
+                GamepadBinderTap.BeginCapture -> gamepadBinder.beginCapture()
+                GamepadBinderTap.CancelCapture -> gamepadBinder.cancelCapture()
+                GamepadBinderTap.ApplyCandidate -> gamepadBinder.applyCandidate()
+                GamepadBinderTap.DiscardCandidate -> {
+                    gamepadBinder.discardCandidate()
+                    null
+                }
+                is GamepadBinderTap.Remove -> gamepadBinder.remove(tap.source)
+                GamepadBinderTap.ClearSelected -> gamepadBinder.clearSelected()
+                GamepadBinderTap.ResetDefaults -> gamepadBinder.resetDefaults()
+                GamepadBinderTap.Refresh -> GamepadBinderExternalAction.Refresh
+                GamepadBinderTap.StartMapAll -> {
+                    gamepadBinder.startMapAll(gamepadGeometry)
+                    null
+                }
+                GamepadBinderTap.MapAllBack -> {
+                    gamepadBinder.mapAllBack()
+                    null
+                }
+                GamepadBinderTap.MapAllSkip -> {
+                    gamepadBinder.mapAllSkip()
+                    null
+                }
+                GamepadBinderTap.CancelMapAll -> {
+                    gamepadBinder.cancelMapAll()
+                    null
+                }
+            }
+            action?.let { onAction?.invoke(Action.Gamepad(it)) }
+        } catch (error: Exception) {
+            gamepadBinder.showError(error.message ?: "Unable to change gamepad mapping")
+        }
+        postInvalidateOnAnimation()
     }
 
     override fun performClick(): Boolean {

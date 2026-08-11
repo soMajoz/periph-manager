@@ -37,6 +37,10 @@ android {
     sourceSets {
         getByName("main").assets.srcDir("../../assets")
     }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 dependencies {
@@ -44,4 +48,6 @@ dependencies {
     implementation("com.github.mik3y:usb-serial-for-android:3.10.0")
     testImplementation(kotlin("test"))
     testImplementation("org.json:json:20250517")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16")
 }

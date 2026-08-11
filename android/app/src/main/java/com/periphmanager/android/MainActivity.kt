@@ -22,6 +22,7 @@ import com.periphmanager.android.transport.ProfileFirmwareParser
 import com.periphmanager.android.transport.SessionConsole
 import com.periphmanager.android.transport.UsbCh343Transport
 import com.periphmanager.android.ui.DashboardView
+import com.periphmanager.android.ui.GamepadBinderExternalAction
 import java.io.IOException
 import java.util.Locale
 
@@ -168,6 +169,27 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
                 }
             }
             is DashboardView.Action.DeleteMethodPack -> confirmMethodPackDelete(action.name)
+            DashboardView.Action.OpenGamepadBinder -> Unit
+            is DashboardView.Action.Gamepad -> handleGamepadAction(action.action)
+        }
+    }
+
+    private fun handleGamepadAction(action: GamepadBinderExternalAction) {
+        when (action) {
+            GamepadBinderExternalAction.Refresh -> repository.refreshGamepadMapping()
+            is GamepadBinderExternalAction.BeginCapture -> {
+                repository.beginGamepadCapture(action.target) { result ->
+                    runOnUiThread { dashboard.acceptGamepadCapture(result) }
+                }
+            }
+            GamepadBinderExternalAction.CancelCapture,
+            GamepadBinderExternalAction.Close,
+            -> repository.cancelGamepadCapture()
+            is GamepadBinderExternalAction.Mutate -> {
+                repository.mutateGamepadMapping(action.mutation) { result ->
+                    runOnUiThread { dashboard.acceptGamepadMutation(result) }
+                }
+            }
         }
     }
 
