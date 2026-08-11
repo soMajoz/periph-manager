@@ -8,6 +8,8 @@ import com.periphmanager.android.transport.ControllerContext
 import com.periphmanager.android.transport.ControllerInputMode
 import com.periphmanager.android.transport.EventSequenceTracker
 import com.periphmanager.android.transport.HostEvent
+import com.periphmanager.android.transport.GamepadCaptureEvent
+import com.periphmanager.android.transport.GamepadMappingEvent
 import com.periphmanager.android.transport.HostStatus
 import com.periphmanager.android.transport.MetadataEvent
 import com.periphmanager.android.transport.ParameterEvent
@@ -40,6 +42,7 @@ data class DeviceSnapshot(
     val activeContext: ControllerContext = ControllerContext.RUST,
     val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
     val apexRuntime: ApexRuntimeState? = null,
+    val gamepadMapping: GamepadMappingSnapshot? = null,
     val lastError: String? = null,
 )
 
@@ -87,6 +90,12 @@ class DeviceRepository(
     private var nextCaptureToken = 1L
     private var pendingCaptureToken: Long? = null
     private var pendingCaptureCallback: ((Result<String>) -> Unit)? = null
+    private var pendingGamepadCaptureToken: Long? = null
+    private var pendingGamepadCaptureTarget: GamepadTargetId? = null
+    private var pendingGamepadCaptureCallback: ((Result<GamepadCaptureEvent>) -> Unit)? = null
+    private var pendingGamepadMutationRevision: Long? = null
+    private var pendingGamepadMutationCallback: ((Result<Long>) -> Unit)? = null
+    private val gamepadMappingModel = GamepadMappingModel()
     private val contextSelection = ConfirmedSelection<ControllerContext>()
     private val inputSelection = ConfirmedSelection<ControllerInputMode>()
 
@@ -104,6 +113,9 @@ class DeviceRepository(
             contextSelection.reset()
             inputSelection.reset()
             completePendingBindingCapture(Result.failure(IllegalStateException("Controller session replaced")))
+            completePendingGamepadCapture(Result.failure(IllegalStateException("Controller session replaced")))
+            completePendingGamepadMutation(Result.failure(IllegalStateException("Controller session replaced")))
+            gamepadMappingModel.replaceSession()
             publish(DeviceSnapshot(
                 connected = true,
                 synchronizing = true,
@@ -136,6 +148,9 @@ class DeviceRepository(
             contextSelection.reset()
             inputSelection.reset()
             completePendingBindingCapture(Result.failure(IllegalStateException(message)))
+            completePendingGamepadCapture(Result.failure(IllegalStateException(message)))
+            completePendingGamepadMutation(Result.failure(IllegalStateException(message)))
+            gamepadMappingModel.replaceSession()
             publish(DeviceSnapshot(status = message))
             console.push(SessionConsoleKind.WARN, message)
         }
@@ -187,6 +202,7 @@ class DeviceRepository(
             return@execute
         }
         completePendingBindingCapture(Result.failure(IllegalStateException("Binding capture replaced")))
+        completePendingGamepadCapture(Result.failure(IllegalStateException("Gamepad capture replaced")))
         val active = client
         if (active == null) {
             onResult(Result.failure(IllegalStateException("Controller is not connected")))
@@ -207,6 +223,97 @@ class DeviceRepository(
         pendingCaptureCallback = null
         runCatching { client?.cancelBindCapture() }
             .onFailure { console.push(SessionConsoleKind.WARN, "unable to cancel binding capture") }
+    }
+
+    fun refreshGamepadMapping() = worker.execute {
+        val active = client ?: return@execute
+        recoverGamepadMapping(active)
+    }
+
+    fun mutateGamepadMapping(
+        mutation: GamepadMutation,
+        onResult: (Result<Long>) -> Unit = {},
+    ) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            onResult(Result.failure(IllegalStateException(reason)))
+            return@execute
+        }
+        if (pendingGamepadMutationRevision != null) {
+            onResult(Result.failure(IllegalStateException("A gamepad mapping mutation is already pending")))
+            return@execute
+        }
+        val active = client
+        if (active == null) {
+            onResult(Result.failure(IllegalStateException("Controller is not connected")))
+            return@execute
+        }
+        pendingGamepadMutationCallback = onResult
+        try {
+            val expected = gamepadMappingModel.beginMutation(mutation.expectedRevision)
+            pendingGamepadMutationRevision = expected
+            val acknowledged = active.mutateGamepadMapping(mutation)
+            check(acknowledged == expected) {
+                "Controller acknowledged gamepad mapping revision $acknowledged, expected $expected"
+            }
+            publish(snapshot.copy(
+                status = "Waiting for controller mapping confirmation",
+                gamepadMapping = gamepadMappingModel.confirmed,
+                lastError = null,
+            ))
+            scheduleGamepadMappingRecovery(active, expected)
+        } catch (error: Exception) {
+            if (error.message.orEmpty().contains("time", ignoreCase = true)) {
+                gamepadMappingModel.transientTimeout()
+                publish(snapshot.copy(
+                    status = "Controller mapping confirmation is delayed",
+                    gamepadMapping = gamepadMappingModel.confirmed,
+                    lastError = error.message,
+                ))
+                pendingGamepadMutationRevision?.let { scheduleGamepadMappingRecovery(active, it) }
+            } else {
+                gamepadMappingModel.rejectPending(error.message ?: "Controller rejected gamepad mapping")
+                completePendingGamepadMutation(Result.failure(error))
+                publish(snapshot.copy(
+                    status = "Controller mapping change rejected",
+                    gamepadMapping = gamepadMappingModel.confirmed,
+                    lastError = error.message,
+                ))
+            }
+        }
+    }
+
+    fun beginGamepadCapture(
+        target: GamepadTargetId,
+        onResult: (Result<GamepadCaptureEvent>) -> Unit,
+    ) = worker.execute {
+        mutationBlockReason()?.let { reason ->
+            onResult(Result.failure(IllegalStateException(reason)))
+            return@execute
+        }
+        if (pendingGamepadCaptureToken != null || pendingCaptureToken != null) {
+            onResult(Result.failure(IllegalStateException("A physical input capture is already active")))
+            return@execute
+        }
+        val active = client
+        if (active == null) {
+            onResult(Result.failure(IllegalStateException("Controller is not connected")))
+            return@execute
+        }
+        val token = allocateCaptureToken()
+        pendingGamepadCaptureToken = token
+        pendingGamepadCaptureTarget = target
+        pendingGamepadCaptureCallback = onResult
+        try {
+            active.beginGamepadCapture(token, target)
+        } catch (error: Exception) {
+            completePendingGamepadCapture(Result.failure(error))
+        }
+    }
+
+    fun cancelGamepadCapture() = worker.execute {
+        completePendingGamepadCapture(Result.failure(IllegalStateException("Gamepad capture cancelled")))
+        runCatching { client?.cancelBindCapture() }
+            .onFailure { console.push(SessionConsoleKind.WARN, "unable to cancel gamepad capture") }
     }
 
     fun toggleParameter(key: String) = enqueueWrite {
@@ -769,6 +876,16 @@ class DeviceRepository(
                     }
                     .getOrElse { snapshot.archive }
             }
+            if (readDeviceDetails) {
+                runCatching { active.gamepadMappingSnapshot() }
+                    .onSuccess { mapping -> gamepadMappingModel.acceptSnapshot(mapping) }
+                    .onFailure { error ->
+                        console.push(
+                            SessionConsoleKind.WARN,
+                            error.message ?: "gamepad mapping read failed",
+                        )
+                    }
+            }
             publish(snapshot.copy(
                 connected = true,
                 synchronizing = false,
@@ -782,6 +899,7 @@ class DeviceRepository(
                 methodPacks = methodPackSummary(archive),
                 activeContext = runtime?.context ?: snapshot.activeContext,
                 inputMode = runtime?.inputMode ?: snapshot.inputMode,
+                gamepadMapping = gamepadMappingModel.confirmed,
                 lastError = null,
             ))
         } catch (error: Exception) {
@@ -799,16 +917,28 @@ class DeviceRepository(
         when (eventTracker.observe(event.bootId, event.sequence)) {
             SequenceObservation.GAP, SequenceObservation.BOOT_CHANGED -> {
                 console.push(SessionConsoleKind.WARN, "event gap detected; requesting snapshot")
+                gamepadMappingModel.markEventGap()
+                publish(snapshot.copy(
+                    gamepadMapping = gamepadMappingModel.confirmed,
+                    status = "Controller event gap; refreshing mapping",
+                ))
                 // Capture results are tokenized and self-contained; losing one
                 // here would force the user to arm the bind again even though
                 // the physical key reached the controller correctly.
                 if (event is BindCaptureEvent && pendingCaptureToken == event.token) {
                     completePendingBindingCapture(Result.success(event.label))
                 }
+                if (event is GamepadCaptureEvent &&
+                    pendingGamepadCaptureToken == event.token &&
+                    pendingGamepadCaptureTarget == event.target
+                ) {
+                    completePendingGamepadCapture(Result.success(event))
+                }
                 if (eventMode && client != null) {
                     runCatching {
                         client?.resubscribeEvents()?.let { eventTracker.seed(it.first, it.second) }
                             ?: error("Controller rejected event resubscription")
+                        client?.let(::recoverGamepadMapping)
                     }.onFailure { handleTransportError(it) }
                 }
                 return
@@ -893,6 +1023,14 @@ class DeviceRepository(
                     completePendingBindingCapture(Result.success(event.label))
                 }
             }
+            is GamepadCaptureEvent -> {
+                if (pendingGamepadCaptureToken == event.token &&
+                    pendingGamepadCaptureTarget == event.target
+                ) {
+                    completePendingGamepadCapture(Result.success(event))
+                }
+            }
+            is GamepadMappingEvent -> acceptGamepadMapping(event.snapshot)
             is MetadataEvent -> {
                 if (!acceptSelection(event.context, event.inputMode)) return
                 val contextChanged = event.context != snapshot.activeContext
@@ -905,6 +1043,7 @@ class DeviceRepository(
                     archive = if (contextChanged || event.changed.contains("archive", true)) null else snapshot.archive,
                     methodPacks = if (contextChanged || event.changed.contains("archive", true)) emptyMap() else snapshot.methodPacks,
                     apexRuntime = if (event.context == ControllerContext.APEX) snapshot.apexRuntime else null,
+                    gamepadMapping = gamepadMappingModel.confirmed,
                     status = if (contextChanged) "Controller context changed" else "Controller metadata changed",
                 ))
                 if (contextChanged || event.changed.contains("context", true) ||
@@ -924,10 +1063,14 @@ class DeviceRepository(
             contextSelection.reset()
             inputSelection.reset()
             completePendingBindingCapture(Result.failure(error))
+            completePendingGamepadCapture(Result.failure(error))
+            completePendingGamepadMutation(Result.failure(error))
+            gamepadMappingModel.markEventGap()
             publish(snapshot.copy(
                 connected = false,
                 synchronizing = false,
                 status = "Controller event channel failed",
+                gamepadMapping = gamepadMappingModel.confirmed,
                 lastError = error.message,
             ))
         }
@@ -946,6 +1089,86 @@ class DeviceRepository(
         callback(result)
     }
 
+    private fun completePendingGamepadCapture(result: Result<GamepadCaptureEvent>) {
+        val callback = pendingGamepadCaptureCallback ?: run {
+            pendingGamepadCaptureToken = null
+            pendingGamepadCaptureTarget = null
+            return
+        }
+        pendingGamepadCaptureToken = null
+        pendingGamepadCaptureTarget = null
+        pendingGamepadCaptureCallback = null
+        callback(result)
+    }
+
+    private fun completePendingGamepadMutation(result: Result<Long>) {
+        val callback = pendingGamepadMutationCallback
+        pendingGamepadMutationRevision = null
+        pendingGamepadMutationCallback = null
+        callback?.invoke(result)
+    }
+
+    private fun acceptGamepadMapping(mapping: GamepadMappingSnapshot) {
+        val expected = pendingGamepadMutationRevision
+        val accepted = gamepadMappingModel.acceptSnapshot(mapping)
+        if (!accepted) return
+        if (expected != null) {
+            if (mapping.revision == expected) {
+                completePendingGamepadMutation(Result.success(mapping.revision))
+            } else {
+                completePendingGamepadMutation(Result.failure(
+                    IllegalStateException(
+                        "Controller mapping revision ${mapping.revision} superseded $expected",
+                    ),
+                ))
+            }
+        }
+        publish(snapshot.copy(
+            connected = true,
+            gamepadMapping = gamepadMappingModel.confirmed,
+            status = "Controller mapping confirmed",
+            lastError = null,
+        ))
+    }
+
+    private fun recoverGamepadMapping(active: Pm1Client) {
+        runCatching { active.gamepadMappingSnapshot() }
+            .onSuccess { mapping ->
+                val expected = pendingGamepadMutationRevision
+                acceptGamepadMapping(mapping)
+                if (expected != null && pendingGamepadMutationRevision == expected &&
+                    mapping.revision != expected
+                ) {
+                    val error = IllegalStateException(
+                        "Controller mapping revision ${mapping.revision} did not confirm $expected",
+                    )
+                    gamepadMappingModel.rejectPending(error.message.orEmpty())
+                    completePendingGamepadMutation(Result.failure(error))
+                    publish(snapshot.copy(
+                        gamepadMapping = gamepadMappingModel.confirmed,
+                        status = "Controller mapping change rejected",
+                        lastError = error.message,
+                    ))
+                }
+            }
+            .onFailure { error ->
+                console.push(SessionConsoleKind.WARN, error.message ?: "gamepad mapping refresh failed")
+                publish(snapshot.copy(
+                    gamepadMapping = gamepadMappingModel.confirmed,
+                    status = "Controller mapping refresh failed",
+                    lastError = error.message,
+                ))
+            }
+    }
+
+    private fun scheduleGamepadMappingRecovery(active: Pm1Client, revision: Long) {
+        worker.schedule({
+            if (client === active && pendingGamepadMutationRevision == revision) {
+                recoverGamepadMapping(active)
+            }
+        }, GAMEPAD_MAPPING_CONFIRMATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+
     @Synchronized
     private fun publish(next: DeviceSnapshot) {
         snapshot = next
@@ -959,6 +1182,7 @@ class DeviceRepository(
 
     private companion object {
         const val SELECTION_CONFIRMATION_TIMEOUT_MS = 1_500L
+        const val GAMEPAD_MAPPING_CONFIRMATION_TIMEOUT_MS = 1_500L
     }
 
 }

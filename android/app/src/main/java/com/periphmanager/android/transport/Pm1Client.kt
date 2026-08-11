@@ -1,6 +1,10 @@
 package com.periphmanager.android.transport
 
 import com.hoho.android.usbserial.driver.UsbSerialPort
+import com.periphmanager.android.state.GamepadMappingCodec
+import com.periphmanager.android.state.GamepadMappingSnapshot
+import com.periphmanager.android.state.GamepadMutation
+import com.periphmanager.android.state.GamepadTargetId
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
@@ -137,6 +141,51 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         }
         if (response != "PM1 $OP_BIND_CAPTURE_CANCEL") {
             throw IOException("Controller rejected binding capture cancel: $response")
+        }
+    }
+
+    @Throws(IOException::class)
+    fun gamepadMappingSnapshot(): GamepadMappingSnapshot {
+        val response = requestExpected(OP_GAMEPAD_MAPPING_QUERY) { line ->
+            line.startsWith("PM1 $OP_GAMEPAD_MAPPING_QUERY ") || line.startsWith("PM1 ERROR")
+        }
+        if (response.startsWith("PM1 ERROR")) {
+            throw IOException("Controller rejected gamepad mapping query: $response")
+        }
+        return try {
+            GamepadMappingCodec.decodeResponse(response)
+        } catch (error: IllegalArgumentException) {
+            throw IOException(error.message ?: "Invalid gamepad mapping snapshot")
+        }
+    }
+
+    @Throws(IOException::class)
+    fun mutateGamepadMapping(mutation: GamepadMutation): Long {
+        val response = requestExpected(mutation.command(), resendOnIdle = false) { line ->
+            line.startsWith("PM1 $OP_GAMEPAD_MAPPING_MUTATE ") || line.startsWith("PM1 ERROR")
+        }
+        if (response.startsWith("PM1 ERROR")) {
+            throw IOException("Controller rejected gamepad mapping mutation: $response")
+        }
+        val fields = response.split(' ')
+        val revision = fields.takeIf {
+            it.size == 3 && it[0] == "PM1" && it[1] == OP_GAMEPAD_MAPPING_MUTATE
+        }?.get(2)?.toLongOrNull()
+        if (revision == null || revision !in 0..0xffff_ffffL) {
+            throw IOException("Invalid gamepad mapping mutation response: $response")
+        }
+        return revision
+    }
+
+    @Throws(IOException::class)
+    fun beginGamepadCapture(token: Long, target: GamepadTargetId) {
+        require(token in 1..0xffff_ffffL) { "Gamepad capture token must be nonzero UInt32" }
+        val command = "$OP_BIND_CAPTURE_START $token ${target.value}"
+        val response = requestExpected(command, resendOnIdle = false) { line ->
+            line == "PM1 $command" || line.startsWith("PM1 ERROR")
+        }
+        if (response != "PM1 $command") {
+            throw IOException("Controller rejected gamepad capture: $response")
         }
     }
 
@@ -609,6 +658,8 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         private const val OP_EVENT_ACK = "QX"
         private const val OP_BIND_CAPTURE_START = "ZD"
         private const val OP_BIND_CAPTURE_CANCEL = "ZF"
+        private const val OP_GAMEPAD_MAPPING_QUERY = "ZJ"
+        private const val OP_GAMEPAD_MAPPING_MUTATE = "ZK"
         private const val OP_BLE_OWNER_RESET = BleIds.OWNER_RESET_OPCODE
         private const val OP_CONTEXT_SELECT = "RT"
         private const val OP_INPUT_MODE_SELECT = "RV"

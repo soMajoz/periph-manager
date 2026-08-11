@@ -5,6 +5,10 @@ import com.periphmanager.android.state.DeviceSnapshot
 import com.periphmanager.android.state.ControllerArchiveCodec
 import com.periphmanager.android.state.ControllerMethodVault
 import com.periphmanager.android.state.ControllerProfileEditor
+import com.periphmanager.android.state.GamepadMappingEntry
+import com.periphmanager.android.state.GamepadMutation
+import com.periphmanager.android.state.GamepadSourceId
+import com.periphmanager.android.state.GamepadTargetId
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.nio.charset.StandardCharsets
@@ -18,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class Pm1BleContractTest {
@@ -93,6 +98,77 @@ class Pm1BleContractTest {
                 assertTrue(rig.controller.awaitSubscribeCount(2))
             } finally {
                 repository.close()
+            }
+        }
+    }
+
+    @Test
+    fun usbAndBleShareControllerConfirmedGamepadMappingWithoutOptimisticState() {
+        listOf("USB / CH343", "BLE / bonded owner").forEach { label ->
+            Pm1MemoryRig(autoMappingEvents = false, transportLabel = label).use { rig ->
+                val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+                val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+                try {
+                    repository.attach(rig.client)
+                    val initial = snapshots.awaitSnapshot {
+                        it.connected && !it.synchronizing && it.gamepadMapping != null
+                    }
+                    assertEquals(label, initial.transportLabel)
+                    assertEquals(7, initial.gamepadMapping?.revision)
+
+                    val results = LinkedBlockingQueue<Result<Long>>()
+                    repository.mutateGamepadMapping(
+                        GamepadMutation.add(
+                            7,
+                            GamepadTargetId(2),
+                            GamepadSourceId(0x0104),
+                        ),
+                        results::offer,
+                    )
+                    assertTrue(rig.controller.awaitCommand("ZK 7 0 2 260"))
+                    val beforeEvent = snapshots.awaitSnapshot {
+                        it.status == "Waiting for controller mapping confirmation"
+                    }
+                    assertEquals(7, beforeEvent.gamepadMapping?.revision)
+                    assertNull(results.poll(100, TimeUnit.MILLISECONDS))
+
+                    val busy = LinkedBlockingQueue<Result<Long>>()
+                    repository.mutateGamepadMapping(
+                        GamepadMutation.clearTarget(7, GamepadTargetId(1)),
+                        busy::offer,
+                    )
+                    assertTrue(busy.poll(1, TimeUnit.SECONDS)?.isFailure == true)
+                    assertEquals(7, beforeEvent.gamepadMapping?.revision)
+
+                    rig.controller.emitGamepadMapping()
+                    val confirmed = snapshots.awaitSnapshot { it.gamepadMapping?.revision == 8L }
+                    assertEquals(
+                        GamepadMappingEntry(GamepadTargetId(2), GamepadSourceId(0x0104)),
+                        confirmed.gamepadMapping?.entries?.last(),
+                    )
+                    assertEquals(8, results.poll(1, TimeUnit.SECONDS)?.getOrThrow())
+
+                    val stale = LinkedBlockingQueue<Result<Long>>()
+                    repository.mutateGamepadMapping(
+                        GamepadMutation.clearTarget(7, GamepadTargetId(1)),
+                        stale::offer,
+                    )
+                    assertTrue(stale.poll(1, TimeUnit.SECONDS)?.isFailure == true)
+                    assertEquals(8, confirmed.gamepadMapping?.revision)
+
+                    val captures = LinkedBlockingQueue<Result<GamepadCaptureEvent>>()
+                    repository.beginGamepadCapture(GamepadTargetId(6), captures::offer)
+                    assertTrue(rig.controller.awaitCommand("ZD 1 6"))
+                    rig.controller.emitGamepadCapture(1, 0x0004, 6)
+                    assertEquals(GamepadSourceId(0x0004), captures.poll(1, TimeUnit.SECONDS)?.getOrThrow()?.source)
+
+                    rig.controller.applyPcMappingUpdate(skipSequence = true)
+                    assertTrue(rig.controller.awaitSubscribeCount(2))
+                    assertEquals(9, snapshots.awaitSnapshot { it.gamepadMapping?.revision == 9L }
+                        .gamepadMapping?.revision)
+                } finally {
+                    repository.close()
+                }
             }
         }
     }
@@ -315,6 +391,8 @@ class Pm1BleContractTest {
 
 private class Pm1MemoryRig(
     autoContextEvents: Boolean = true,
+    autoMappingEvents: Boolean = true,
+    transportLabel: String = "BLE",
     archiveBytes: ByteArray? = null,
     initialParams: Map<String, String> = linkedMapOf(
         "sensitivity" to "1.0",
@@ -323,11 +401,12 @@ private class Pm1MemoryRig(
 ) : Closeable {
     private val clientInbound = BleStreamBuffer()
     private val controllerInbound = BleStreamBuffer()
-    private val clientDuplex = MemoryDuplex("BLE", clientInbound, controllerInbound)
+    private val clientDuplex = MemoryDuplex(transportLabel, clientInbound, controllerInbound)
     private val controllerDuplex = MemoryDuplex("fixture", controllerInbound, clientInbound)
     val controller = DeterministicPm1Controller(
         controllerDuplex,
         autoContextEvents,
+        autoMappingEvents,
         archiveBytes,
         initialParams,
     )
@@ -368,6 +447,7 @@ private class MemoryDuplex(
 private class DeterministicPm1Controller(
     private val port: Pm1Duplex,
     private val autoContextEvents: Boolean,
+    private val autoMappingEvents: Boolean,
     archiveBytes: ByteArray?,
     initialParams: Map<String, String>,
 ) : Closeable {
@@ -384,6 +464,10 @@ private class DeterministicPm1Controller(
     private var uploadExpectedCrc = 0L
     private var archiveUpload = ByteArrayOutputStream()
     private val params = LinkedHashMap(initialParams)
+    private var gamepadRevision = 7L
+    private val gamepadEntries = mutableListOf(
+        GamepadMappingEntry(GamepadTargetId(1), GamepadSourceId(0x0004)),
+    )
 
     @Volatile var subscribeCount: Int = 0
         private set
@@ -402,6 +486,27 @@ private class DeterministicPm1Controller(
             "PM1 EVENT boot=3 seq=$sequence type=ZG a=$token b=$usage c=2 d=${label.b64()}\n",
             fragments,
         )
+    }
+
+    fun emitGamepadCapture(token: Long, source: Int, target: Int) {
+        sequence += 1
+        send("PM1 EVENT boot=3 seq=$sequence type=ZG a=$token b=$source c=$target d=\n")
+    }
+
+    fun emitGamepadMapping(skipSequence: Boolean = false) {
+        sequence += if (skipSequence) 2 else 1
+        val payload = gamepadPayload()
+        val crc = CRC32().apply { update(payload) }.value
+        send(
+            "PM1 EVENT boot=3 seq=$sequence type=ZL a=$gamepadRevision b=$crc " +
+                "d=${Base64.getEncoder().encodeToString(payload)}\n",
+        )
+    }
+
+    fun applyPcMappingUpdate(skipSequence: Boolean = false) {
+        gamepadEntries += GamepadMappingEntry(GamepadTargetId(3), GamepadSourceId(0x0005))
+        gamepadRevision += 1
+        emitGamepadMapping(skipSequence)
     }
 
     fun emitParameter(key: String, value: String, skipSequence: Boolean = false) {
@@ -516,6 +621,8 @@ private class DeterministicPm1Controller(
             command == "Q" -> send("PM1 CAPS 1000 500 128 9\n")
             command == "F" -> send("PM1 FW_EMPTY\n")
             command == "G" -> sendArchive()
+            command == "ZJ" -> sendGamepadSnapshot()
+            command.startsWith("ZK ") -> mutateGamepadMapping(command)
             command.startsWith("W ") -> beginArchiveUpload(command)
             command.startsWith("D ") -> appendArchiveUpload(command)
             command == "E" -> finishArchiveUpload()
@@ -555,6 +662,57 @@ private class DeterministicPm1Controller(
             send("D ${Base64.getEncoder().encodeToString(raw)}\n", listOf(3, 7, 1))
         }
         send("PM1 END\n")
+    }
+
+    private fun sendGamepadSnapshot() {
+        val payload = gamepadPayload()
+        val crc = CRC32().apply { update(payload) }.value
+        send("PM1 ZJ $gamepadRevision $crc ${Base64.getEncoder().encodeToString(payload)}\n")
+    }
+
+    private fun mutateGamepadMapping(command: String) {
+        val parts = command.split(' ')
+        val expected = parts.getOrNull(1)?.toLongOrNull()
+        val operation = parts.getOrNull(2)?.toIntOrNull()
+        val target = parts.getOrNull(3)?.toIntOrNull()
+        val source = parts.getOrNull(4)?.toIntOrNull()
+        if (expected != gamepadRevision || operation == null || target == null || source == null) {
+            send("PM1 ERROR stale mapping\n")
+            return
+        }
+        when (operation) {
+            0 -> gamepadEntries += GamepadMappingEntry(GamepadTargetId(target), GamepadSourceId(source))
+            1 -> gamepadEntries.remove(
+                GamepadMappingEntry(GamepadTargetId(target), GamepadSourceId(source)),
+            )
+            2 -> gamepadEntries.removeAll { it.target.value == target }
+            3 -> {
+                gamepadEntries.clear()
+                gamepadEntries += GamepadMappingEntry(GamepadTargetId(1), GamepadSourceId(0x0004))
+            }
+        }
+        gamepadRevision += 1
+        send("PM1 ZK $gamepadRevision\n")
+        if (autoMappingEvents) emitGamepadMapping()
+    }
+
+    private fun gamepadPayload(): ByteArray {
+        val out = ByteArrayOutputStream(16 + gamepadEntries.size * 3)
+        out.write(1)
+        repeat(4) { shift -> out.write(((gamepadRevision shr (shift * 8)) and 0xff).toInt()) }
+        out.write(gamepadEntries.size)
+        gamepadEntries.forEach { entry ->
+            out.write(entry.target.value)
+            out.write(entry.source.value and 0xff)
+            out.write((entry.source.value shr 8) and 0xff)
+        }
+        listOf(256, 2048, 256, 32767).forEach { value ->
+            out.write(value and 0xff)
+            out.write((value shr 8) and 0xff)
+        }
+        out.write(0)
+        out.write(0)
+        return out.toByteArray()
     }
 
     private fun beginArchiveUpload(command: String) {

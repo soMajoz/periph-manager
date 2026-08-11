@@ -1,5 +1,8 @@
 package com.periphmanager.android.transport
 
+import com.periphmanager.android.state.GamepadMappingCodec
+import com.periphmanager.android.state.GamepadSourceId
+import com.periphmanager.android.state.GamepadTargetId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -87,6 +90,30 @@ class ControllerEventTest {
             BindCaptureEvent(9, 23, 41, 57, 1, "Caps Lock"),
             ControllerEventParser.parse(
                 "PM1 EVENT boot=9 seq=23 type=ZG a=41 b=57 c=1 d=Q2FwcyBMb2Nr",
+            ),
+        )
+    }
+
+    @Test
+    fun parsesTargetAwareGamepadCaptureAndConfirmedMappingEvents() {
+        assertEquals(
+            GamepadCaptureEvent(9, 24, 77, GamepadSourceId(0x0104), GamepadTargetId(6)),
+            ControllerEventParser.parse(
+                "PM1 EVENT boot=9 seq=24 type=ZG a=77 b=260 c=6 d=",
+            ),
+        )
+
+        val payload = byteArrayOf(
+            1, 7, 0, 0, 0, 0,
+            0, 1, 0, 8,
+            0, 1, -1, 127, 0, 0,
+        )
+        val encoded = java.util.Base64.getEncoder().encodeToString(payload)
+        val crc = java.util.zip.CRC32().apply { update(payload) }.value
+        assertEquals(
+            GamepadMappingEvent(9, 25, GamepadMappingCodec.decodePayload(payload)),
+            ControllerEventParser.parse(
+                "PM1 EVENT boot=9 seq=25 type=ZL a=7 b=$crc d=$encoded",
             ),
         )
     }

@@ -1,5 +1,9 @@
 package com.periphmanager.android.transport
 
+import com.periphmanager.android.state.GamepadMappingCodec
+import com.periphmanager.android.state.GamepadMappingSnapshot
+import com.periphmanager.android.state.GamepadSourceId
+import com.periphmanager.android.state.GamepadTargetId
 import java.nio.charset.StandardCharsets
 
 sealed interface ControllerEvent {
@@ -98,6 +102,20 @@ data class BindCaptureEvent(
     val label: String,
 ) : ControllerEvent
 
+data class GamepadCaptureEvent(
+    override val bootId: Int,
+    override val sequence: Int,
+    val token: Long,
+    val source: GamepadSourceId,
+    val target: GamepadTargetId,
+) : ControllerEvent
+
+data class GamepadMappingEvent(
+    override val bootId: Int,
+    override val sequence: Int,
+    val snapshot: GamepadMappingSnapshot,
+) : ControllerEvent
+
 data class RawControllerEvent(
     override val bootId: Int,
     override val sequence: Int,
@@ -169,6 +187,22 @@ object ControllerEventParser {
                 dmaHeapBytes = values.nonNegativeLong("heap_dma"),
                 externalHeapBytes = values.nonNegativeLong("heap_ext"),
             )
+            type == "ZL" -> GamepadMappingEvent(
+                bootId = boot,
+                sequence = sequence,
+                snapshot = GamepadMappingCodec.decodeEnvelope(
+                    values.requiredUnsignedLong("a"),
+                    values.requiredUnsignedLong("b"),
+                    values["d"].orEmpty(),
+                ),
+            )
+            type == "ZG" && values["d"].orEmpty().isEmpty() -> GamepadCaptureEvent(
+                bootId = boot,
+                sequence = sequence,
+                token = values.requiredUnsignedLong("a"),
+                source = GamepadSourceId(values["b"]?.toIntOrNull() ?: error("Invalid gamepad source")),
+                target = GamepadTargetId(values["c"]?.toIntOrNull() ?: error("Invalid gamepad target")),
+            )
             type == "ZG" -> BindCaptureEvent(
                 bootId = boot,
                 sequence = sequence,
@@ -195,6 +229,12 @@ object ControllerEventParser {
         val encoded = this[key] ?: return 0L
         val value = encoded.toLongOrNull()
         require(value != null && value >= 0L) { "Invalid controller event integer: $key" }
+        return value
+    }
+
+    private fun Map<String, String>.requiredUnsignedLong(key: String): Long {
+        val value = this[key]?.toLongOrNull()
+        require(value != null && value in 0..0xffff_ffffL) { "Invalid controller event integer: $key" }
         return value
     }
 
