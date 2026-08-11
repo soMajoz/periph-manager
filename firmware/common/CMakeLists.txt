@@ -292,3 +292,30 @@ else()
     target_compile_options(test_ble_notification_state PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME ble_notification_state COMMAND test_ble_notification_state)
+
+add_executable(test_pm_gamepad_state
+    pm_gamepad_state.c
+    tests/test_pm_gamepad_state.c
+)
+target_include_directories(test_pm_gamepad_state PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_pm_gamepad_state PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_pm_gamepad_state PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_pm_gamepad_state PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME pm_gamepad_state COMMAND test_pm_gamepad_state)
+
+add_executable(test_pm_gamepad_link
+    pm_gamepad_state.c
+    pm_gamepad_link.c
+    tests/test_pm_gamepad_link.c
+)
+target_include_directories(test_pm_gamepad_link PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_pm_gamepad_link PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_pm_gamepad_link PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_pm_gamepad_link PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME pm_gamepad_link COMMAND test_pm_gamepad_link)
