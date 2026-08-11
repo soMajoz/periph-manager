@@ -13,6 +13,9 @@ fn composite_artifacts_keep_pm1_and_add_optional_input_interfaces() {
         std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c").expect("bridge source");
     assert!(bridge.contains("MOUSE_FLAG_JOYSTICK"));
     assert!(bridge.contains("xinput_device_submit"));
+    assert!(bridge.contains("xinput_output_service_stale"));
+    assert!(bridge.contains("PM_GAMEPAD_FRAME_SYNC"));
+    assert!(!bridge.contains("ITF_NUM_GAMEPAD"));
 
     let controller = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
         .expect("controller source");
@@ -23,6 +26,24 @@ fn composite_artifacts_keep_pm1_and_add_optional_input_interfaces() {
     assert!(!controller.contains("SET ACTIVE_GAME"));
     assert!(controller.contains("active_apex"));
     assert!(controller.contains("active_rust"));
+}
+
+#[test]
+fn permanent_composite_keeps_all_four_functions_across_mode_changes() {
+    let header = std::fs::read_to_string(
+        "firmware/rp2040_mouse_bridge/src/usb_descriptors.h",
+    )
+    .expect("composite interface header");
+    let xinput = std::fs::read_to_string(
+        "firmware/rp2040_mouse_bridge/src/xinput_descriptors.c",
+    )
+    .expect("XInput descriptor source");
+    assert!(header.contains("ITF_NUM_MOUSE"));
+    assert!(header.contains("ITF_NUM_VENDOR"));
+    assert!(header.contains("ITF_NUM_KEYBOARD"));
+    assert!(header.contains("ITF_NUM_XINPUT_CONTROL"));
+    assert!(header.contains("ITF_NUM_XINPUT_SECURITY"));
+    assert!(xinput.contains("XUSB10"));
 }
 
 #[test]

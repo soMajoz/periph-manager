@@ -400,3 +400,24 @@ else()
     target_compile_options(test_gamepad_store PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME gamepad_store COMMAND test_gamepad_store)
+
+add_executable(test_xinput_integration
+    pm_gamepad_state.c
+    pm_gamepad_link.c
+    pm_gamepad_mapping.c
+    ../esp32s3_controller/main/gamepad_runtime.cpp
+    ../rp2040_mouse_bridge/src/xinput_output.c
+    tests/test_xinput_integration.cpp
+)
+target_include_directories(test_xinput_integration PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp32s3_controller/main
+    ${CMAKE_CURRENT_SOURCE_DIR}/../rp2040_mouse_bridge/src
+)
+target_compile_features(test_xinput_integration PRIVATE c_std_11 cxx_std_11)
+if(MSVC)
+    target_compile_options(test_xinput_integration PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_xinput_integration PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME xinput_integration COMMAND test_xinput_integration)

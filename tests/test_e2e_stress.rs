@@ -1,5 +1,11 @@
 // tests/test_e2e_stress.rs
 use periph_manager::buffer_norm::normalize_hid_read;
+use std::fs;
+use std::path::PathBuf;
+
+fn workspace_file(relative: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)
+}
 
 #[test]
 fn test_continuous_packet_normalization_under_stress() {
@@ -84,4 +90,17 @@ fn test_continuous_packet_normalization_under_stress() {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn xinput_stress_is_one_hour_equivalent_and_ends_neutral() {
+    let source = fs::read_to_string(workspace_file(
+        "firmware/common/tests/test_xinput_integration.cpp",
+    ))
+    .expect("XInput integration stress source");
+    assert!(source.contains("constexpr uint32_t kTicks = 3600000U"));
+    assert!(source.contains("assert(mailbox_depth <= 2U)"));
+    assert!(source.contains("assert(next.revision > previous_revision)"));
+    assert!(source.contains("assert(stale_neutrals == 1U)"));
+    assert!(source.contains("assert(report_is_neutral(harness.last_report))"));
 }

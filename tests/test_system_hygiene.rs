@@ -219,6 +219,51 @@ fn game_navigation_uses_body_navigation_and_arrow_menu_with_progress_modal() {
 }
 
 #[test]
+fn superseded_generic_gamepad_paths_and_local_binding_authority_are_absent() {
+    let active_sources = [
+        "firmware/rp2040_mouse_bridge/src/main.c",
+        "firmware/rp2040_mouse_bridge/src/usb_descriptors.c",
+        "firmware/rp2040_mouse_bridge/src/usb_descriptors.h",
+        "firmware/rp2040_mouse_bridge/src/aux_interfaces.c",
+        "firmware/rp2040_mouse_bridge/src/aux_interfaces.h",
+        "firmware/esp32s3_controller/main/main.cpp",
+        "src/main.rs",
+        "src/gamepad_binder.rs",
+        "android/app/src/main/java/com/periphmanager/android/ui/GamepadBinderState.kt",
+        "android/app/src/main/java/com/periphmanager/android/ui/GamepadBinderRenderer.kt",
+    ];
+    let forbidden = [
+        "TUD_HID_REPORT_DESC_GAMEPAD",
+        "CFG_TUD_HID_EP_BUFSIZE_GAMEPAD",
+        "bridge_queue_gamepad_report",
+        "joystick_axis_from_delta",
+        "ITF_NUM_GAMEPAD",
+        "PadForge",
+        "GetAsyncKeyState",
+        "SetWindowsHookEx",
+        "RegisterRawInputDevices",
+    ];
+    for relative in active_sources {
+        let path = workspace_file(relative);
+        if !path.exists() {
+            continue;
+        }
+        let source = fs::read_to_string(&path).expect("active implementation source");
+        for term in forbidden {
+            assert!(!source.contains(term), "{relative} still contains {term}");
+        }
+    }
+
+    let android_state = fs::read_to_string(workspace_file(
+        "android/app/src/main/java/com/periphmanager/android/state/GamepadMapping.kt",
+    ))
+    .expect("Android mapping model");
+    assert!(!android_state.contains("SharedPreferences"));
+    assert!(!android_state.contains("KeyEvent"));
+    assert!(!android_state.contains("Accessibility"));
+}
+
+#[test]
 fn main_gui_keeps_telegram_and_excludes_system_auditor() {
     let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
     assert!(main.contains("mod bot_service;"));
