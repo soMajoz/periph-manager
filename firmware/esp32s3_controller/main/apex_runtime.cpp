@@ -37,6 +37,10 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
+// Mouse-mode jitter uses 3-5 relative counts. The equivalent XInput overlay
+// must clear a normal in-game stick deadzone while remaining far below the
+// radial limit, so one count is 1/16 of the full signed stick range.
+constexpr int16_t JITTER_GAMEPAD_UNIT = 2048;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -51,6 +55,7 @@ struct ApexState {
     bool sequence_enabled = false;
     bool superglide_enabled = false;
     bool quick_rope_enabled = false;
+    bool joystick_output = false;
     bool armor_armed = false;
     bool lmb = false;
     bool rmb = false;
@@ -69,6 +74,9 @@ struct ApexState {
     int64_t next_jitter_us = 0;
     uint32_t physical_mouse_generation = 0;
     uint32_t jitter_scheduler_seen_generation = 0;
+    int16_t gamepad_right_x = 0;
+    int16_t gamepad_right_y = 0;
+    bool gamepad_output_pending = false;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
     uint8_t armor_step = 0;
@@ -160,6 +168,30 @@ void reset_jitter_schedule()
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.next_jitter_us = 0;
+    if (state.gamepad_right_x != 0 || state.gamepad_right_y != 0) {
+        state.gamepad_right_x = 0;
+        state.gamepad_right_y = 0;
+        state.gamepad_output_pending = true;
+    }
+}
+
+uint32_t keyboard_gamepad_target_bits()
+{
+    uint32_t bits = 0;
+    if ((state.keyboard_report[0] & MOD_LSHIFT) != 0U) {
+        bits |= APEX_GAMEPAD_TARGET_SHIFT;
+    }
+    for (size_t index = 2; index < sizeof(state.keyboard_report); ++index) {
+        switch (state.keyboard_report[index]) {
+        case KEY_E: bits |= APEX_GAMEPAD_TARGET_E; break;
+        case KEY_W: bits |= APEX_GAMEPAD_TARGET_W; break;
+        case KEY_C: bits |= APEX_GAMEPAD_TARGET_CROUCH; break;
+        case KEY_TAB: bits |= APEX_GAMEPAD_TARGET_TAB; break;
+        case KEY_SPACE: bits |= APEX_GAMEPAD_TARGET_SPACE; break;
+        default: break;
+        }
+    }
+    return bits;
 }
 
 bool take_due_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
@@ -310,7 +342,7 @@ int16_t scale_armor_delta(int16_t delta)
 
 void start_armor(int64_t now_us)
 {
-    if (state.armor_active) return;
+    if (state.armor_active || state.joystick_output) return;
     state.pending_one_shot = ACTION_NONE;
     if (state.keyboard_action != ACTION_NONE || !state.keys_released ||
         !report_is_neutral()) {
@@ -457,6 +489,9 @@ void apex_runtime_reset()
     const bool release_needed = runtime_initialized && !state.keys_released;
     const bool mouse_release_needed = runtime_initialized &&
                                       state.generated_mouse_buttons != 0;
+    const bool gamepad_release_needed = runtime_initialized &&
+        (keyboard_gamepad_target_bits() != 0U ||
+         state.gamepad_right_x != 0 || state.gamepad_right_y != 0);
     state = ApexState{};
     runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
@@ -471,6 +506,7 @@ void apex_runtime_reset()
         state.mouse_release_pending = true;
         state.mouse_release_due_us = 0;
     }
+    if (gamepad_release_needed) state.gamepad_output_pending = true;
     mark_changed();
 }
 
@@ -516,12 +552,23 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
     return true;
 }
 
+void apex_runtime_set_joystick_output(bool enabled, int64_t now_us)
+{
+    if (now_us >= 0) state.last_now_us = now_us;
+    if (state.joystick_output == enabled) return;
+    state.joystick_output = enabled;
+    if (enabled) cancel_armor(state.last_now_us);
+    reset_jitter_schedule();
+}
+
 void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
                                   int8_t wheel, int64_t now_us,
-                                  int16_t *overlay_x, int16_t *overlay_y)
+                                  int16_t *overlay_x, int16_t *overlay_y,
+                                  bool joystick_output)
 {
     int16_t jitter_x = 0;
     int16_t jitter_y = 0;
+    apex_runtime_set_joystick_output(joystick_output, now_us);
     if (now_us >= 0) state.last_now_us = now_us;
     ++state.physical_mouse_generation;
     if (dx != 0 || dy != 0) {
@@ -542,7 +589,10 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
             state.jitter_step = 0;
             state.next_jitter_us = state.last_now_us;
         }
-        (void)take_due_jitter_delta(state.last_now_us, &jitter_x, &jitter_y);
+        if (!joystick_output) {
+            (void)take_due_jitter_delta(state.last_now_us,
+                                        &jitter_x, &jitter_y);
+        }
     }
     for (uint8_t button = 0; button < 8; ++button) {
         const uint8_t mask = static_cast<uint8_t>(1u << button);
@@ -719,6 +769,51 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
     return take_due_jitter_delta(now_us, &output->x, &output->y);
 }
 
+bool apex_runtime_take_gamepad_output(int64_t now_us,
+                                      ApexGamepadOutput *output)
+{
+    if (output == nullptr || now_us < 0) return false;
+    state.last_now_us = now_us;
+    *output = ApexGamepadOutput{};
+
+    bool changed = false;
+    if (state.keyboard_pending) {
+        state.keyboard_pending = false;
+        changed = true;
+    }
+
+    if (!jitter_gate_active()) {
+        reset_jitter_schedule();
+    } else {
+        if (!state.jitter_engaged) {
+            state.jitter_engaged = true;
+            state.jitter_step = 0;
+            state.next_jitter_us = now_us;
+        }
+        int16_t delta_x = 0;
+        int16_t delta_y = 0;
+        if (take_due_jitter_delta(now_us, &delta_x, &delta_y)) {
+            state.gamepad_right_x = static_cast<int16_t>(
+                delta_x * JITTER_GAMEPAD_UNIT);
+            state.gamepad_right_y = static_cast<int16_t>(
+                delta_y * JITTER_GAMEPAD_UNIT);
+            changed = true;
+        }
+    }
+
+    if (state.gamepad_output_pending) {
+        state.gamepad_output_pending = false;
+        changed = true;
+    }
+    if (!changed) return false;
+
+    output->right_x = state.gamepad_right_x;
+    output->right_y = state.gamepad_right_y;
+    output->target_bits = keyboard_gamepad_target_bits();
+    output->pending = true;
+    return true;
+}
+
 uint8_t apex_runtime_generated_mouse_buttons()
 {
     return state.generated_mouse_buttons;
@@ -735,7 +830,13 @@ void apex_runtime_cancel_generated_output(int64_t now_us)
         !report_is_neutral()) {
         cancel_current_action(state.last_now_us, false);
     }
+    const bool buttons_changed = state.lmb || state.rmb ||
+                                 state.previous_buttons != 0;
+    state.lmb = false;
+    state.rmb = false;
+    state.previous_buttons = 0;
     reset_jitter_schedule();
+    if (buttons_changed) mark_changed();
 }
 
 bool apex_runtime_take_keyboard_report(uint8_t report[8])

@@ -935,13 +935,34 @@ static void gamepad_runtime_on_mouse_event(const MouseEvent &event)
     if (pending) notify_gamepad_tx();
 }
 
+static void gamepad_runtime_on_apex_output(const ApexGamepadOutput &output)
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    const bool applied = gamepad_runtime_set_apex_layer(
+        &gamepad_runtime, &output);
+    const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    if (applied && pending) notify_gamepad_tx();
+}
+
+static void release_generated_keyboard_state();
+
 static bool apply_gamepad_input_mode(bool joystick, void *)
 {
     portENTER_CRITICAL(&gamepad_runtime_mux);
     const bool applied = gamepad_runtime_set_mode(&gamepad_runtime, joystick);
     const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
     portEXIT_CRITICAL(&gamepad_runtime_mux);
-    if (applied && pending) notify_gamepad_tx();
+    if (applied) {
+        if (state_protocol_active_game() != nullptr &&
+            state_protocol_active_game()[0] == 'A') {
+            apex_runtime_set_joystick_output(
+                joystick, esp_timer_get_time());
+            apex_runtime_cancel_generated_output(esp_timer_get_time());
+        }
+        release_generated_keyboard_state();
+        if (pending) notify_gamepad_tx();
+    }
     return applied;
 }
 
@@ -1567,7 +1588,8 @@ static void process_physical_mouse_runtime(MouseEvent &event)
         int16_t overlay_y = 0;
         apex_runtime_on_mouse_report(event.buttons, event.x, event.y,
                                      static_cast<int8_t>(event.wheel),
-                                     event.received_us, &overlay_x, &overlay_y);
+                                     event.received_us, &overlay_x, &overlay_y,
+                                     state_protocol_input_mode_is_joystick());
         event.x = saturating_add_int32_int16(event.x, overlay_x);
         event.y = saturating_add_int32_int16(event.y, overlay_y);
         if (apex_runtime_has_runtime_change()) {
@@ -1748,25 +1770,34 @@ static void mouse_uart_task(void *)
 
         const int64_t now_us = esp_timer_get_time();
         const bool apex_active = state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A';
+        const bool joystick_mode = state_protocol_input_mode_is_joystick();
         if (apex_was_active && !apex_active) {
             // A generated E/Space/W/Shift state belongs only to Apex.  Publish
             // a neutral generated layer on the very first Rust iteration so
             // no synthetic key can remain held across a context switch.
             release_generated_keyboard_state();
             apex_runtime_cancel_generated_output(now_us);
-            ApexMouseOutput release = {};
-            if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
-                const uint8_t physical_buttons =
-                    current_physical_buttons.load(std::memory_order_relaxed);
-                send_mouse_packet({MOUSE_EVENT_REPORT,
-                                   static_cast<uint8_t>(physical_buttons |
-                                                        release.generated_buttons),
-                                   release.x, release.y, 0, 0,
-                                   MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
+            if (joystick_mode) {
+                ApexGamepadOutput release = {};
+                if (apex_runtime_take_gamepad_output(now_us, &release)) {
+                    gamepad_runtime_on_apex_output(release);
+                }
+            } else {
+                ApexMouseOutput release = {};
+                if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
+                    const uint8_t physical_buttons =
+                        current_physical_buttons.load(std::memory_order_relaxed);
+                    send_mouse_packet({MOUSE_EVENT_REPORT,
+                                       static_cast<uint8_t>(physical_buttons |
+                                                            release.generated_buttons),
+                                       release.x, release.y, 0, 0,
+                                       MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
+                }
             }
         }
         apex_was_active = apex_active;
         if (apex_active) {
+            apex_runtime_set_joystick_output(joystick_mode, now_us);
             apex_runtime_tick(now_us);
             if (apex_runtime_has_runtime_change()) {
                 state_protocol_mark_runtime_changed();
@@ -1777,9 +1808,22 @@ static void mouse_uart_task(void *)
         int16_t macro_x = 0;
         int16_t macro_y = 0;
         ApexMouseOutput apex_output = {};
-        const bool has_macro_event = apex_active
-            ? apex_runtime_take_scheduled_mouse_output(now_us, &apex_output)
-            : profile_runtime_take_due(now_us, &macro_x, &macro_y);
+        bool has_macro_event = false;
+        if (apex_active) {
+            if (joystick_mode) {
+                ApexGamepadOutput gamepad_output = {};
+                if (apex_runtime_take_gamepad_output(now_us,
+                                                     &gamepad_output)) {
+                    gamepad_runtime_on_apex_output(gamepad_output);
+                }
+            } else {
+                has_macro_event = apex_runtime_take_scheduled_mouse_output(
+                    now_us, &apex_output);
+            }
+        } else {
+            has_macro_event = profile_runtime_take_due(
+                now_us, &macro_x, &macro_y);
+        }
         if (apex_active && has_macro_event) {
             macro_x = apex_output.x;
             macro_y = apex_output.y;
@@ -1793,7 +1837,7 @@ static void mouse_uart_task(void *)
             send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, 0, 0, 0, 0,
                                MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
         }
-        if (apex_active) {
+        if (apex_active && !joystick_mode) {
             pm_hid_keyboard_report_t generated = {};
             if (apex_runtime_take_keyboard_report(generated.bytes)) {
                 (void)hid_keyboard_layers_set_generated(&keyboard_layers, &generated);

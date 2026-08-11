@@ -50,3 +50,42 @@ fn capslock_physical_hid_edge_is_matched_inside_the_controller() {
     assert!(runtime.contains("copy_binding(static_cast<size_t>(field_id - 12), value)"));
     assert!(runtime.contains("apex_runtime_on_keyboard_binding(bind_id, pressed, now_us)"));
 }
+
+#[test]
+fn joystick_apex_uses_one_generated_xinput_layer_without_mouse_fallback() {
+    let header = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/apex_runtime.hpp",
+    )
+    .expect("Apex header should be readable");
+    let apex = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/apex_runtime.cpp",
+    )
+    .expect("Apex runtime should be readable");
+    let gamepad = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/gamepad_runtime.cpp",
+    )
+    .expect("gamepad runtime should be readable");
+    let main = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/main.cpp",
+    )
+    .expect("controller main should be readable");
+
+    assert!(header.contains("struct ApexGamepadOutput"));
+    assert!(header.contains("uint32_t target_bits"));
+    assert!(header.contains("apex_runtime_take_gamepad_output"));
+    assert!(apex.contains("JITTER_GAMEPAD_UNIT"));
+    assert!(gamepad.contains("gamepad_runtime_set_apex_layer"));
+    assert!(gamepad.contains("pm_gamepad_mapping_apply"));
+    assert!(gamepad.contains("pm_gamepad_radial_compose"));
+    assert!(main.contains("gamepad_runtime_set_apex_layer"));
+
+    let scheduled = main
+        .split("ApexMouseOutput apex_output = {};")
+        .nth(1)
+        .and_then(|tail| tail.split("const uint32_t now = esp_log_timestamp();").next())
+        .expect("Apex output routing block should exist");
+    assert!(scheduled.contains("if (joystick_mode)"));
+    assert!(scheduled.contains("apex_runtime_take_gamepad_output"));
+    assert!(scheduled.contains("apex_runtime_take_scheduled_mouse_output"));
+    assert!(scheduled.contains("send_mouse_packet"));
+}

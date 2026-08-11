@@ -92,6 +92,35 @@ void physical_mouse(uint8_t buttons, int32_t x, int32_t y, int8_t wheel,
     assert(overlay_y == expected_overlay_y);
 }
 
+void physical_mouse_joystick(uint8_t buttons, int32_t x, int32_t y,
+                             int8_t wheel, int64_t now_us)
+{
+    int16_t overlay_x = 91;
+    int16_t overlay_y = -73;
+    apex_runtime_on_mouse_report(buttons, x, y, wheel, now_us,
+                                 &overlay_x, &overlay_y, true);
+    assert(overlay_x == 0);
+    assert(overlay_y == 0);
+}
+
+void expect_gamepad_output(int64_t now_us, int16_t right_x, int16_t right_y,
+                           uint32_t target_bits)
+{
+    ApexGamepadOutput output = {};
+    assert(apex_runtime_take_gamepad_output(now_us, &output));
+    assert(output.pending);
+    assert(output.right_x == right_x);
+    assert(output.right_y == right_y);
+    assert(output.target_bits == target_bits);
+}
+
+void expect_no_gamepad_output(int64_t now_us)
+{
+    ApexGamepadOutput output = {};
+    assert(!apex_runtime_take_gamepad_output(now_us, &output));
+    assert(!output.pending);
+}
+
 void start_armor_at_30_ms(const char *resolution)
 {
     reset_runtime_for_test();
@@ -355,6 +384,85 @@ void test_disconnect_cancel_releases_generated_keyboard_state()
     expect_no_report();
 }
 
+void test_joystick_jitter_has_frame_dwell_and_gate_release()
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(7, "1"));
+
+    physical_mouse_joystick(3, 4, -2, 0, 0);
+    expect_gamepad_output(0, 0, 2048, 0);
+    expect_no_gamepad_output(999);
+    expect_gamepad_output(1000, -6144, 6144, 0);
+    expect_no_gamepad_output(1999);
+    expect_gamepad_output(2000, 6144, -6144, 0);
+
+    // Releasing either gate button must publish the physical-only state by
+    // clearing the generated right-stick overlay exactly once.
+    physical_mouse_joystick(1, 9, 7, 0, 2001);
+    expect_gamepad_output(2001, 0, 0, 0);
+    expect_no_gamepad_output(3000);
+}
+
+void test_joystick_keyboard_edges_expose_mapped_target_bits()
+{
+    reset_runtime_for_test();
+    apex_runtime_on_keyboard_binding(1, true, 0);
+    apex_runtime_tick(0);
+    expect_gamepad_output(0, 0, 0, APEX_GAMEPAD_TARGET_E);
+    expect_no_gamepad_output(3999);
+    apex_runtime_tick(4000);
+    expect_gamepad_output(4000, 0, 0, 0);
+
+    apex_runtime_on_keyboard_binding(1, false, 4001);
+    ApexGamepadOutput redundant = {};
+    (void)apex_runtime_take_gamepad_output(4001, &redundant);
+
+    apex_runtime_on_keyboard_binding(9, true, 5000);
+    apex_runtime_tick(5000);
+    expect_gamepad_output(5000, 0, 0, APEX_GAMEPAD_TARGET_SPACE);
+    apex_runtime_tick(9000);
+    expect_gamepad_output(9000, 0, 0,
+                          APEX_GAMEPAD_TARGET_SPACE |
+                              APEX_GAMEPAD_TARGET_CROUCH);
+    apex_runtime_tick(13000);
+    expect_gamepad_output(13000, 0, 0, APEX_GAMEPAD_TARGET_SPACE);
+    apex_runtime_tick(17000);
+    expect_gamepad_output(17000, 0, 0, 0);
+}
+
+void test_joystick_cancel_and_reset_publish_neutral_generated_layer()
+{
+    reset_runtime_for_test();
+    apex_runtime_on_keyboard_binding(2, true, 0);
+    apex_runtime_tick(0);
+    expect_gamepad_output(0, 0, 0, APEX_GAMEPAD_TARGET_SPACE);
+
+    apex_runtime_cancel_generated_output(1);
+    expect_gamepad_output(1, 0, 0, 0);
+    expect_no_gamepad_output(2);
+
+    apex_runtime_on_keyboard_binding(1, true, 10);
+    apex_runtime_tick(10);
+    expect_gamepad_output(10, 0, 0, APEX_GAMEPAD_TARGET_E);
+    apex_runtime_reset();
+    expect_gamepad_output(11, 0, 0, 0);
+}
+
+void test_joystick_mode_does_not_start_mouse_only_armor_sequence()
+{
+    reset_runtime_for_test();
+    apex_runtime_set_joystick_output(true, 0);
+    physical_mouse_joystick(0, 1, 0, 0, 0);
+    apex_runtime_on_keyboard_binding(4, true, 1);
+    apex_runtime_on_keyboard_binding(6, true, 19999);
+    apex_runtime_on_keyboard_binding(6, false, 20000);
+    expect_no_mouse_report(30000);
+
+    ApexRuntimeSnapshot snapshot = {};
+    assert(apex_runtime_take_runtime_change(&snapshot));
+    assert(snapshot.phase != 5);
+}
+
 } // namespace
 
 int main()
@@ -376,5 +484,9 @@ int main()
     test_armor_suppresses_jitter_overlay();
     test_reset_releases_generated_mouse_button();
     test_disconnect_cancel_releases_generated_keyboard_state();
+    test_joystick_jitter_has_frame_dwell_and_gate_release();
+    test_joystick_keyboard_edges_expose_mapped_target_bits();
+    test_joystick_cancel_and_reset_publish_neutral_generated_layer();
+    test_joystick_mode_does_not_start_mouse_only_armor_sequence();
     return 0;
 }

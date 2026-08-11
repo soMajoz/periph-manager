@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "apex_runtime.hpp"
+
 extern "C" {
 #include "hid_keyboard_state.h"
 #include "pm_gamepad_link.h"
@@ -75,6 +77,8 @@ bool gamepad_runtime_on_mouse(gamepad_runtime_t *runtime,
                               bool disconnect);
 bool gamepad_runtime_set_generated_layer(gamepad_runtime_t *runtime,
                                          const pm_gamepad_state_t *generated);
+bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
+                                    const ApexGamepadOutput *output);
 bool gamepad_runtime_legacy_passthrough_enabled(
     const gamepad_runtime_t *runtime);
 bool gamepad_runtime_has_pending_tx(const gamepad_runtime_t *runtime);

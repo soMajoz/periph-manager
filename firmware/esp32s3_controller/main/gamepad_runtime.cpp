@@ -54,7 +54,19 @@ bool publish_effective(gamepad_runtime_t *runtime)
         (previous.buttons1 & static_cast<uint8_t>(~runtime->effective.buttons1)) != 0U ||
         (previous.buttons2 & static_cast<uint8_t>(~runtime->effective.buttons2)) != 0U ||
         previous.left_trigger > runtime->effective.left_trigger ||
-        previous.right_trigger > runtime->effective.right_trigger;
+        previous.right_trigger > runtime->effective.right_trigger ||
+        (previous.left_x != 0 &&
+         (runtime->effective.left_x == 0 ||
+          (previous.left_x < 0) != (runtime->effective.left_x < 0))) ||
+        (previous.left_y != 0 &&
+         (runtime->effective.left_y == 0 ||
+          (previous.left_y < 0) != (runtime->effective.left_y < 0))) ||
+        (previous.right_x != 0 &&
+         (runtime->effective.right_x == 0 ||
+          (previous.right_x < 0) != (runtime->effective.right_x < 0))) ||
+        (previous.right_y != 0 &&
+         (runtime->effective.right_y == 0 ||
+          (previous.right_y < 0) != (runtime->effective.right_y < 0)));
     if (released && !runtime->release_pending &&
         runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE) {
         runtime->release_state = runtime->effective;
@@ -296,11 +308,70 @@ bool gamepad_runtime_set_generated_layer(gamepad_runtime_t *runtime,
                                          const pm_gamepad_state_t *generated)
 {
     if (runtime == nullptr || generated == nullptr) return false;
+    const bool changed = memcmp(&runtime->generated, generated,
+                                sizeof(*generated)) != 0;
+    if (changed && runtime->mode == GAMEPAD_RUNTIME_MODE_JOYSTICK &&
+        runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE &&
+        !pm_gamepad_is_neutral(&runtime->generated) &&
+        runtime->mailbox.latest_pending && !runtime->release_pending) {
+        // Preserve the previous generated phase if it has not reached the
+        // UART yet. This one bounded slot is enough because Apex advances at
+        // most once per 1 ms frame while a D5 transfer is under 0.2 ms.
+        runtime->release_state = runtime->mailbox.latest;
+        runtime->release_pending = true;
+    }
     runtime->generated = *generated;
     if (runtime->mode == GAMEPAD_RUNTIME_MODE_JOYSTICK) {
         return publish_effective(runtime);
     }
     return true;
+}
+
+bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
+                                    const ApexGamepadOutput *output)
+{
+    pm_gamepad_physical_t sources = {};
+    pm_gamepad_state_t generated = {};
+    size_t key_index = 0;
+    if (runtime == nullptr || output == nullptr || !output->pending ||
+        (output->target_bits & ~static_cast<uint32_t>(
+             APEX_GAMEPAD_TARGET_VALID_MASK)) != 0U) {
+        return false;
+    }
+
+    const auto append_key = [&sources, &key_index](uint8_t usage) {
+        if (key_index < PM_GAMEPAD_PHYSICAL_KEY_SLOTS) {
+            sources.keys[key_index++] = usage;
+        }
+    };
+    if ((output->target_bits & APEX_GAMEPAD_TARGET_E) != 0U) {
+        append_key(PM_GAMEPAD_SOURCE_KEY_E);
+    }
+    if ((output->target_bits & APEX_GAMEPAD_TARGET_W) != 0U) {
+        append_key(PM_GAMEPAD_SOURCE_KEY_W);
+    }
+    if ((output->target_bits & APEX_GAMEPAD_TARGET_TAB) != 0U) {
+        append_key(PM_GAMEPAD_SOURCE_KEY_TAB);
+    }
+    if ((output->target_bits & APEX_GAMEPAD_TARGET_SPACE) != 0U) {
+        append_key(PM_GAMEPAD_SOURCE_KEY_SPACE);
+    }
+    if ((output->target_bits & APEX_GAMEPAD_TARGET_CROUCH) != 0U) {
+        sources.modifiers |= 1U <<
+            (PM_GAMEPAD_SOURCE_KEY_LEFT_CTRL - 0xE0U);
+    }
+    if ((output->target_bits & APEX_GAMEPAD_TARGET_SHIFT) != 0U) {
+        sources.modifiers |= 1U <<
+            (PM_GAMEPAD_SOURCE_KEY_LEFT_SHIFT - 0xE0U);
+    }
+
+    pm_gamepad_mapping_apply(&runtime->mapping, &sources, &generated);
+    pm_gamepad_radial_compose(
+        generated.right_x, generated.right_y,
+        output->right_x, output->right_y,
+        runtime->mapping.radial_max,
+        &generated.right_x, &generated.right_y);
+    return gamepad_runtime_set_generated_layer(runtime, &generated);
 }
 
 bool gamepad_runtime_legacy_passthrough_enabled(
