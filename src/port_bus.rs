@@ -28,6 +28,7 @@ const PM1_MAX_COMMAND_BYTES: usize = 512;
 const PM1_MAX_RESPONSE_BYTES: usize = 2_048;
 const PM1_MAX_TRANSFER_BYTES: usize = 3_500_000;
 const PM1_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTEXT_EVENT_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
 // MI_01's long vendor collection is Report ID 0x11: one report-ID byte plus
 // the 19-byte interrupt payload declared by the RP2040 descriptor. Opening
 // the short 0x10 collection or sending a 64-byte buffer makes Win32 reject
@@ -114,6 +115,28 @@ pub struct ControllerRuntimeStatus {
     pub kinematic_max_us: Option<u32>,
     pub kinematic_late_ticks: Option<u32>,
     pub kinematic_total_ticks: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextExpectation {
+    Game(GameId),
+    InputMode(InputMode),
+}
+
+impl ContextExpectation {
+    fn matches_event(self, event: &ControllerEvent) -> bool {
+        match self {
+            Self::Game(game) => event_matches_context(event, Some(game), None),
+            Self::InputMode(mode) => event_matches_context(event, None, Some(mode)),
+        }
+    }
+
+    fn matches_runtime(self, runtime: &ControllerRuntimeStatus) -> bool {
+        match self {
+            Self::Game(game) => runtime.game == Some(game),
+            Self::InputMode(mode) => runtime.input_mode == Some(mode),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -634,7 +657,11 @@ impl BusInterface {
             if self.event_resync_required {
                 self.subscribe_events(None)?;
             }
-            self.wait_for_context_event(Some(game), None)
+            self.confirm_context_with_runtime(
+                ContextExpectation::Game(game),
+                CONTEXT_EVENT_CONFIRM_TIMEOUT,
+                |bus| bus.runtime_status(),
+            )
         } else {
             Err(format!("Controller rejected context: {response}"))
         }
@@ -678,33 +705,74 @@ impl BusInterface {
         if response != expected {
             return Err(format!("Controller rejected input mode: {response}"));
         }
-        self.wait_for_context_event(None, Some(mode))
+        self.confirm_context_with_runtime(
+            ContextExpectation::InputMode(mode),
+            CONTEXT_EVENT_CONFIRM_TIMEOUT,
+            |bus| bus.runtime_status(),
+        )
     }
 
-    fn wait_for_context_event(&mut self, game: Option<GameId>, mode: Option<InputMode>) -> Result<(), String> {
-        let deadline = Instant::now() + PM1_REPLY_TIMEOUT;
+    fn confirm_context_with_runtime<F>(
+        &mut self,
+        expected: ContextExpectation,
+        event_timeout: Duration,
+        mut runtime_query: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut Self) -> Result<ControllerRuntimeStatus, String>,
+    {
+        let deadline = Instant::now() + event_timeout;
         loop {
-            if let Some(index) = self.event_queue.iter().position(|event| {
-                event_matches_context(event, game, mode)
-            }) {
-                // Events before the matching controller confirmation belong
-                // to the old context. They were ACKed for transport progress,
-                // but must never be replayed into the UI after this method
-                // returns.
-                self.event_queue.drain(..index);
+            if let Some(index) = self
+                .event_queue
+                .iter()
+                .position(|event| expected.matches_event(event))
+            {
+                self.event_queue.drain(..=index);
+                match expected {
+                    ContextExpectation::Game(game) => self.authoritative_game = Some(game),
+                    ContextExpectation::InputMode(mode) => {
+                        self.authoritative_input_mode = Some(mode)
+                    }
+                }
                 return Ok(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err("Controller did not confirm the requested context.".to_string());
+                break;
             }
-            let line = self.receive_transport_line(remaining.min(PM1_REPLY_TIMEOUT))?;
-            if line.starts_with("PM1 EVENT ") {
-                self.accept_event_line(&line);
-            } else if line.starts_with("PM1 ERROR") {
-                return Err(format!("Controller rejected context: {line}"));
+            match self.receive_transport_line(remaining) {
+                Ok(line) if line.starts_with("PM1 EVENT ") => self.accept_event_line(&line),
+                Ok(line) if line.starts_with("PM1 ERROR") => {
+                    return Err(format!("Controller rejected context confirmation: {line}"));
+                }
+                Ok(_) => {}
+                Err(error) if error == "Controller did not answer in time." => break,
+                Err(error) => return Err(error),
             }
         }
+
+        let runtime = runtime_query(self)?;
+        if !expected.matches_runtime(&runtime) {
+            return Err(match expected {
+                ContextExpectation::Game(game) => format!(
+                    "Controller runtime mismatch: requested {}, reported {}.",
+                    game.as_wire(),
+                    runtime.game.map(GameId::as_wire).unwrap_or("UNKNOWN"),
+                ),
+                ContextExpectation::InputMode(mode) => format!(
+                    "Controller runtime mismatch: requested {}, reported {}.",
+                    mode.as_wire(),
+                    runtime
+                        .input_mode
+                        .map(InputMode::as_wire)
+                        .unwrap_or("UNKNOWN"),
+                ),
+            });
+        }
+        self.authoritative_game = runtime.game.or(self.authoritative_game);
+        self.authoritative_input_mode = runtime.input_mode.or(self.authoritative_input_mode);
+        Ok(())
     }
 
     pub fn save_device_archive_with_progress<F: FnMut(usize, usize)>(
@@ -1375,6 +1443,95 @@ mod tests {
 
         assert!(super::event_matches_context(&event, Some(GameId::Apex), None));
         assert!(!super::event_matches_context(&event, Some(GameId::Rust), None));
+    }
+
+    #[test]
+    fn missing_context_event_uses_matching_runtime_as_authority() {
+        let mut bus = super::BusInterface::create_instance();
+        let mut fallback_calls = 0;
+
+        bus.confirm_context_with_runtime(
+            super::ContextExpectation::Game(GameId::Rust),
+            std::time::Duration::ZERO,
+            |_| {
+                fallback_calls += 1;
+                Ok(super::ControllerRuntimeStatus {
+                    game: Some(GameId::Rust),
+                    input_mode: Some(InputMode::Mouse),
+                    macro_enabled: true,
+                    streaming: false,
+                    active_profile: "AK47".to_string(),
+                    crouching: false,
+                    keyboard_crouch: false,
+                    keyboard_ads: false,
+                    kinematic_last_us: None,
+                    kinematic_max_us: None,
+                    kinematic_late_ticks: None,
+                    kinematic_total_ticks: None,
+                })
+            },
+        ).expect("matching runtime must recover a lost context event");
+
+        assert_eq!(fallback_calls, 1);
+        assert_eq!(bus.authoritative_game, Some(GameId::Rust));
+    }
+
+    #[test]
+    fn mismatching_runtime_does_not_confirm_requested_context() {
+        let mut bus = super::BusInterface::create_instance();
+
+        let error = bus.confirm_context_with_runtime(
+            super::ContextExpectation::Game(GameId::Rust),
+            std::time::Duration::ZERO,
+            |_| {
+                Ok(super::ControllerRuntimeStatus {
+                    game: Some(GameId::Apex),
+                    input_mode: Some(InputMode::Mouse),
+                    macro_enabled: true,
+                    streaming: false,
+                    active_profile: String::new(),
+                    crouching: false,
+                    keyboard_crouch: false,
+                    keyboard_ads: false,
+                    kinematic_last_us: None,
+                    kinematic_max_us: None,
+                    kinematic_late_ticks: None,
+                    kinematic_total_ticks: None,
+                })
+            },
+        ).expect_err("a stale Apex runtime must not confirm Rust");
+
+        assert!(error.contains("requested RUST"), "{error}");
+        assert!(error.contains("reported APEX"), "{error}");
+        assert_eq!(bus.authoritative_game, None);
+    }
+
+    #[test]
+    fn missing_input_mode_event_uses_matching_runtime_as_authority() {
+        let mut bus = super::BusInterface::create_instance();
+
+        bus.confirm_context_with_runtime(
+            super::ContextExpectation::InputMode(InputMode::Joystick),
+            std::time::Duration::ZERO,
+            |_| {
+                Ok(super::ControllerRuntimeStatus {
+                    game: Some(GameId::Rust),
+                    input_mode: Some(InputMode::Joystick),
+                    macro_enabled: true,
+                    streaming: false,
+                    active_profile: "AK47".to_string(),
+                    crouching: false,
+                    keyboard_crouch: false,
+                    keyboard_ads: false,
+                    kinematic_last_us: None,
+                    kinematic_max_us: None,
+                    kinematic_late_ticks: None,
+                    kinematic_total_ticks: None,
+                })
+            },
+        ).expect("matching runtime must recover a lost input-mode event");
+
+        assert_eq!(bus.authoritative_input_mode, Some(InputMode::Joystick));
     }
 
     #[test]
