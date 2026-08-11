@@ -10,6 +10,8 @@ mod device_state;
 mod device_sync;
 mod event_dispatcher;
 mod game_context;
+mod gamepad_binder;
+mod gamepad_geometry;
 mod gamepad_mapping;
 mod kinematic;
 mod macro_vault;
@@ -43,6 +45,9 @@ use device_sync::{
 };
 use event_dispatcher::EventDispatcher;
 use game_context::{supported_games, GameId, InputMode, ProtocolContext};
+use gamepad_binder::{render_gamepad_binder, GamepadBinderAction, GamepadBinderState};
+use gamepad_geometry::GamepadGeometry;
+use gamepad_mapping::{GamepadMappingSnapshot, TargetId};
 use macro_vault::MacroVault;
 use port_bus::{BusAbortHandle, BusInterface, ControllerRuntimeStatus, SharedBus};
 use presets::{MacroPreset, PresetStore};
@@ -148,6 +153,10 @@ fn main() -> Result<(), eframe::Error> {
                 saved_control,
                 binding_capture: None,
                 binding_message: String::new(),
+                gamepad_binder: GamepadBinderState::default(),
+                gamepad_geometry: GamepadGeometry::load_embedded()
+                    .expect("embedded Xbox 360 geometry"),
+                gamepad_worker_receiver: None,
                 profile_drag: None,
                 profile_tile_positions: BTreeMap::new(),
                 profile_scroll_offset: 0.0,
@@ -259,6 +268,9 @@ struct PeriphDashboard {
     saved_control: SavedControlState,
     binding_capture: Option<BindCaptureTarget>,
     binding_message: String,
+    gamepad_binder: GamepadBinderState,
+    gamepad_geometry: GamepadGeometry,
+    gamepad_worker_receiver: Option<Receiver<Result<GamepadWorkerResult, String>>>,
     profile_drag: Option<ProfileDragState>,
     profile_tile_positions: BTreeMap<String, egui::Pos2>,
     profile_scroll_offset: f32,
@@ -340,6 +352,14 @@ struct ContextWorkerResult {
 struct ContextWorkerFailure {
     ticket: SelectionTicket<ContextRequest>,
     error: String,
+}
+
+#[derive(Debug)]
+enum GamepadWorkerResult {
+    Refreshed(GamepadMappingSnapshot),
+    CaptureArmed,
+    Confirmed(GamepadMappingSnapshot),
+    Cancelled,
 }
 
 fn rust_context_firmware_or_bundled(firmware: Option<Vec<u8>>) -> Vec<u8> {
@@ -474,6 +494,7 @@ enum BindCaptureTarget {
     MacroToggle,
     Ads,
     Apex(u16),
+    Gamepad(TargetId),
 }
 
 #[derive(Clone)]
@@ -499,11 +520,17 @@ impl eframe::App for PeriphDashboard {
         // otherwise idle; the old 60 ms full-tree repaint consumed a core.
         self.console_log.set_repaint_context(ctx.clone());
         self.poll_device_sync();
+        self.poll_gamepad_worker();
+        self.refresh_gamepad_binder_after_gap();
         self.handle_bind_capture(ctx);
         let blocking_modal_open = self.device_sync.blocks_interaction()
             || self.context_selection.in_flight_target().is_some();
         ctx.request_repaint_after(Duration::from_millis(
-            if self.binding_capture.is_some() || blocking_modal_open {
+            if self.binding_capture.is_some()
+                || blocking_modal_open
+                || self.gamepad_binder.is_open()
+                || self.gamepad_worker_receiver.is_some()
+            {
                 16
             } else {
                 1000
@@ -561,6 +588,11 @@ impl eframe::App for PeriphDashboard {
             });
         self.render_device_sync_modal(ctx);
         self.render_context_change_modal(ctx);
+        let gamepad_actions =
+            render_gamepad_binder(ctx, &mut self.gamepad_binder, &self.gamepad_geometry);
+        for action in gamepad_actions {
+            self.dispatch_gamepad_action(action);
+        }
     }
 }
 
@@ -1102,6 +1134,25 @@ impl PeriphDashboard {
                         .size(11.0)
                         .color(TEXT),
                 );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("XBOX 360 CONTROLLER")
+                        .size(10.0)
+                        .strong()
+                        .color(MUTED),
+                );
+                ui.label(
+                    RichText::new("The controller stores and confirms every physical mapping.")
+                        .size(11.0)
+                        .color(TEXT),
+                );
+                if ui.button("OPEN GAMEPAD BINDINGS").clicked() {
+                    let snapshot = this.bus.lock().confirmed_gamepad_mapping().cloned();
+                    this.gamepad_binder.open(snapshot);
+                    if !this.gamepad_binder.is_fresh() {
+                        this.dispatch_gamepad_action(GamepadBinderAction::Refresh);
+                    }
+                }
                 if let Some(request) = this.context_selection.in_flight_target() {
                     ui.add_space(8.0);
                     ui.label(
@@ -2240,6 +2291,9 @@ impl PeriphDashboard {
         let Some(target) = self.binding_capture.clone() else {
             return;
         };
+        if matches!(target, BindCaptureTarget::Gamepad(_)) {
+            return;
+        }
         if let Some(error) = EventDispatcher::take_capture_error() {
             self.binding_capture = None;
             self.binding_message = format!("Binding capture failed: {error}");
@@ -2303,6 +2357,139 @@ impl PeriphDashboard {
                     self.binding_message = format!("{field_id}: {bind}");
                 }
             }
+            BindCaptureTarget::Gamepad(_) => unreachable!("handled by the gamepad event path"),
+        }
+    }
+
+    fn dispatch_gamepad_action(&mut self, action: GamepadBinderAction) {
+        match action {
+            GamepadBinderAction::Close => {
+                if matches!(self.binding_capture, Some(BindCaptureTarget::Gamepad(_))) {
+                    self.binding_capture = None;
+                    self.start_gamepad_worker(|interface| {
+                        interface.cancel_bind_capture()?;
+                        Ok(GamepadWorkerResult::Cancelled)
+                    });
+                }
+            }
+            GamepadBinderAction::CancelCapture => {
+                self.binding_capture = None;
+                self.start_gamepad_worker(|interface| {
+                    interface.cancel_bind_capture()?;
+                    Ok(GamepadWorkerResult::Cancelled)
+                });
+            }
+            GamepadBinderAction::Refresh => {
+                self.start_gamepad_worker(|interface| {
+                    interface
+                        .gamepad_mapping_snapshot()
+                        .map(GamepadWorkerResult::Refreshed)
+                });
+            }
+            GamepadBinderAction::BeginCapture { token, target } => {
+                if !self.connected {
+                    self.gamepad_binder
+                        .reject_pending("Connect the controller before capturing an input.");
+                    return;
+                }
+                self.binding_capture = Some(BindCaptureTarget::Gamepad(target));
+                self.start_gamepad_worker(move |interface| {
+                    interface.begin_gamepad_capture(token, target)?;
+                    Ok(GamepadWorkerResult::CaptureArmed)
+                });
+            }
+            GamepadBinderAction::Mutate(mutation) => {
+                self.start_gamepad_worker(move |interface| {
+                    interface.mutate_gamepad_mapping(mutation)?;
+                    interface
+                        .confirmed_gamepad_mapping()
+                        .cloned()
+                        .map(GamepadWorkerResult::Confirmed)
+                        .ok_or_else(|| {
+                            "Controller acknowledged a mapping without a confirmed snapshot."
+                                .to_owned()
+                        })
+                });
+            }
+        }
+    }
+
+    fn start_gamepad_worker<F>(&mut self, operation: F)
+    where
+        F: FnOnce(&mut BusInterface) -> Result<GamepadWorkerResult, String> + Send + 'static,
+    {
+        if self.gamepad_worker_receiver.is_some() {
+            self.gamepad_binder
+                .reject_pending("Another controller mapping operation is still running.");
+            return;
+        }
+        if !self.connected {
+            self.gamepad_binder
+                .reject_pending("Connect the controller to edit gamepad mappings.");
+            return;
+        }
+        let bus = self.bus.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.gamepad_worker_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result = operation(&mut bus.lock());
+            let _ = sender.send(result);
+        });
+    }
+
+    fn poll_gamepad_worker(&mut self) {
+        let Some(receiver) = self.gamepad_worker_receiver.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("Controller mapping worker stopped unexpectedly.".to_owned())
+            }
+        };
+        self.gamepad_worker_receiver = None;
+        match result {
+            Ok(GamepadWorkerResult::Refreshed(snapshot)
+            | GamepadWorkerResult::Confirmed(snapshot)) => {
+                self.gamepad_binder.accept_confirmed(snapshot);
+            }
+            Ok(GamepadWorkerResult::CaptureArmed) => {
+                self.binding_message =
+                    "Press an input on the keyboard or mouse connected to ESP32-S3.".to_owned();
+            }
+            Ok(GamepadWorkerResult::Cancelled) => {
+                self.binding_capture = None;
+            }
+            Err(error) => {
+                if matches!(self.binding_capture, Some(BindCaptureTarget::Gamepad(_))) {
+                    self.binding_capture = None;
+                }
+                if error.contains("in time") || error.contains("did not answer") {
+                    self.gamepad_binder.mark_timeout(error.clone());
+                } else {
+                    self.gamepad_binder.reject_pending(error.clone());
+                }
+                self.console_log
+                    .push(ConsoleSource::Sync, ConsoleKind::Error, error);
+            }
+        }
+    }
+
+    fn refresh_gamepad_binder_after_gap(&mut self) {
+        if !self.gamepad_binder.is_open()
+            || !self.gamepad_binder.is_fresh()
+            || self.gamepad_worker_receiver.is_some()
+        {
+            return;
+        }
+        let refresh_required = self
+            .bus
+            .try_lock()
+            .is_some_and(|interface| interface.gamepad_mapping_refresh_required());
+        if refresh_required {
+            let action = self.gamepad_binder.mark_event_gap();
+            self.dispatch_gamepad_action(action);
         }
     }
 
@@ -2841,6 +3028,8 @@ impl PeriphDashboard {
             self.context_selection.cancel();
             self.context_refresh_warning = None;
             self.context_receiver = None;
+            self.gamepad_binder.replace_session();
+            self.gamepad_worker_receiver = None;
             self.rust_profile_firmware_cache = Some(device_sync::bundled_profile_firmware());
             self.install_profile_engine(ProfileEngine::new());
             self.disconnect_requested = true;
@@ -4257,6 +4446,8 @@ impl PeriphDashboard {
                 EventDispatcher::accept_bind_capture(capture.token, capture.label);
             }
             ControllerEvent::GamepadMapping(mapping) => {
+                self.gamepad_binder
+                    .accept_confirmed(mapping.snapshot.clone());
                 self.console_log.push(
                     ConsoleSource::Sync,
                     ConsoleKind::Info,
@@ -4267,6 +4458,13 @@ impl PeriphDashboard {
                 );
             }
             ControllerEvent::GamepadCapture(capture) => {
+                if self.gamepad_binder.accept_capture(
+                    capture.token,
+                    capture.source,
+                    capture.target,
+                ) {
+                    self.binding_capture = None;
+                }
                 self.console_log.push(
                     ConsoleSource::Sync,
                     ConsoleKind::Info,
@@ -4551,6 +4749,10 @@ mod runtime_status_tests {
             saved_control,
             binding_capture: None,
             binding_message: String::new(),
+            gamepad_binder: GamepadBinderState::default(),
+            gamepad_geometry: GamepadGeometry::load_embedded()
+                .expect("embedded Xbox 360 geometry"),
+            gamepad_worker_receiver: None,
             profile_drag: None,
             profile_tile_positions: BTreeMap::new(),
             profile_scroll_offset: 0.0,

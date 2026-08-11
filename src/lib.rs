@@ -7,6 +7,7 @@ pub mod context_selection;
 pub mod device_state;
 pub mod device_sync;
 pub mod game_context;
+pub mod gamepad_binder;
 pub mod gamepad_geometry;
 pub mod gamepad_mapping;
 pub mod kinematic;
