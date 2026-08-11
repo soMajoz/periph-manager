@@ -2,14 +2,17 @@
 fn composite_artifacts_keep_pm1_and_add_optional_input_interfaces() {
     let descriptor = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/usb_descriptors.c")
         .expect("descriptor source");
-    assert!(descriptor.contains("TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_VENDOR"));
-    assert!(descriptor.contains("TUD_HID_DESCRIPTOR(ITF_NUM_KEYBOARD"));
-    assert!(descriptor.contains("TUD_HID_DESCRIPTOR(ITF_NUM_GAMEPAD"));
+    let xinput_descriptor =
+        std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/xinput_descriptors.c")
+            .expect("XInput descriptor source");
+    assert!(descriptor.contains("hid_report_desc_mi01[187]"));
+    assert!(descriptor.contains("hid_report_desc_mi02[63]"));
+    assert!(xinput_descriptor.contains("pm_ms_os_10_compat_id_descriptor"));
 
-    let bridge = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c")
-        .expect("bridge source");
+    let bridge =
+        std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c").expect("bridge source");
     assert!(bridge.contains("MOUSE_FLAG_JOYSTICK"));
-    assert!(bridge.contains("ITF_NUM_GAMEPAD"));
+    assert!(bridge.contains("xinput_device_send_neutral"));
 
     let controller = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
         .expect("controller source");

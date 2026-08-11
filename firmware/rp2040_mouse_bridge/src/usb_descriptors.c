@@ -3,26 +3,24 @@
 #include "tusb.h"
 #include "usb_descriptors.h"
 #include "serial_generator.h"
+#include "xinput_descriptors.h"
 
 #define USB_VID 0x046D
 #define USB_PID 0xC08B
 
-static const tusb_desc_device_t device_descriptor = {
-    .bLength = sizeof(tusb_desc_device_t),
-    .bDescriptorType = TUSB_DESC_DEVICE,
-    .bcdUSB = 0x0200,
-    .bDeviceClass = 0x00,
-    .bDeviceSubClass = 0,
-    .bDeviceProtocol = 0,
-    .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
-    .idVendor = USB_VID,
-    .idProduct = USB_PID,
-    .bcdDevice = 0x2703,
-    .iManufacturer = 1,
-    .iProduct = 2,
-    .iSerialNumber = 3,
-    .bNumConfigurations = 1,
+const uint8_t device_descriptor[] = {
+    0x12, 0x01,
+    0x00, 0x02,
+    0x00, 0x00, 0x00,
+    0x40,
+    0x6D, 0x04,
+    0x8B, 0xC0,
+    0x04, 0x27,
+    0x01, 0x02, 0x03, 0x01,
 };
+
+_Static_assert(sizeof(device_descriptor) == sizeof(tusb_desc_device_t),
+               "USB device descriptor length mismatch");
 
 const uint8_t hid_report_desc_mi00[73] = {
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x10,
@@ -69,50 +67,9 @@ const uint8_t hid_report_desc_mi02[63] = {
     0x81, 0x00, 0xC0,
 };
 
-// MI_03: the standard TinyUSB gamepad layout used by the reference host
-// implementation: six signed 8-bit axes, one 8-bit hat and 32 buttons.
-// Keeping this descriptor standard is important: Windows otherwise accepts
-// the interface but ignores the short/mismatched reports.
-const uint8_t hid_report_desc_mi03[] = {
-    TUD_HID_REPORT_DESC_GAMEPAD()
-};
-
-#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + \
-                          TUD_HID_DESC_LEN + \
-                          TUD_HID_INOUT_DESC_LEN + \
-                          TUD_HID_DESC_LEN + \
-                          TUD_HID_DESC_LEN)
-
-static const uint8_t configuration_descriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0x04, CONFIG_TOTAL_LEN,
-                          TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 300),
-
-    // MI_00 (Interface 0): HID Mouse (Boot protocol, EP 1 IN: 8 bytes, 1 ms interval)
-    TUD_HID_DESCRIPTOR(ITF_NUM_MOUSE, 0, HID_ITF_PROTOCOL_MOUSE,
-                       sizeof(hid_report_desc_mi00), EPNUM_MOUSE,
-                       CFG_TUD_HID_EP_BUFSIZE_MOUSE, 1),
-
-    // MI_01 (Interface 1): Vendor / Auxiliary, isolated Interrupt OUT + IN.
-    // HIDAPI's WriteFile path requires a real interrupt OUT endpoint; an
-    // output item in the report descriptor alone is not sufficient on Windows.
-    TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_VENDOR, 0, HID_ITF_PROTOCOL_NONE,
-                             sizeof(hid_report_desc_mi01), EPNUM_VENDOR_OUT,
-                             EPNUM_VENDOR_IN, CFG_TUD_HID_EP_BUFSIZE_VENDOR, 1),
-
-    // MI_02: Boot keyboard kept idle until keyboard routing is enabled.
-    TUD_HID_DESCRIPTOR(ITF_NUM_KEYBOARD, 0, HID_ITF_PROTOCOL_KEYBOARD,
-                       sizeof(hid_report_desc_mi02), EPNUM_KEYBOARD,
-                       CFG_TUD_HID_EP_BUFSIZE_KEYBOARD, 1),
-
-    // MI_03: Generic gamepad/joystick output interface.
-    TUD_HID_DESCRIPTOR(ITF_NUM_GAMEPAD, 0, HID_ITF_PROTOCOL_NONE,
-                       sizeof(hid_report_desc_mi03), EPNUM_GAMEPAD,
-                       CFG_TUD_HID_EP_BUFSIZE_GAMEPAD, 1),
-};
-
 const uint8_t *tud_descriptor_device_cb(void)
 {
-    return (const uint8_t *)&device_descriptor;
+    return device_descriptor;
 }
 
 const uint8_t *tud_hid_descriptor_report_cb(uint8_t instance)
@@ -124,8 +81,6 @@ const uint8_t *tud_hid_descriptor_report_cb(uint8_t instance)
         return hid_report_desc_mi01;
     case ITF_NUM_KEYBOARD:
         return hid_report_desc_mi02;
-    case ITF_NUM_GAMEPAD:
-        return hid_report_desc_mi03;
     default:
         return NULL;
     }
@@ -135,6 +90,12 @@ const uint8_t *tud_descriptor_configuration_cb(uint8_t index)
 {
     (void)index;
     return configuration_descriptor;
+}
+
+bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
+                                const tusb_control_request_t *request)
+{
+    return pm_ms_os_10_vendor_control_xfer(rhport, stage, request);
 }
 
 enum {
@@ -156,6 +117,9 @@ static uint16_t string_descriptor[64];
 const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
 {
     (void)langid;
+    if (index == PM_MS_OS_10_STRING_INDEX) {
+        return pm_ms_os_10_string_descriptor();
+    }
     size_t length = 0;
     if (index == STRID_LANGID) {
         memcpy(&string_descriptor[1], string_descriptors[0], 2);

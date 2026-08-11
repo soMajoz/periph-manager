@@ -22,6 +22,8 @@ add_executable(rp2040_mouse_bridge
     src/ring_buffer.c
     src/serial_generator.c
     src/usb_descriptors.c
+    src/xinput_descriptors.c
+    src/xinput_device.c
 )
 
 pico_generate_pio_header(rp2040_mouse_bridge

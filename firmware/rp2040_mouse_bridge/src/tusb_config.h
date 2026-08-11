@@ -8,7 +8,7 @@
 #define CFG_TUD_MAX_SPEED         OPT_MODE_FULL_SPEED
 #define CFG_TUD_ENDPOINT0_SIZE    64
 
-#define CFG_TUD_HID               4
+#define CFG_TUD_HID               3
 #define CFG_TUD_CDC               0
 #define CFG_TUD_MSC               0
 #define CFG_TUD_MIDI              0
