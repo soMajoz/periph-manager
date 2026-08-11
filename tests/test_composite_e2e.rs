@@ -12,7 +12,7 @@ fn composite_artifacts_keep_pm1_and_add_optional_input_interfaces() {
     let bridge =
         std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c").expect("bridge source");
     assert!(bridge.contains("MOUSE_FLAG_JOYSTICK"));
-    assert!(bridge.contains("xinput_device_send_neutral"));
+    assert!(bridge.contains("xinput_device_submit"));
 
     let controller = std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp")
         .expect("controller source");

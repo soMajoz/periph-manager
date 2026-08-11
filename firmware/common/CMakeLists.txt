@@ -319,3 +319,21 @@ else()
     target_compile_options(test_pm_gamepad_link PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME pm_gamepad_link COMMAND test_pm_gamepad_link)
+
+add_executable(test_xinput_output
+    pm_gamepad_state.c
+    pm_gamepad_link.c
+    ../rp2040_mouse_bridge/src/xinput_output.c
+    tests/test_xinput_output.c
+)
+target_include_directories(test_xinput_output PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../rp2040_mouse_bridge/src
+)
+target_compile_features(test_xinput_output PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_xinput_output PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_xinput_output PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME xinput_output COMMAND test_xinput_output)

@@ -3,14 +3,11 @@
 #include <string.h>
 
 #define OPTIONAL_REPORT_QUEUE_LENGTH 8u
-#define OPTIONAL_REPORT_MAX_BYTES CFG_TUD_HID_EP_BUFSIZE_GAMEPAD
+#define OPTIONAL_REPORT_MAX_BYTES CFG_TUD_HID_EP_BUFSIZE_KEYBOARD
 
 static uint8_t keyboard_reports[OPTIONAL_REPORT_QUEUE_LENGTH][OPTIONAL_REPORT_MAX_BYTES];
-static uint8_t gamepad_reports[OPTIONAL_REPORT_QUEUE_LENGTH][OPTIONAL_REPORT_MAX_BYTES];
 static uint8_t keyboard_read;
 static uint8_t keyboard_write;
-static uint8_t gamepad_read;
-static uint8_t gamepad_write;
 
 static bool queue_report(uint8_t (*queue)[OPTIONAL_REPORT_MAX_BYTES],
                          uint8_t *read, uint8_t *write,
@@ -54,18 +51,6 @@ void bridge_flush_keyboard_reports(void)
 {
     keyboard_read = 0;
     keyboard_write = 0;
-}
-
-bool bridge_queue_gamepad_report(const uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])
-{
-    return queue_report(gamepad_reports, &gamepad_read, &gamepad_write,
-                        report, CFG_TUD_HID_EP_BUFSIZE_GAMEPAD);
-}
-
-bool bridge_take_gamepad_report(uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD])
-{
-    return take_report(gamepad_reports, &gamepad_read, gamepad_write,
-                       report, CFG_TUD_HID_EP_BUFSIZE_GAMEPAD);
 }
 
 uint16_t handle_aux_get_report(uint8_t instance, uint8_t report_id, uint8_t *buffer, uint16_t reqlen, pm1_ring_buffer_t *tx_ring)

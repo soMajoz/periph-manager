@@ -16,6 +16,8 @@ pico_sdk_init()
 add_executable(rp2040_mouse_bridge
     ../common/hid_keyboard_state.c
     ../common/hid_keyboard_led_protocol.c
+    ../common/pm_gamepad_link.c
+    ../common/pm_gamepad_state.c
     src/aux_interfaces.c
     src/main.c
     src/mouse_protocol.c
@@ -24,6 +26,7 @@ add_executable(rp2040_mouse_bridge
     src/usb_descriptors.c
     src/xinput_descriptors.c
     src/xinput_device.c
+    src/xinput_output.c
 )
 
 pico_generate_pio_header(rp2040_mouse_bridge

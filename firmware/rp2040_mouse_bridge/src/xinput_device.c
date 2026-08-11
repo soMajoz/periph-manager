@@ -21,9 +21,7 @@ static uint8_t control_in_endpoint;
 static xinput_out_endpoint_t control_out;
 static xinput_out_endpoint_t audio_out;
 static xinput_out_endpoint_t aux_out;
-static uint8_t neutral_report[XINPUT_REPORT_SIZE] = {
-    0x00, XINPUT_REPORT_SIZE,
-};
+static uint8_t input_report[XINPUT_REPORT_SIZE];
 
 static void xinput_reset_state(void)
 {
@@ -31,6 +29,7 @@ static void xinput_reset_state(void)
     memset(&control_out, 0, sizeof(control_out));
     memset(&audio_out, 0, sizeof(audio_out));
     memset(&aux_out, 0, sizeof(aux_out));
+    memset(input_report, 0, sizeof(input_report));
 }
 
 static void xinput_init(void)
@@ -228,16 +227,22 @@ usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count)
     return xinput_device_driver();
 }
 
-bool xinput_device_send_neutral(void)
+bool xinput_device_ready(void)
 {
-    if (control_in_endpoint == 0 || !tud_ready() ||
-        !usbd_edpt_ready(0, control_in_endpoint) ||
+    return control_in_endpoint != 0 && tud_ready() &&
+           usbd_edpt_ready(0, control_in_endpoint);
+}
+
+bool xinput_device_submit(const pm_xinput_report_t *report)
+{
+    if (report == NULL || !xinput_device_ready() ||
         !usbd_edpt_claim(0, control_in_endpoint)) {
         return false;
     }
-    return usbd_edpt_xfer(0, control_in_endpoint, neutral_report,
-                          sizeof(neutral_report));
+    memcpy(input_report, report, sizeof(input_report));
+    return usbd_edpt_xfer(0, control_in_endpoint, input_report,
+                          sizeof(input_report));
 }
 
-_Static_assert(sizeof(neutral_report) == XINPUT_REPORT_SIZE,
+_Static_assert(sizeof(input_report) == XINPUT_REPORT_SIZE,
                "XInput report must remain 20 bytes");

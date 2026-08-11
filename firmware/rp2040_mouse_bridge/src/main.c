@@ -27,9 +27,11 @@
 #include "hid_keyboard_led_protocol.h"
 #include "hid_keyboard_state.h"
 #include "mouse_protocol.h"
+#include "pm_gamepad_link.h"
 #include "ring_buffer.h"
 #include "usb_descriptors.h"
 #include "xinput_device.h"
+#include "xinput_output.h"
 
 enum {
     // Matches ESP32 UART1. This leaves enough bandwidth for every 1000 Hz
@@ -73,6 +75,8 @@ enum {
     HID_UART_RTS_PIN = 7,
     HID_UART_PROBE = 0xD3,
     HID_UART_PROBE_ACK = 0x3D,
+    GAMEPAD_FRAME_TIMEOUT_MS = 10,
+    GAMEPAD_STALE_TIMEOUT_MS = 100,
 };
 
 #define HID_UART uart1
@@ -103,6 +107,9 @@ typedef struct {
 
 static uart_parser_t control_parser;
 static uart_parser_t hid_parser;
+static pm_gamepad_parser_t gamepad_parser;
+static xinput_output_t xinput_output;
+static uint32_t gamepad_last_rx_time_ms;
 static mouse_event_t event_queue[EVENT_QUEUE_LENGTH];
 static uint8_t queue_read;
 static uint8_t queue_write;
@@ -528,8 +535,42 @@ static void process_control_packet(const uint8_t *packet, size_t length)
     }
 }
 
+static bool consume_gamepad_byte(uint8_t value, uint32_t now)
+{
+    pm_gamepad_state_t state;
+    uint16_t sequence = 0;
+    uint8_t flags = 0;
+
+    if (gamepad_parser.count > 0 &&
+        (now - gamepad_last_rx_time_ms) > GAMEPAD_FRAME_TIMEOUT_MS) {
+        pm_gamepad_parser_init(&gamepad_parser);
+    }
+    if (gamepad_parser.count == 0 && value != PM_GAMEPAD_FRAME_SYNC) {
+        return false;
+    }
+
+    const pm_gamepad_parse_result_t result = pm_gamepad_parser_consume(
+        &gamepad_parser, value, &state, &sequence, &flags);
+    if (gamepad_parser.count > 0) {
+        gamepad_last_rx_time_ms = now;
+    }
+    if (result == PM_GAMEPAD_PARSE_ACCEPTED) {
+        (void)xinput_output_accept(&xinput_output, now, sequence, flags, &state);
+    }
+    if (result == PM_GAMEPAD_PARSE_REJECTED && gamepad_parser.count == 0 &&
+        (value == MOUSE_PACKET_START ||
+         value == KEYBOARD_PACKET_START)) {
+        // A truncated D5 frame may consume the first byte of the next
+        // physical report as its bad CRC. Re-offer that sync byte to the
+        // A5/B5 parser so gamepad corruption cannot cost physical input.
+        return false;
+    }
+    return true;
+}
+
 static void consume_uart_byte(uart_parser_t *parser, uint8_t value,
-                              bool accept_control, bool accept_hid)
+                              bool accept_control, bool accept_hid,
+                              bool accept_gamepad)
 {
     const uint32_t now = to_ms_since_boot(get_absolute_time());
     if (parser->length > 0 && (now - parser->last_rx_time_ms) > 10) {
@@ -537,6 +578,14 @@ static void consume_uart_byte(uart_parser_t *parser, uint8_t value,
         parser->expected_length = 0;
     }
     parser->last_rx_time_ms = now;
+
+    // A known A5/B5 packet owns the stream until it completes. At an idle
+    // boundary D5 instead owns the full-state parser, so state bytes that
+    // happen to equal A5/B5 cannot create a false physical report.
+    if (accept_gamepad && parser->length == 0 &&
+        consume_gamepad_byte(value, now)) {
+        return;
+    }
 
     if (parser->length == 0) {
         const bool hid_start = accept_hid &&
@@ -592,7 +641,7 @@ static void receive_control_uart(void)
     while (pio_rx_buffer_pop(&value)) {
         // Legacy A5/B5 input is accepted only to permit flashing RP2040
         // before ESP32. New ESP firmware emits only 0x5A on GP0/GP1.
-        consume_uart_byte(&control_parser, value, true, true);
+        consume_uart_byte(&control_parser, value, true, true, false);
     }
 }
 
@@ -600,7 +649,8 @@ static void receive_hid_uart(void)
 {
     while (uart_is_readable(HID_UART)) {
         const uint8_t value = (uint8_t)uart_getc(HID_UART);
-        if (hid_parser.length == 0 && value == HID_UART_PROBE) {
+        if (hid_parser.length == 0 && gamepad_parser.count == 0 &&
+            value == HID_UART_PROBE) {
             const uint8_t received = 1;
             // Report ESP->RP success over the already proven GP1->GPIO18
             // control path. This remains observable even if GP4->GPIO15 is
@@ -610,7 +660,7 @@ static void receive_hid_uart(void)
             uart_putc_raw(HID_UART, HID_UART_PROBE_ACK);
             continue;
         }
-        consume_uart_byte(&hid_parser, value, false, true);
+        consume_uart_byte(&hid_parser, value, false, true, true);
     }
 }
 
@@ -764,11 +814,30 @@ static void flush_optional_hid_output(void)
 
 }
 
+static void flush_xinput_output(void)
+{
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+    pm_xinput_report_t report;
+
+    if (xinput_output_service_stale(&xinput_output, now,
+                                    GAMEPAD_STALE_TIMEOUT_MS)) {
+        /* A stale link is a session boundary: the ESP may reboot and restart
+         * its sequence at zero while the RP2040 remains mounted. */
+        pm_gamepad_parser_init(&gamepad_parser);
+    }
+    if (xinput_device_ready() && xinput_output_take(&xinput_output, &report) &&
+        !xinput_device_submit(&report)) {
+        xinput_output_retry(&xinput_output);
+    }
+}
+
 int main(void)
 {
     ring_init(&mi01_rx_ring);
     ring_init(&mi01_tx_ring);
     hid_keyboard_output_init(&keyboard_output_state);
+    pm_gamepad_parser_init(&gamepad_parser);
+    xinput_output_init(&xinput_output);
 
     pio_uart_init();
     hid_uart_init();
@@ -787,7 +856,7 @@ int main(void)
         flush_keyboard_led_uart();
         flush_hid_output();
         flush_optional_hid_output();
-        (void)xinput_device_send_neutral();
+        flush_xinput_output();
         process_mi01_transport();
     }
 }
@@ -795,6 +864,8 @@ int main(void)
 void tud_mount_cb(void)
 {
     hid_keyboard_output_force_neutral(&keyboard_output_state);
+    pm_gamepad_parser_init(&gamepad_parser);
+    xinput_output_init(&xinput_output);
     // Establish the reverse RP->ESP path even if Windows does not emit an
     // initial keyboard Output report for this composite device. Subsequent
     // SET_REPORT callbacks replace this neutral value with the actual locks.
@@ -887,6 +958,8 @@ void tud_umount_cb(void)
     // Nothing can be delivered while unmounted. Clear the pending tail;
     // tud_mount_cb() requests a fresh neutral report after enumeration.
     hid_keyboard_output_init(&keyboard_output_state);
+    pm_gamepad_parser_init(&gamepad_parser);
+    xinput_output_init(&xinput_output);
 }
 
 void tud_suspend_cb(bool remote_wakeup_en)

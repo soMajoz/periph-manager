@@ -72,7 +72,39 @@ fn joystick_mode_uses_the_permanent_xinput_driver_instead_of_generic_hid() {
         .expect("RP2040 bridge source should be readable");
 
     assert!(xinput.contains("usbd_app_driver_get_cb"));
-    assert!(xinput.contains("xinput_device_send_neutral"));
-    assert!(bridge.contains("(void)xinput_device_send_neutral();"));
+    assert!(xinput.contains("xinput_device_submit"));
+    assert!(bridge.contains("xinput_device_submit(&report)"));
     assert!(!bridge.contains("tud_hid_n_report(ITF_NUM_GAMEPAD"));
+}
+
+#[test]
+fn rp2040_routes_full_state_frames_to_xinput_and_removes_legacy_gamepad_queue() {
+    let bridge = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c")
+        .expect("RP2040 bridge source should be readable");
+    let device = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/xinput_device.c")
+        .expect("RP2040 XInput device source should be readable");
+    let aux = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/aux_interfaces.c")
+        .expect("RP2040 auxiliary source should be readable");
+    let aux_header = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/aux_interfaces.h")
+        .expect("RP2040 auxiliary header should be readable");
+    let descriptors = std::fs::read_to_string("firmware/rp2040_mouse_bridge/src/usb_descriptors.h")
+        .expect("RP2040 descriptor header should be readable");
+    let cmake = std::fs::read_to_string("firmware/rp2040_mouse_bridge/CMakeLists.txt")
+        .expect("RP2040 CMake source should be readable");
+
+    assert!(bridge.contains("pm_gamepad_parser_consume"));
+    assert!(bridge.contains("xinput_output_accept"));
+    assert!(bridge.contains("xinput_output_service_stale"));
+    assert!(bridge.contains("if (xinput_output_service_stale(&xinput_output, now,"));
+    assert!(bridge.contains("pm_gamepad_parser_init(&gamepad_parser);\n    }"));
+    assert!(bridge.contains("xinput_device_submit"));
+    assert!(bridge.contains("result == PM_GAMEPAD_PARSE_REJECTED"));
+    assert!(bridge.contains("value == MOUSE_PACKET_START ||"));
+    assert!(bridge.contains("value == KEYBOARD_PACKET_START"));
+    assert!(device.contains("bool xinput_device_submit"));
+    assert!(cmake.contains("../common/pm_gamepad_link.c"));
+    assert!(cmake.contains("src/xinput_output.c"));
+    assert!(!aux.contains("gamepad_reports"));
+    assert!(!aux_header.contains("bridge_queue_gamepad_report"));
+    assert!(!descriptors.contains("CFG_TUD_HID_EP_BUFSIZE_GAMEPAD"));
 }

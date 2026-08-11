@@ -13,7 +13,5 @@ bool handle_aux_set_report(uint8_t instance, uint8_t report_id, const uint8_t *b
 bool bridge_queue_keyboard_report(const uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD]);
 bool bridge_take_keyboard_report(uint8_t report[CFG_TUD_HID_EP_BUFSIZE_KEYBOARD]);
 void bridge_flush_keyboard_reports(void);
-bool bridge_queue_gamepad_report(const uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD]);
-bool bridge_take_gamepad_report(uint8_t report[CFG_TUD_HID_EP_BUFSIZE_GAMEPAD]);
 
 #endif // AUX_INTERFACES_H
