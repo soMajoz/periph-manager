@@ -120,7 +120,7 @@ fn main() -> Result<(), eframe::Error> {
             let profile_status =
                 "Connect the controller to load its PMFW profile package.".to_string();
             let selected_profile = saved_control.selected_weapon.clone().unwrap_or_default();
-            Ok(Box::new(TelebotDashboard {
+            Ok(Box::new(PeriphDashboard {
                 state,
                 bus,
                 bus_abort,
@@ -225,7 +225,7 @@ fn setup_custom_styles(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-struct TelebotDashboard {
+struct PeriphDashboard {
     state: SharedState,
     bus: SharedBus,
     bus_abort: BusAbortHandle,
@@ -293,7 +293,7 @@ struct TelebotDashboard {
     apex_action_binds_scroll_drag_grab: Option<f32>,
 }
 
-impl Drop for TelebotDashboard {
+impl Drop for PeriphDashboard {
     fn drop(&mut self) {
         runtime_storage::cleanup();
     }
@@ -491,7 +491,7 @@ struct ProfileTileEvents {
     clear_bind: bool,
 }
 
-impl eframe::App for TelebotDashboard {
+impl eframe::App for PeriphDashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Controller readers and UI actions wake the context through
         // ConsoleLog. Keep only a slow safety repaint when the window is
@@ -563,7 +563,7 @@ impl eframe::App for TelebotDashboard {
     }
 }
 
-impl TelebotDashboard {
+impl PeriphDashboard {
     fn render_navigation(&mut self, ui: &mut egui::Ui) {
         let gap = ui.spacing().item_spacing.x;
         let slot_width = ((ui.available_width() - gap * 5.0).max(0.0)) / 6.0;
@@ -4136,7 +4136,7 @@ mod profile_grid_tests {
     }
 }
 
-impl TelebotDashboard {
+impl PeriphDashboard {
     fn game_selection_active(&self) -> bool {
         matches!(
             self.context_selection.in_flight_target(),
@@ -4492,7 +4492,7 @@ mod runtime_status_tests {
     use super::*;
     use std::sync::Arc;
 
-    fn dashboard_fixture() -> TelebotDashboard {
+    fn dashboard_fixture() -> PeriphDashboard {
         let profile_engine = ProfileEngine::from_bytes(include_bytes!(
             "../firmware/profile_packages/rust_universal_modules.pmfw"
         ))
@@ -4504,7 +4504,7 @@ mod runtime_status_tests {
         };
         let bus = Arc::new(Mutex::new(BusInterface::create_instance()));
         let bus_abort = bus.lock().abort_handle();
-        TelebotDashboard {
+        PeriphDashboard {
             state: Arc::new(Mutex::new(ControllerConfig::default())),
             bus,
             bus_abort,
@@ -4875,9 +4875,9 @@ fn render_panel_card<F>(
     description: &str,
     min_content_height: f32,
     content: F,
-    app: &mut TelebotDashboard,
+    app: &mut PeriphDashboard,
 ) where
-    F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+    F: FnOnce(&mut egui::Ui, &mut PeriphDashboard),
 {
     render_panel_card_impl(
         ui,
@@ -4899,10 +4899,10 @@ fn render_two_column_row<L, R>(
     fill_height: bool,
     left: L,
     right: R,
-    app: &mut TelebotDashboard,
+    app: &mut PeriphDashboard,
 ) where
-    L: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
-    R: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+    L: FnOnce(&mut egui::Ui, &mut PeriphDashboard),
+    R: FnOnce(&mut egui::Ui, &mut PeriphDashboard),
 {
     let gap = ui.spacing().item_spacing.x;
     let column_width = ((ui.available_width() - gap).max(0.0)) / 2.0;
@@ -4931,9 +4931,9 @@ fn render_fill_panel_card<F>(
     description: &str,
     min_content_height: f32,
     content: F,
-    app: &mut TelebotDashboard,
+    app: &mut PeriphDashboard,
 ) where
-    F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+    F: FnOnce(&mut egui::Ui, &mut PeriphDashboard),
 {
     render_panel_card_impl(
         ui,
@@ -4953,9 +4953,9 @@ fn render_panel_card_impl<F>(
     min_content_height: f32,
     fill_remaining_height: bool,
     content: F,
-    app: &mut TelebotDashboard,
+    app: &mut PeriphDashboard,
 ) where
-    F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
+    F: FnOnce(&mut egui::Ui, &mut PeriphDashboard),
 {
     Frame::default()
         .fill(SURFACE)

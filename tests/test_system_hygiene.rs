@@ -214,8 +214,32 @@ fn game_navigation_uses_body_navigation_and_arrow_menu_with_progress_modal() {
     assert!(main.contains("menu_button"));
     assert!(main.contains("game_navigation_arrow"));
     assert!(main.contains("render_context_change_modal"));
-    assert!(main.contains("pending_context_request.is_some()"));
+    assert!(main.contains("context_selection.in_flight_target()"));
     assert!(!main.contains("game_navigation_dropdown"));
+}
+
+#[test]
+fn main_gui_keeps_telegram_and_excludes_system_auditor() {
+    let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
+    assert!(main.contains("mod bot_service;"));
+    assert!(main.contains("mod cli_console;"));
+    assert!(!main.contains("mod sys_auditor;"));
+    assert!(!main.contains("#[path = \"sys_auditor.rs\"]"));
+}
+
+#[test]
+fn auditor_module_is_owned_only_by_dedicated_binaries() {
+    let pc = fs::read_to_string(workspace_file("src/bin/pc_auditor.rs")).unwrap();
+    let viewer = fs::read_to_string(workspace_file("src/bin/audit_viewer.rs")).unwrap();
+    assert!(pc.contains("mod sys_auditor;"));
+    assert!(viewer.contains("mod sys_auditor;"));
+}
+
+#[test]
+fn desktop_dashboard_uses_product_neutral_internal_name() {
+    let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
+    assert!(main.contains("struct PeriphDashboard"));
+    assert!(!main.contains("TelebotDashboard"));
 }
 
 #[test]
@@ -236,7 +260,8 @@ fn apex_connection_sync_does_not_restore_rust_pmfw_or_hot_namespace() {
     assert!(source.contains("let apex_context = controller_game == GameId::Apex;"));
     assert!(source.contains("DeviceSyncResult::ContextReady"));
     assert!(source.contains("Reading saved Apex controller settings"));
-    assert!(source.contains("a missing Rust archive must\n                                // never make an Apex connection fail"));
+    assert!(source.contains("a missing Rust archive must"));
+    assert!(source.contains("never make an Apex connection fail"));
     assert!(source.contains("if apex_context {"));
     assert!(source.contains("if firmware.is_some()"));
 }
