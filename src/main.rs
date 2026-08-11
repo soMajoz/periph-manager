@@ -1,10 +1,11 @@
-mod cli_console;
 mod apex_state;
-mod controller_events;
+mod app_state;
 mod bot_service;
 mod buffer_norm;
-mod app_state;
+mod cli_console;
 mod console_log;
+mod context_selection;
+mod controller_events;
 mod device_state;
 mod device_sync;
 mod event_dispatcher;
@@ -12,9 +13,9 @@ mod game_context;
 mod kinematic;
 mod macro_vault;
 mod port_bus;
-mod profile_firmware;
-mod profile_engine;
 mod presets;
+mod profile_engine;
+mod profile_firmware;
 mod runtime_storage;
 mod vector_profiles;
 
@@ -24,17 +25,23 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::{self, pos2, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2};
+use eframe::egui::{
+    self, pos2, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2,
+};
 use parking_lot::Mutex;
 
-use event_dispatcher::EventDispatcher;
-use controller_events::ControllerEvent;
 use apex_state::{ApexResolution, ApexSettings};
-use game_context::{supported_games, GameId, InputMode, ProtocolContext};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
+use context_selection::{Completion, SelectionCoordinator, SelectionTicket};
+use controller_events::ControllerEvent;
 use device_state::RestoredState;
-use device_sync::{hot_parameter_for_weapon_field, hot_parameters_for_control_state, DeviceSyncController, DeviceSyncResult, SyncProgress, SyncStage};
+use device_sync::{
+    hot_parameter_for_weapon_field, hot_parameters_for_control_state, DeviceSyncController,
+    DeviceSyncResult, SyncProgress, SyncStage,
+};
+use event_dispatcher::EventDispatcher;
+use game_context::{supported_games, GameId, InputMode, ProtocolContext};
 use macro_vault::MacroVault;
 use port_bus::{BusAbortHandle, BusInterface, ControllerRuntimeStatus, SharedBus};
 use presets::{MacroPreset, PresetStore};
@@ -73,7 +80,11 @@ fn main() -> Result<(), eframe::Error> {
     bus.lock().set_console_log(console_log.clone());
     let bus_abort = bus.lock().abort_handle();
     let detected_ports = BusInterface::scan_controllers();
-    if let Some(hidden_port) = detected_ports.iter().find(|port| port.starts_with("HID:")).cloned() {
+    if let Some(hidden_port) = detected_ports
+        .iter()
+        .find(|port| port.starts_with("HID:"))
+        .cloned()
+    {
         let mut config = state.lock();
         if config.target_port == "COM11" {
             config.target_port = hidden_port;
@@ -106,7 +117,8 @@ fn main() -> Result<(), eframe::Error> {
             let mut device_sync = DeviceSyncController::new();
             device_sync.set_transport_abort(bus_abort.clone());
             device_sync.set_console_log(console_log.clone());
-            let profile_status = "Connect the controller to load its PMFW profile package.".to_string();
+            let profile_status =
+                "Connect the controller to load its PMFW profile package.".to_string();
             let selected_profile = saved_control.selected_weapon.clone().unwrap_or_default();
             Ok(Box::new(TelebotDashboard {
                 state,
@@ -161,7 +173,8 @@ fn main() -> Result<(), eframe::Error> {
                 apex_phase: 0,
                 apex_jitter_active: false,
                 apex_armor_armed: false,
-                pending_context_request: None,
+                context_selection: SelectionCoordinator::new(),
+                context_refresh_warning: None,
                 context_receiver: None,
                 context_progress: Arc::new(Mutex::new(SyncProgress::idle())),
                 connection_receiver: None,
@@ -200,9 +213,15 @@ fn setup_custom_styles(ctx: &egui::Context) {
 
     style.spacing.item_spacing = Vec2::new(8.0, 4.0);
     style.spacing.button_padding = Vec2::new(10.0, 7.0);
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(23.0));
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, FontId::proportional(23.0));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(13.5));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(11.0));
     ctx.set_style(style);
 }
 
@@ -265,8 +284,9 @@ struct TelebotDashboard {
     apex_phase: u8,
     apex_jitter_active: bool,
     apex_armor_armed: bool,
-    pending_context_request: Option<ContextRequest>,
-    context_receiver: Option<Receiver<Result<(ContextRequest, ContextReadyPayload), String>>>,
+    context_selection: SelectionCoordinator<ContextRequest>,
+    context_refresh_warning: Option<String>,
+    context_receiver: Option<Receiver<Result<ContextWorkerResult, ContextWorkerFailure>>>,
     context_progress: Arc<Mutex<SyncProgress>>,
     connection_receiver: Option<Receiver<Result<(String, String), String>>>,
     apex_action_binds_scroll_offset: f32,
@@ -288,7 +308,7 @@ enum DashboardPage {
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ContextRequest {
     Game(GameId),
     InputMode(InputMode),
@@ -300,11 +320,33 @@ struct ContextReadyPayload {
     hot_parameters: BTreeMap<String, String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ContextRefresh {
+    Ready(ContextReadyPayload),
+    Degraded {
+        cached_hot_parameters: Option<BTreeMap<String, String>>,
+        error: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ContextWorkerResult {
+    ticket: SelectionTicket<ContextRequest>,
+    refresh: ContextRefresh,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ContextWorkerFailure {
+    ticket: SelectionTicket<ContextRequest>,
+    error: String,
+}
+
 fn rust_context_firmware_or_bundled(firmware: Option<Vec<u8>>) -> Vec<u8> {
     let complete = firmware.as_deref().and_then(|bytes| {
         let parsed = profile_firmware::ProfileFirmware::parse(bytes).ok()?;
-        (parsed.profiles.len() >= 17 && parsed.profiles.iter().any(|profile| profile.id == "T1_SMG"))
-            .then_some(bytes)
+        (parsed.profiles.len() >= 17
+            && parsed.profiles.iter().any(|profile| profile.id == "T1_SMG"))
+        .then_some(bytes)
     });
     complete
         .map(ToOwned::to_owned)
@@ -314,7 +356,13 @@ fn rust_context_firmware_or_bundled(firmware: Option<Vec<u8>>) -> Vec<u8> {
 fn cached_rust_profile_firmware(cached: Option<Vec<u8>>) -> Option<Vec<u8>> {
     cached.filter(|bytes| {
         profile_firmware::ProfileFirmware::parse(bytes)
-            .map(|firmware| firmware.profiles.len() >= 17 && firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"))
+            .map(|firmware| {
+                firmware.profiles.len() >= 17
+                    && firmware
+                        .profiles
+                        .iter()
+                        .any(|profile| profile.id == "T1_SMG")
+            })
             .unwrap_or(false)
     })
 }
@@ -330,12 +378,25 @@ fn cached_context_hot_parameters(
         .cloned()
 }
 
+fn load_hot_parameters_with_one_retry<F>(mut load: F) -> Result<BTreeMap<String, String>, String>
+where
+    F: FnMut() -> Result<BTreeMap<String, String>, String>,
+{
+    match load() {
+        Ok(values) => Ok(values),
+        Err(_) => load(),
+    }
+}
+
 #[cfg(test)]
 mod context_payload_tests {
-    use super::{cached_context_hot_parameters, cached_rust_profile_firmware, rust_context_firmware_or_bundled, ContextReadyPayload};
-    use crate::profile_firmware::ProfileFirmware;
+    use super::{
+        cached_context_hot_parameters, cached_rust_profile_firmware,
+        rust_context_firmware_or_bundled, ContextReadyPayload,
+    };
     use crate::device_sync;
     use crate::game_context::ProtocolContext;
+    use crate::profile_firmware::ProfileFirmware;
     use std::collections::BTreeMap;
 
     #[test]
@@ -345,7 +406,28 @@ mod context_payload_tests {
             hot_parameters: BTreeMap::from([("c0.f04".to_string(), "Left Ctrl".to_string())]),
         };
         assert_eq!(payload.firmware.as_deref(), Some(&[1, 2, 3][..]));
-        assert_eq!(payload.hot_parameters.get("c0.f04").map(String::as_str), Some("Left Ctrl"));
+        assert_eq!(
+            payload.hot_parameters.get("c0.f04").map(String::as_str),
+            Some("Left Ctrl")
+        );
+    }
+
+    #[test]
+    fn hot_parameter_refresh_retries_exactly_once() {
+        let mut calls = 0;
+
+        let values = super::load_hot_parameters_with_one_retry(|| {
+            calls += 1;
+            if calls == 1 {
+                Err("first timeout".to_string())
+            } else {
+                Ok(BTreeMap::from([("c1.f07".to_string(), "1".to_string())]))
+            }
+        })
+        .expect("second controller read must recover the refresh");
+
+        assert_eq!(calls, 2);
+        assert_eq!(values.get("c1.f07").map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -353,7 +435,10 @@ mod context_payload_tests {
         let bytes = rust_context_firmware_or_bundled(None);
         let firmware = ProfileFirmware::parse(&bytes).expect("bundled context catalog must parse");
         assert_eq!(firmware.profiles.len(), 17);
-        assert!(firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"));
+        assert!(firmware
+            .profiles
+            .iter()
+            .any(|profile| profile.id == "T1_SMG"));
     }
 
     #[test]
@@ -365,13 +450,17 @@ mod context_payload_tests {
     #[test]
     fn context_switch_reuses_the_last_controller_hot_snapshot() {
         let mut cache: [Option<BTreeMap<String, String>>; 2] = [None, None];
-        cache[ProtocolContext::Primary.wire_id() as usize] = Some(BTreeMap::from([
-            ("active_weapon".to_string(), "AK47".to_string()),
-        ]));
+        cache[ProtocolContext::Primary.wire_id() as usize] = Some(BTreeMap::from([(
+            "active_weapon".to_string(),
+            "AK47".to_string(),
+        )]));
 
         let snapshot = cached_context_hot_parameters(&cache, ProtocolContext::Primary)
             .expect("a controller snapshot should be reusable");
-        assert_eq!(snapshot.get("active_weapon").map(String::as_str), Some("AK47"));
+        assert_eq!(
+            snapshot.get("active_weapon").map(String::as_str),
+            Some("AK47")
+        );
         assert!(cached_context_hot_parameters(&cache, ProtocolContext::Secondary).is_none());
     }
 }
@@ -410,8 +499,15 @@ impl eframe::App for TelebotDashboard {
         self.console_log.set_repaint_context(ctx.clone());
         self.poll_device_sync();
         self.handle_bind_capture(ctx);
-        let blocking_modal_open = self.device_sync.blocks_interaction() || self.pending_context_request.is_some();
-        ctx.request_repaint_after(Duration::from_millis(if self.binding_capture.is_some() || blocking_modal_open { 16 } else { 1000 }));
+        let blocking_modal_open = self.device_sync.blocks_interaction()
+            || self.context_selection.in_flight_target().is_some();
+        ctx.request_repaint_after(Duration::from_millis(
+            if self.binding_capture.is_some() || blocking_modal_open {
+                16
+            } else {
+                1000
+            },
+        ));
         egui::CentralPanel::default()
             .frame(Frame::default().fill(BACKGROUND).inner_margin(Margin {
                 left: CONTROL_FRAME_MARGIN,
@@ -436,14 +532,16 @@ impl eframe::App for TelebotDashboard {
                         DashboardPage::Control => self.render_control_page(ui),
                         DashboardPage::Console => self.render_console_page(ui),
                         page => {
-                            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match page {
-                                DashboardPage::MacroPacks => self.render_macro_packs_page(ui),
-                                DashboardPage::Presets => self.render_presets_page(ui),
-                                DashboardPage::Firmware => self.render_firmware_page(ui),
-                                DashboardPage::Settings => self.render_settings_page(ui),
-                                DashboardPage::Console => unreachable!(),
-                                DashboardPage::Control => unreachable!(),
-                            });
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| match page {
+                                    DashboardPage::MacroPacks => self.render_macro_packs_page(ui),
+                                    DashboardPage::Presets => self.render_presets_page(ui),
+                                    DashboardPage::Firmware => self.render_firmware_page(ui),
+                                    DashboardPage::Settings => self.render_settings_page(ui),
+                                    DashboardPage::Console => unreachable!(),
+                                    DashboardPage::Control => unreachable!(),
+                                });
                         }
                     },
                 );
@@ -478,7 +576,10 @@ impl TelebotDashboard {
                 (DashboardPage::Firmware, "PROFILE FIRMWARE"),
                 (DashboardPage::Console, "CONSOLE"),
                 (DashboardPage::Settings, "SETTINGS"),
-                ].into_iter().enumerate() {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 if index == 0 {
                     row.allocate_ui_with_layout(
                         Vec2::new(slot_width, 28.0),
@@ -494,60 +595,92 @@ impl TelebotDashboard {
                             let body = ui.add_sized(
                                 [body_width, 28.0],
                                 egui::Button::new("")
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 }),
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding {
+                                        nw: 5.0,
+                                        sw: 5.0,
+                                        ne: 0.0,
+                                        se: 0.0,
+                                    }),
                             );
                             if body.clicked() {
                                 self.page = DashboardPage::Control;
                             }
-                            let (arrow_rect, arrow_hovered) = ui.push_id("game_navigation_arrow", |ui| {
-                                let arrow_response = ui.allocate_ui_with_layout(
-                                    Vec2::new(arrow_width, 28.0),
-                                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                    |ui| {
-                                        ui.scope(|ui| {
-                                            let style = ui.style_mut();
-                                            style.spacing.button_padding = Vec2::ZERO;
-                                            let rounding = Rounding { nw: 0.0, sw: 0.0, ne: 5.0, se: 5.0 };
-                                            style.visuals.widgets.inactive.bg_fill = fill;
-                                            style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-                                            style.visuals.widgets.inactive.rounding = rounding;
-                                            style.visuals.widgets.active.bg_fill = Color32::TRANSPARENT;
-                                            style.visuals.widgets.active.bg_stroke = Stroke::NONE;
-                                            style.visuals.widgets.active.rounding = rounding;
-                                            style.visuals.widgets.open.bg_fill = Color32::TRANSPARENT;
-                                            style.visuals.widgets.open.bg_stroke = Stroke::NONE;
-                                            style.visuals.widgets.open.rounding = rounding;
-                                            style.visuals.widgets.hovered.bg_fill = Color32::TRANSPARENT;
-                                            style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-                                            style.visuals.widgets.hovered.rounding = rounding;
-                                            ui.menu_button(
-                                                RichText::new("").size(11.0).strong().color(TEXT),
-                                                |ui| {
-                                                    ui.set_min_width(92.0);
-                                                    for game in supported_games() {
-                                                        if ui
-                                                            .selectable_label(self.active_game == *game, game.as_wire())
-                                                            .clicked()
-                                                        {
-                                                            self.page = DashboardPage::Control;
-                                                            if self.active_game != *game {
-                                                                self.request_context_change(ContextRequest::Game(*game));
+                            let (arrow_rect, arrow_hovered) = ui
+                                .push_id("game_navigation_arrow", |ui| {
+                                    let arrow_response = ui.allocate_ui_with_layout(
+                                        Vec2::new(arrow_width, 28.0),
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            ui.scope(|ui| {
+                                                let style = ui.style_mut();
+                                                style.spacing.button_padding = Vec2::ZERO;
+                                                let rounding = Rounding {
+                                                    nw: 0.0,
+                                                    sw: 0.0,
+                                                    ne: 5.0,
+                                                    se: 5.0,
+                                                };
+                                                style.visuals.widgets.inactive.bg_fill = fill;
+                                                style.visuals.widgets.inactive.bg_stroke =
+                                                    Stroke::NONE;
+                                                style.visuals.widgets.inactive.rounding = rounding;
+                                                style.visuals.widgets.active.bg_fill =
+                                                    Color32::TRANSPARENT;
+                                                style.visuals.widgets.active.bg_stroke =
+                                                    Stroke::NONE;
+                                                style.visuals.widgets.active.rounding = rounding;
+                                                style.visuals.widgets.open.bg_fill =
+                                                    Color32::TRANSPARENT;
+                                                style.visuals.widgets.open.bg_stroke = Stroke::NONE;
+                                                style.visuals.widgets.open.rounding = rounding;
+                                                style.visuals.widgets.hovered.bg_fill =
+                                                    Color32::TRANSPARENT;
+                                                style.visuals.widgets.hovered.bg_stroke =
+                                                    Stroke::NONE;
+                                                style.visuals.widgets.hovered.rounding = rounding;
+                                                ui.menu_button(
+                                                    RichText::new("")
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(TEXT),
+                                                    |ui| {
+                                                        ui.set_min_width(92.0);
+                                                        for game in supported_games() {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    self.active_game == *game,
+                                                                    game.as_wire(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.page = DashboardPage::Control;
+                                                                if self.active_game != *game {
+                                                                    self.request_context_change(
+                                                                        ContextRequest::Game(*game),
+                                                                    );
+                                                                }
+                                                                ui.close_menu();
                                                             }
-                                                            ui.close_menu();
                                                         }
-                                                    }
-                                                },
-                                            ).response
-                                        })
-                                    },
-                                );
-                                let rect = arrow_response.response.rect;
-                                let hovered = arrow_response.inner.inner.hovered();
-                                arrow_response.inner.inner.on_hover_text("Choose the active controller context");
-                                (rect, hovered)
-                            }).inner;
+                                                    },
+                                                )
+                                                .response
+                                            })
+                                        },
+                                    );
+                                    let rect = arrow_response.response.rect;
+                                    let hovered = arrow_response.inner.inner.hovered();
+                                    arrow_response
+                                        .inner
+                                        .inner
+                                        .on_hover_text("Choose the active controller context");
+                                    (rect, hovered)
+                                })
+                                .inner;
                             // menu_button paints its own compact widget even
                             // when the label is empty. Paint one shared frame
                             // for both segments so the seam cannot protrude.
@@ -558,8 +691,16 @@ impl TelebotDashboard {
                                 fill
                             };
                             let selector_rounding = Rounding::same(5.0);
-                            ui.painter().rect_filled(selector_rect, selector_rounding, selector_fill);
-                            ui.painter().rect_stroke(selector_rect, selector_rounding, Stroke::new(1.0, BORDER));
+                            ui.painter().rect_filled(
+                                selector_rect,
+                                selector_rounding,
+                                selector_fill,
+                            );
+                            ui.painter().rect_stroke(
+                                selector_rect,
+                                selector_rounding,
+                                Stroke::new(1.0, BORDER),
+                            );
                             ui.painter().line_segment(
                                 [
                                     pos2(arrow_rect.min.x, selector_rect.min.y + 1.0),
@@ -597,10 +738,22 @@ impl TelebotDashboard {
                     continue;
                 }
                 let selected = self.page == page;
-                let button = egui::Button::new(RichText::new(label).size(10.0).strong().color(if selected { TEXT } else { MUTED }))
-                    .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE })
-                    .min_size(Vec2::new(slot_width, 28.0));
-                if row.add(button).clicked() { self.page = page; }
+                let button = egui::Button::new(
+                    RichText::new(label).size(10.0).strong().color(if selected {
+                        TEXT
+                    } else {
+                        MUTED
+                    }),
+                )
+                .fill(if selected {
+                    Color32::from_rgb(25, 57, 104)
+                } else {
+                    SURFACE
+                })
+                .min_size(Vec2::new(slot_width, 28.0));
+                if row.add(button).clicked() {
+                    self.page = page;
+                }
             }
         });
     }
@@ -610,29 +763,103 @@ impl TelebotDashboard {
             self.render_apex_page(ui);
             return;
         }
-        render_two_column_row(ui, false,
-            |ui, this| render_panel_card(ui, "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), this),
-            |ui, this| render_panel_card(ui, "BASE SETTINGS", "Global sensitivity values for the active PMFW profile.", 184.0, |ui, this| this.render_macro_settings(ui), this),
+        render_two_column_row(
+            ui,
+            false,
+            |ui, this| {
+                render_panel_card(
+                    ui,
+                    "DEVICE CONNECTION",
+                    "Select a serial interface and manage the hardware link.",
+                    184.0,
+                    |ui, this| this.render_connection(ui),
+                    this,
+                )
+            },
+            |ui, this| {
+                render_panel_card(
+                    ui,
+                    "BASE SETTINGS",
+                    "Global sensitivity values for the active PMFW profile.",
+                    184.0,
+                    |ui, this| this.render_macro_settings(ui),
+                    this,
+                )
+            },
             self,
         );
         ui.add_space(8.0);
-        render_panel_card(ui, "PROFILE LIBRARY", "Choose the active controller profile.", 156.0, |ui, this| this.render_profiles(ui), self);
+        render_panel_card(
+            ui,
+            "PROFILE LIBRARY",
+            "Choose the active controller profile.",
+            156.0,
+            |ui, this| this.render_profiles(ui),
+            self,
+        );
         ui.add_space(8.0);
-        render_two_column_row(ui, true,
-            |ui, this| render_fill_panel_card(ui, "ACTIVE PROFILE MODULES", "Modules are saved independently for each weapon.", 156.0, |ui, this| this.render_weapon_modules(ui), this),
-            |ui, this| render_fill_panel_card(ui, "ACTIVE CONTROLS", "Global behavior and input bindings.", 156.0, |ui, this| this.render_controls(ui), this),
+        render_two_column_row(
+            ui,
+            true,
+            |ui, this| {
+                render_fill_panel_card(
+                    ui,
+                    "ACTIVE PROFILE MODULES",
+                    "Modules are saved independently for each weapon.",
+                    156.0,
+                    |ui, this| this.render_weapon_modules(ui),
+                    this,
+                )
+            },
+            |ui, this| {
+                render_fill_panel_card(
+                    ui,
+                    "ACTIVE CONTROLS",
+                    "Global behavior and input bindings.",
+                    156.0,
+                    |ui, this| this.render_controls(ui),
+                    this,
+                )
+            },
             self,
         );
     }
 
     fn render_apex_page(&mut self, ui: &mut egui::Ui) {
-        render_two_column_row(ui, false,
-            |ui, this| render_panel_card(ui, "DEVICE CONNECTION", "Select a serial interface and manage the hardware link.", 184.0, |ui, this| this.render_connection(ui), this),
-            |ui, this| render_panel_card(ui, "APEX LIVE STATE", "The controller owns action state and reports transitions here.", 184.0, |ui, this| this.render_apex_live_state(ui), this),
+        render_two_column_row(
+            ui,
+            false,
+            |ui, this| {
+                render_panel_card(
+                    ui,
+                    "DEVICE CONNECTION",
+                    "Select a serial interface and manage the hardware link.",
+                    184.0,
+                    |ui, this| this.render_connection(ui),
+                    this,
+                )
+            },
+            |ui, this| {
+                render_panel_card(
+                    ui,
+                    "APEX LIVE STATE",
+                    "The controller owns action state and reports transitions here.",
+                    184.0,
+                    |ui, this| this.render_apex_live_state(ui),
+                    this,
+                )
+            },
             self,
         );
         ui.add_space(8.0);
-        render_fill_panel_card(ui, "APEX ACTIONS", "Context-specific actions and bindings stored on the controller.", 0.0, |ui, this| this.render_apex_actions(ui), self);
+        render_fill_panel_card(
+            ui,
+            "APEX ACTIONS",
+            "Context-specific actions and bindings stored on the controller.",
+            0.0,
+            |ui, this| this.render_apex_actions(ui),
+            self,
+        );
     }
 
     fn render_apex_live_state(&mut self, ui: &mut egui::Ui) {
@@ -640,13 +867,53 @@ impl TelebotDashboard {
             ApexResolution::R1920x1080 => "1920 × 1080",
             ApexResolution::R2560x1440 => "2560 × 1440",
         };
-        ui.label(RichText::new(format!("RESOLUTION  {resolution}")).size(12.0).strong().color(TEXT));
+        ui.label(
+            RichText::new(format!("RESOLUTION  {resolution}"))
+                .size(12.0)
+                .strong()
+                .color(TEXT),
+        );
         ui.add_space(8.0);
-        ui.label(RichText::new(format!("PHASE  {}", self.apex_phase)).size(12.0).color(TEXT));
-        ui.label(RichText::new(format!("JITTER  {}", if self.apex_jitter_active { "ON" } else { "OFF" })).size(12.0).color(if self.apex_jitter_active { ACCENT_BRIGHT } else { MUTED }));
-        ui.label(RichText::new(format!("ARMOR  {}", if self.apex_armor_armed { "ARMED" } else { "READY" })).size(12.0).color(if self.apex_armor_armed { ACCENT_BRIGHT } else { MUTED }));
+        ui.label(
+            RichText::new(format!("PHASE  {}", self.apex_phase))
+                .size(12.0)
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new(format!(
+                "JITTER  {}",
+                if self.apex_jitter_active { "ON" } else { "OFF" }
+            ))
+            .size(12.0)
+            .color(if self.apex_jitter_active {
+                ACCENT_BRIGHT
+            } else {
+                MUTED
+            }),
+        );
+        ui.label(
+            RichText::new(format!(
+                "ARMOR  {}",
+                if self.apex_armor_armed {
+                    "ARMED"
+                } else {
+                    "READY"
+                }
+            ))
+            .size(12.0)
+            .color(if self.apex_armor_armed {
+                ACCENT_BRIGHT
+            } else {
+                MUTED
+            }),
+        );
         ui.add_space(8.0);
-        ui.label(RichText::new("STATE IS REPORTED BY ESP32-S3").size(10.0).strong().color(MUTED));
+        ui.label(
+            RichText::new("STATE IS REPORTED BY ESP32-S3")
+                .size(10.0)
+                .strong()
+                .color(MUTED),
+        );
     }
 
     fn render_apex_actions(&mut self, ui: &mut egui::Ui) {
@@ -661,10 +928,24 @@ impl TelebotDashboard {
                     ApexResolution::R2560x1440 => "2560 × 1440",
                 })
                 .show_ui(ui, |ui| {
-                    if ui.selectable_value(&mut settings.resolution, ApexResolution::R1920x1080, "1920 × 1080").changed() {
+                    if ui
+                        .selectable_value(
+                            &mut settings.resolution,
+                            ApexResolution::R1920x1080,
+                            "1920 × 1080",
+                        )
+                        .changed()
+                    {
                         changed.push((22, "1920x1080".to_string()));
                     }
-                    if ui.selectable_value(&mut settings.resolution, ApexResolution::R2560x1440, "2560 × 1440").changed() {
+                    if ui
+                        .selectable_value(
+                            &mut settings.resolution,
+                            ApexResolution::R2560x1440,
+                            "2560 × 1440",
+                        )
+                        .changed()
+                    {
                         changed.push((22, "2560x1440".to_string()));
                     }
                 });
@@ -679,19 +960,39 @@ impl TelebotDashboard {
             (10, "Superglide", &mut settings.superglide_enabled),
             (11, "Quick rope", &mut settings.quick_rope_enabled),
         ] {
-            if ui.checkbox(value, RichText::new(label).size(13.5).strong().color(TEXT)).changed() {
+            if ui
+                .checkbox(value, RichText::new(label).size(13.5).strong().color(TEXT))
+                .changed()
+            {
                 changed.push((field_id, if *value { "1" } else { "0" }.to_string()));
             }
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Armor idle window (ms)").size(13.5).strong().color(TEXT));
-            if ui.add(egui::DragValue::new(&mut settings.armor_idle_ms).range(1..=1_000).speed(1)).changed() {
+            ui.label(
+                RichText::new("Armor idle window (ms)")
+                    .size(13.5)
+                    .strong()
+                    .color(TEXT),
+            );
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.armor_idle_ms)
+                        .range(1..=1_000)
+                        .speed(1),
+                )
+                .changed()
+            {
                 changed.push((21, settings.armor_idle_ms.to_string()));
             }
         });
 
         ui.separator();
-        ui.label(RichText::new("ACTION BINDS").size(10.0).strong().color(MUTED));
+        ui.label(
+            RichText::new("ACTION BINDS")
+                .size(10.0)
+                .strong()
+                .color(MUTED),
+        );
         let binds = [
             (12, "Aerial action", settings.x1_bind.clone()),
             (13, "Quick pickup", settings.x2_bind.clone()),
@@ -741,7 +1042,8 @@ impl TelebotDashboard {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let capturing = self.binding_capture == Some(BindCaptureTarget::Apex(field_id));
                 let button_label = if capturing { "PRESS KEY" } else { bind };
-                if render_bind_button(ui, button_label, Vec2::new(128.0, 28.0), capturing).clicked() {
+                if render_bind_button(ui, button_label, Vec2::new(128.0, 28.0), capturing).clicked()
+                {
                     self.start_bind_capture(BindCaptureTarget::Apex(field_id));
                 }
             });
@@ -749,73 +1051,165 @@ impl TelebotDashboard {
     }
 
     fn render_settings_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "INPUT SETTINGS", "Output mode is stored and confirmed by ESP32-S3.", 0.0, |ui, this| {
-            ui.label(RichText::new("MOUSE OUTPUT MODE").size(10.0).strong().color(MUTED));
-            ui.horizontal(|ui| {
-                let mouse_selected = this.input_mode == InputMode::Mouse;
-                if ui.selectable_label(mouse_selected, RichText::new("MOUSE").color(if mouse_selected { TEXT } else { MUTED })).clicked() {
-                    this.request_context_change(ContextRequest::InputMode(InputMode::Mouse));
-                }
-                let joystick_selected = this.input_mode == InputMode::Joystick;
-                if ui.selectable_label(joystick_selected, RichText::new("JOYSTICK").color(if joystick_selected { TEXT } else { MUTED })).clicked() {
-                    this.request_context_change(ContextRequest::InputMode(InputMode::Joystick));
-                }
-            });
-            ui.add_space(8.0);
-            ui.label(RichText::new("KEYBOARD INTERFACE").size(10.0).strong().color(MUTED));
-            ui.label(RichText::new("ENUMERATED / IDLE (reserved for future keyboard input)").size(11.0).color(TEXT));
-            if let Some(request) = this.pending_context_request {
+        render_panel_card(
+            ui,
+            "INPUT SETTINGS",
+            "Output mode is stored and confirmed by ESP32-S3.",
+            0.0,
+            |ui, this| {
+                ui.label(
+                    RichText::new("MOUSE OUTPUT MODE")
+                        .size(10.0)
+                        .strong()
+                        .color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    let mouse_selected = this.input_mode == InputMode::Mouse;
+                    if ui
+                        .selectable_label(
+                            mouse_selected,
+                            RichText::new("MOUSE").color(if mouse_selected { TEXT } else { MUTED }),
+                        )
+                        .clicked()
+                    {
+                        this.request_context_change(ContextRequest::InputMode(InputMode::Mouse));
+                    }
+                    let joystick_selected = this.input_mode == InputMode::Joystick;
+                    if ui
+                        .selectable_label(
+                            joystick_selected,
+                            RichText::new("JOYSTICK").color(if joystick_selected {
+                                TEXT
+                            } else {
+                                MUTED
+                            }),
+                        )
+                        .clicked()
+                    {
+                        this.request_context_change(ContextRequest::InputMode(InputMode::Joystick));
+                    }
+                });
                 ui.add_space(8.0);
-                ui.label(RichText::new(match request {
-                    ContextRequest::Game(game) => format!("Switching game to {}…", game.as_wire()),
-                    ContextRequest::InputMode(mode) => format!("Switching input to {}…", mode.as_wire()),
-                }).size(11.0).color(MUTED));
-            }
-        }, self);
+                ui.label(
+                    RichText::new("KEYBOARD INTERFACE")
+                        .size(10.0)
+                        .strong()
+                        .color(MUTED),
+                );
+                ui.label(
+                    RichText::new("ENUMERATED / IDLE (reserved for future keyboard input)")
+                        .size(11.0)
+                        .color(TEXT),
+                );
+                if let Some(request) = this.context_selection.in_flight_target() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(match request {
+                            ContextRequest::Game(game) => {
+                                format!("Switching game to {}…", game.as_wire())
+                            }
+                            ContextRequest::InputMode(mode) => {
+                                format!("Switching input to {}…", mode.as_wire())
+                            }
+                        })
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                }
+            },
+            self,
+        );
     }
 
     fn render_console_page(&mut self, ui: &mut egui::Ui) {
-        render_fill_panel_card(ui, "DEVICE CONSOLE", "In-memory diagnostic history for this session.", 0.0, |ui, this| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} ENTRIES", this.console_log.len())).size(10.0).strong().color(MUTED));
-                ui.add_space(8.0);
-                if ui.button(RichText::new("CLEAR").size(10.0).strong().color(ACCENT_BRIGHT)).clicked() {
-                    this.console_log.clear();
-                    this.console_scroll_offset = 0.0;
-                }
-                ui.checkbox(&mut this.console_auto_scroll, "AUTO-SCROLL");
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for filter in [ConsoleFilter::All, ConsoleFilter::Tx, ConsoleFilter::Rx, ConsoleFilter::Info, ConsoleFilter::Warn, ConsoleFilter::Errors] {
-                    let selected = this.console_filter == filter;
-                    if ui.add(egui::Button::new(RichText::new(filter.label()).size(9.0).strong().color(if selected { TEXT } else { MUTED }))
-                        .fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE_RAISED })
-                        .stroke(Stroke::new(1.0, if selected { ACCENT_BRIGHT } else { BORDER }))
-                        .min_size(Vec2::new(58.0, 24.0))).clicked() {
-                        this.console_filter = filter;
+        render_fill_panel_card(
+            ui,
+            "DEVICE CONSOLE",
+            "In-memory diagnostic history for this session.",
+            0.0,
+            |ui, this| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} ENTRIES", this.console_log.len()))
+                            .size(10.0)
+                            .strong()
+                            .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .button(
+                            RichText::new("CLEAR")
+                                .size(10.0)
+                                .strong()
+                                .color(ACCENT_BRIGHT),
+                        )
+                        .clicked()
+                    {
+                        this.console_log.clear();
                         this.console_scroll_offset = 0.0;
                     }
+                    ui.checkbox(&mut this.console_auto_scroll, "AUTO-SCROLL");
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for filter in [
+                        ConsoleFilter::All,
+                        ConsoleFilter::Tx,
+                        ConsoleFilter::Rx,
+                        ConsoleFilter::Info,
+                        ConsoleFilter::Warn,
+                        ConsoleFilter::Errors,
+                    ] {
+                        let selected = this.console_filter == filter;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(filter.label())
+                                        .size(9.0)
+                                        .strong()
+                                        .color(if selected { TEXT } else { MUTED }),
+                                )
+                                .fill(if selected {
+                                    Color32::from_rgb(25, 57, 104)
+                                } else {
+                                    SURFACE_RAISED
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if selected { ACCENT_BRIGHT } else { BORDER },
+                                ))
+                                .min_size(Vec2::new(58.0, 24.0)),
+                            )
+                            .clicked()
+                        {
+                            this.console_filter = filter;
+                            this.console_scroll_offset = 0.0;
+                        }
+                    }
+                });
+                ui.add_space(7.0);
+                let entries = this.console_log.snapshot(this.console_filter);
+                // Reserve the header/filter rows so the log viewport stays inside
+                // the fixed dashboard area instead of growing past the footer.
+                let viewport_height = (ui.available_height() - 92.0).max(180.0);
+                let mut console_scroll = egui::ScrollArea::vertical()
+                    .id_source("device_console_log")
+                    .max_height(viewport_height)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .enable_scrolling(false)
+                    .stick_to_bottom(this.console_auto_scroll);
+                if !this.console_auto_scroll {
+                    console_scroll =
+                        console_scroll.vertical_scroll_offset(this.console_scroll_offset);
                 }
-            });
-            ui.add_space(7.0);
-            let entries = this.console_log.snapshot(this.console_filter);
-            // Reserve the header/filter rows so the log viewport stays inside
-            // the fixed dashboard area instead of growing past the footer.
-            let viewport_height = (ui.available_height() - 92.0).max(180.0);
-            let mut console_scroll = egui::ScrollArea::vertical()
-                .id_source("device_console_log")
-                .max_height(viewport_height)
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .enable_scrolling(false)
-                .stick_to_bottom(this.console_auto_scroll);
-            if !this.console_auto_scroll {
-                console_scroll = console_scroll.vertical_scroll_offset(this.console_scroll_offset);
-            }
-            let output = console_scroll.show(ui, |log_ui| {
+                let output = console_scroll.show(ui, |log_ui| {
                     if entries.is_empty() {
-                        log_ui.label(RichText::new("No events in this session.").size(11.0).color(MUTED));
+                        log_ui.label(
+                            RichText::new("No events in this session.")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
                     }
                     let row_width = log_ui.available_width();
                     log_ui.set_width(row_width);
@@ -828,7 +1222,13 @@ impl TelebotDashboard {
                             ConsoleKind::Info => TEXT,
                         };
                         let elapsed = format_console_elapsed(entry.elapsed_ms);
-                        let line = format_console_line(elapsed.as_str(), entry.sequence, entry.source.label(), entry.kind.label(), &entry.text);
+                        let line = format_console_line(
+                            elapsed.as_str(),
+                            entry.sequence,
+                            entry.source.label(),
+                            entry.kind.label(),
+                            &entry.text,
+                        );
                         Frame::default()
                             .fill(if row_index % 2 == 0 {
                                 Color32::from_rgba_premultiplied(18, 31, 49, 92)
@@ -838,148 +1238,335 @@ impl TelebotDashboard {
                             .inner_margin(Margin::symmetric(5.0, 2.0))
                             .show(log_ui, |row| {
                                 row.set_width((row_width - 10.0).max(0.0));
-                                row.add(egui::Label::new(RichText::new(line).size(10.5).color(color)).wrap());
+                                row.add(
+                                    egui::Label::new(RichText::new(line).size(10.5).color(color))
+                                        .wrap(),
+                                );
                             });
                     }
                     if this.console_auto_scroll && !entries.is_empty() {
                         log_ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                     }
                 });
-            let wheel_over_console = ui.rect_contains_pointer(output.inner_rect)
-                && ui.input(|input| input.smooth_scroll_delta.y != 0.0);
-            // Keep the external thumb synchronized with egui's resolved
-            // offset. This is especially important while stick_to_bottom is
-            // active: the content can grow between frames.
-            this.console_scroll_offset = output.state.offset.y.max(0.0);
-            render_external_scrollbar(
-                ui,
-                output.inner_rect,
-                output.content_size.y,
-                &mut this.console_scroll_offset,
-                &mut this.console_scroll_drag_grab,
-                egui::Id::new("device_console_external_scrollbar"),
-            );
-            if wheel_over_console || this.console_scroll_drag_grab.is_some() {
-                this.console_auto_scroll = false;
-            }
-        }, self);
+                let wheel_over_console = ui.rect_contains_pointer(output.inner_rect)
+                    && ui.input(|input| input.smooth_scroll_delta.y != 0.0);
+                // Keep the external thumb synchronized with egui's resolved
+                // offset. This is especially important while stick_to_bottom is
+                // active: the content can grow between frames.
+                this.console_scroll_offset = output.state.offset.y.max(0.0);
+                render_external_scrollbar(
+                    ui,
+                    output.inner_rect,
+                    output.content_size.y,
+                    &mut this.console_scroll_offset,
+                    &mut this.console_scroll_drag_grab,
+                    egui::Id::new("device_console_external_scrollbar"),
+                );
+                if wheel_over_console || this.console_scroll_drag_grab.is_some() {
+                    this.console_auto_scroll = false;
+                }
+            },
+            self,
+        );
     }
 
     fn render_macro_packs_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "PERIPHVAULT", "Import compatible method packs into the encrypted controller archive.", 0.0, |ui, this| {
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("IMPORT FILE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Method packs", &["json", "amc"]).pick_file() {
-                        let result = MacroVault::import_file(path);
-                        this.vault_status = if result.success { format!("Imported {} method(s) into {}.", result.macros.len(), result.pack_name) } else { result.errors.join(" ") };
-                        this.selected_pack = (!result.pack_name.is_empty()).then_some(result.pack_name);
-                        if result.success { this.mark_device_changed(); }
-                    }
-                }
-                if ui.button(RichText::new("IMPORT FOLDER").size(11.0).color(ACCENT_BRIGHT)).clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        let result = MacroVault::import_directory(path);
-                        this.vault_status = if result.success { format!("Imported {} method(s).", result.macros.len()) } else { result.errors.join(" ") };
-                        if result.success { this.mark_device_changed(); }
-                    }
-                }
-            });
-            ui.add_space(8.0);
-            let packs = MacroVault::list_packs();
-            if packs.is_empty() { ui.label(RichText::new("No method packs have been imported yet.").color(MUTED)); }
-            for pack in packs {
-                let selected = this.selected_pack.as_deref() == Some(pack.as_str());
-                if ui.selectable_label(selected, RichText::new(&pack).color(if selected { TEXT } else { ACCENT_BRIGHT })).clicked() { this.selected_pack = Some(pack); }
-            }
-            if let Some(pack) = this.selected_pack.clone() {
-                ui.add_space(8.0); ui.separator(); ui.add_space(5.0);
-                ui.label(RichText::new(format!("METHODS IN {pack}")).size(10.0).strong().color(MUTED));
-                for macro_name in MacroVault::list_macros(&pack) { ui.label(RichText::new(macro_name).color(TEXT)); }
-                let confirmation = this.pending_pack_delete.as_deref() == Some(pack.as_str());
-                if ui.button(RichText::new(if confirmation { "CONFIRM DELETE PACK" } else { "DELETE PACK" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
-                    if confirmation {
-                        this.vault_status = match MacroVault::delete_pack(&pack) {
-                            Ok(files) => {
+        render_panel_card(
+            ui,
+            "PERIPHVAULT",
+            "Import compatible method packs into the encrypted controller archive.",
+            0.0,
+            |ui, this| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            RichText::new("IMPORT FILE")
+                                .size(11.0)
+                                .strong()
+                                .color(ACCENT_BRIGHT),
+                        )
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Method packs", &["json", "amc"])
+                            .pick_file()
+                        {
+                            let result = MacroVault::import_file(path);
+                            this.vault_status = if result.success {
+                                format!(
+                                    "Imported {} method(s) into {}.",
+                                    result.macros.len(),
+                                    result.pack_name
+                                )
+                            } else {
+                                result.errors.join(" ")
+                            };
+                            this.selected_pack =
+                                (!result.pack_name.is_empty()).then_some(result.pack_name);
+                            if result.success {
                                 this.mark_device_changed();
-                                format!("Removed {} vault file(s).", files.len())
                             }
-                            Err(error) => error,
-                        };
-                        this.selected_pack = None; this.pending_pack_delete = None;
-                    } else { this.pending_pack_delete = Some(pack); this.vault_status = "Click DELETE PACK again to confirm.".to_string(); }
+                        }
+                    }
+                    if ui
+                        .button(
+                            RichText::new("IMPORT FOLDER")
+                                .size(11.0)
+                                .color(ACCENT_BRIGHT),
+                        )
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                            let result = MacroVault::import_directory(path);
+                            this.vault_status = if result.success {
+                                format!("Imported {} method(s).", result.macros.len())
+                            } else {
+                                result.errors.join(" ")
+                            };
+                            if result.success {
+                                this.mark_device_changed();
+                            }
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                let packs = MacroVault::list_packs();
+                if packs.is_empty() {
+                    ui.label(RichText::new("No method packs have been imported yet.").color(MUTED));
                 }
-            }
-            if !this.vault_status.is_empty() { ui.add_space(7.0); ui.label(RichText::new(&this.vault_status).size(11.0).color(MUTED)); }
-        }, self);
+                for pack in packs {
+                    let selected = this.selected_pack.as_deref() == Some(pack.as_str());
+                    if ui
+                        .selectable_label(
+                            selected,
+                            RichText::new(&pack).color(if selected { TEXT } else { ACCENT_BRIGHT }),
+                        )
+                        .clicked()
+                    {
+                        this.selected_pack = Some(pack);
+                    }
+                }
+                if let Some(pack) = this.selected_pack.clone() {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new(format!("METHODS IN {pack}"))
+                            .size(10.0)
+                            .strong()
+                            .color(MUTED),
+                    );
+                    for macro_name in MacroVault::list_macros(&pack) {
+                        ui.label(RichText::new(macro_name).color(TEXT));
+                    }
+                    let confirmation = this.pending_pack_delete.as_deref() == Some(pack.as_str());
+                    if ui
+                        .button(
+                            RichText::new(if confirmation {
+                                "CONFIRM DELETE PACK"
+                            } else {
+                                "DELETE PACK"
+                            })
+                            .size(10.0)
+                            .color(Color32::from_rgb(255, 140, 150)),
+                        )
+                        .clicked()
+                    {
+                        if confirmation {
+                            this.vault_status = match MacroVault::delete_pack(&pack) {
+                                Ok(files) => {
+                                    this.mark_device_changed();
+                                    format!("Removed {} vault file(s).", files.len())
+                                }
+                                Err(error) => error,
+                            };
+                            this.selected_pack = None;
+                            this.pending_pack_delete = None;
+                        } else {
+                            this.pending_pack_delete = Some(pack);
+                            this.vault_status = "Click DELETE PACK again to confirm.".to_string();
+                        }
+                    }
+                }
+                if !this.vault_status.is_empty() {
+                    ui.add_space(7.0);
+                    ui.label(RichText::new(&this.vault_status).size(11.0).color(MUTED));
+                }
+            },
+            self,
+        );
     }
 
     fn render_presets_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "SAVED PRESETS", "Save and reuse base settings and mouse bindings.", 0.0, |ui, this| {
-            ui.columns(2, |columns| {
-                columns[0].label(RichText::new("AVAILABLE PRESETS").size(10.0).strong().color(MUTED));
-                for name in PresetStore::list().into_keys() {
-                    if columns[0].button(&name).clicked() { if let Some(preset) = PresetStore::get(&name) { this.preset_draft = preset; this.preset_status = format!("Loaded {name}."); } }
-                }
-                columns[1].label(RichText::new("PRESET DETAILS").size(10.0).strong().color(MUTED));
-                columns[1].horizontal(|ui| { ui.label("Name"); ui.text_edit_singleline(&mut this.preset_draft.name); });
-                columns[1].horizontal(|ui| { ui.label("Method"); ui.text_edit_singleline(&mut this.preset_draft.macro_name); });
-                columns[1].horizontal(|ui| { ui.label("Sensitivity"); ui.add(egui::DragValue::new(&mut this.preset_draft.sensitivity).speed(0.01)); });
-                columns[1].horizontal(|ui| { ui.label("ADS"); ui.add(egui::DragValue::new(&mut this.preset_draft.ads_sensitivity).speed(0.01)); });
-                columns[1].horizontal(|ui| { ui.label("Delay (ms)"); ui.add(egui::DragValue::new(&mut this.preset_draft.delay_ms).range(1..=1000)); });
-                if columns[1].button(RichText::new("SAVE PRESET").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
-                    this.preset_status = match PresetStore::save(this.preset_draft.clone()) {
-                        Ok(()) => {
-                            this.mark_device_changed();
-                            "Preset saved.".to_string()
-                        }
-                        Err(error) => error,
-                    };
-                }
-                let confirm = this.pending_preset_delete.as_deref() == Some(this.preset_draft.name.as_str());
-                if columns[1].button(RichText::new(if confirm { "CONFIRM DELETE" } else { "DELETE PRESET" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
-                    if confirm {
-                        this.preset_status = match PresetStore::delete(&this.preset_draft.name) {
-                            Ok(true) => {
-                                this.mark_device_changed();
-                                "Preset deleted.".to_string()
+        render_panel_card(
+            ui,
+            "SAVED PRESETS",
+            "Save and reuse base settings and mouse bindings.",
+            0.0,
+            |ui, this| {
+                ui.columns(2, |columns| {
+                    columns[0].label(
+                        RichText::new("AVAILABLE PRESETS")
+                            .size(10.0)
+                            .strong()
+                            .color(MUTED),
+                    );
+                    for name in PresetStore::list().into_keys() {
+                        if columns[0].button(&name).clicked() {
+                            if let Some(preset) = PresetStore::get(&name) {
+                                this.preset_draft = preset;
+                                this.preset_status = format!("Loaded {name}.");
                             }
-                            Ok(false) => "Preset was not found.".to_string(),
+                        }
+                    }
+                    columns[1].label(
+                        RichText::new("PRESET DETAILS")
+                            .size(10.0)
+                            .strong()
+                            .color(MUTED),
+                    );
+                    columns[1].horizontal(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut this.preset_draft.name);
+                    });
+                    columns[1].horizontal(|ui| {
+                        ui.label("Method");
+                        ui.text_edit_singleline(&mut this.preset_draft.macro_name);
+                    });
+                    columns[1].horizontal(|ui| {
+                        ui.label("Sensitivity");
+                        ui.add(
+                            egui::DragValue::new(&mut this.preset_draft.sensitivity).speed(0.01),
+                        );
+                    });
+                    columns[1].horizontal(|ui| {
+                        ui.label("ADS");
+                        ui.add(
+                            egui::DragValue::new(&mut this.preset_draft.ads_sensitivity)
+                                .speed(0.01),
+                        );
+                    });
+                    columns[1].horizontal(|ui| {
+                        ui.label("Delay (ms)");
+                        ui.add(
+                            egui::DragValue::new(&mut this.preset_draft.delay_ms).range(1..=1000),
+                        );
+                    });
+                    if columns[1]
+                        .button(
+                            RichText::new("SAVE PRESET")
+                                .size(11.0)
+                                .strong()
+                                .color(ACCENT_BRIGHT),
+                        )
+                        .clicked()
+                    {
+                        this.preset_status = match PresetStore::save(this.preset_draft.clone()) {
+                            Ok(()) => {
+                                this.mark_device_changed();
+                                "Preset saved.".to_string()
+                            }
                             Err(error) => error,
                         };
-                        this.pending_preset_delete = None;
                     }
-                    else { this.pending_preset_delete = Some(this.preset_draft.name.clone()); this.preset_status = "Click DELETE PRESET again to confirm.".to_string(); }
+                    let confirm = this.pending_preset_delete.as_deref()
+                        == Some(this.preset_draft.name.as_str());
+                    if columns[1]
+                        .button(
+                            RichText::new(if confirm {
+                                "CONFIRM DELETE"
+                            } else {
+                                "DELETE PRESET"
+                            })
+                            .size(10.0)
+                            .color(Color32::from_rgb(255, 140, 150)),
+                        )
+                        .clicked()
+                    {
+                        if confirm {
+                            this.preset_status = match PresetStore::delete(&this.preset_draft.name)
+                            {
+                                Ok(true) => {
+                                    this.mark_device_changed();
+                                    "Preset deleted.".to_string()
+                                }
+                                Ok(false) => "Preset was not found.".to_string(),
+                                Err(error) => error,
+                            };
+                            this.pending_preset_delete = None;
+                        } else {
+                            this.pending_preset_delete = Some(this.preset_draft.name.clone());
+                            this.preset_status =
+                                "Click DELETE PRESET again to confirm.".to_string();
+                        }
+                    }
+                });
+                if !this.preset_status.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&this.preset_status).size(11.0).color(MUTED));
                 }
-            });
-            if !this.preset_status.is_empty() { ui.add_space(8.0); ui.label(RichText::new(&this.preset_status).size(11.0).color(MUTED)); }
-        }, self);
+            },
+            self,
+        );
     }
 
     fn render_firmware_page(&mut self, ui: &mut egui::Ui) {
-        render_panel_card(ui, "PROFILE FIRMWARE", "The controller-owned PMFW package defines profiles, vectors, and module capabilities.", 0.0, |ui, this| {
-            ui.label(RichText::new(if this.profile_engine.is_loaded() { "PMFW package loaded" } else { "No PMFW package loaded" }).size(12.0).strong().color(TEXT));
-            ui.add_space(5.0);
-            ui.label(RichText::new(&this.profile_status).size(11.0).color(MUTED));
-            ui.add_space(9.0);
-            if ui.button(RichText::new("IMPORT .PMFW").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Profile firmware", &["pmfw"]).pick_file() {
-                    match std::fs::read(&path).map_err(|error| error.to_string()).and_then(|bytes| {
-                        let engine = ProfileEngine::from_bytes(&bytes)?;
-                        if this.connected {
-                            this.bus.lock().save_profile_firmware(&bytes)?;
+        render_panel_card(
+            ui,
+            "PROFILE FIRMWARE",
+            "The controller-owned PMFW package defines profiles, vectors, and module capabilities.",
+            0.0,
+            |ui, this| {
+                ui.label(
+                    RichText::new(if this.profile_engine.is_loaded() {
+                        "PMFW package loaded"
+                    } else {
+                        "No PMFW package loaded"
+                    })
+                    .size(12.0)
+                    .strong()
+                    .color(TEXT),
+                );
+                ui.add_space(5.0);
+                ui.label(RichText::new(&this.profile_status).size(11.0).color(MUTED));
+                ui.add_space(9.0);
+                if ui
+                    .button(
+                        RichText::new("IMPORT .PMFW")
+                            .size(11.0)
+                            .strong()
+                            .color(ACCENT_BRIGHT),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Profile firmware", &["pmfw"])
+                        .pick_file()
+                    {
+                        match std::fs::read(&path)
+                            .map_err(|error| error.to_string())
+                            .and_then(|bytes| {
+                                let engine = ProfileEngine::from_bytes(&bytes)?;
+                                if this.connected {
+                                    this.bus.lock().save_profile_firmware(&bytes)?;
+                                }
+                                Ok((engine, bytes))
+                            }) {
+                            Ok((engine, bytes)) => {
+                                this.rust_profile_firmware_cache = Some(bytes.clone());
+                                this.install_profile_engine(engine);
+                                this.profile_status =
+                                    format!("Validated and uploaded PMFW ({} bytes).", bytes.len());
+                            }
+                            Err(error) => {
+                                this.profile_status = format!("PMFW import failed: {error}")
+                            }
                         }
-                        Ok((engine, bytes))
-                    }) {
-                        Ok((engine, bytes)) => {
-                            this.rust_profile_firmware_cache = Some(bytes.clone());
-                            this.install_profile_engine(engine);
-                            this.profile_status = format!("Validated and uploaded PMFW ({} bytes).", bytes.len());
-                        }
-                        Err(error) => this.profile_status = format!("PMFW import failed: {error}"),
                     }
                 }
-            }
-        }, self);
+            },
+            self,
+        );
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
@@ -991,19 +1578,27 @@ impl TelebotDashboard {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("PERIPH MANAGER")
-                            .size(22.0)
-                            .strong()
-                            .color(TEXT));
-                        ui.label(RichText::new("DEVICE CONTROL PANEL")
-                            .size(10.0)
-                            .strong()
-                            .color(ACCENT_BRIGHT));
+                        ui.label(
+                            RichText::new("PERIPH MANAGER")
+                                .size(22.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new("DEVICE CONTROL PANEL")
+                                .size(10.0)
+                                .strong()
+                                .color(ACCENT_BRIGHT),
+                        );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         render_status_pill(
                             ui,
-                            if self.connected { "LINK ACTIVE" } else { "LINK OFFLINE" },
+                            if self.connected {
+                                "LINK ACTIVE"
+                            } else {
+                                "LINK OFFLINE"
+                            },
                             self.connected,
                         );
                     });
@@ -1012,7 +1607,12 @@ impl TelebotDashboard {
     }
 
     fn render_connection(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("SERIAL INTERFACE").size(10.0).strong().color(MUTED));
+        ui.label(
+            RichText::new("SERIAL INTERFACE")
+                .size(10.0)
+                .strong()
+                .color(MUTED),
+        );
         ui.add_space(2.0);
 
         let mut current_port = self.state.lock().target_port.clone();
@@ -1027,7 +1627,10 @@ impl TelebotDashboard {
                         }
                     });
 
-                if ui.button(RichText::new("RESCAN").size(11.0).color(ACCENT_BRIGHT)).clicked() {
+                if ui
+                    .button(RichText::new("RESCAN").size(11.0).color(ACCENT_BRIGHT))
+                    .clicked()
+                {
                     self.detected_ports = BusInterface::scan_controllers();
                 }
             });
@@ -1037,20 +1640,47 @@ impl TelebotDashboard {
         ui.add_space(10.0);
 
         let button = if self.disconnect_requested {
-            egui::Button::new(RichText::new("DISCONNECTING…").strong().size(12.0).color(MUTED))
-                .fill(Color32::from_rgb(45, 35, 40))
+            egui::Button::new(
+                RichText::new("DISCONNECTING…")
+                    .strong()
+                    .size(12.0)
+                    .color(MUTED),
+            )
+            .fill(Color32::from_rgb(45, 35, 40))
         } else if self.connection_receiver.is_some() {
-            egui::Button::new(RichText::new("CONNECTING…").strong().size(12.0).color(MUTED))
-                .fill(SURFACE_RAISED)
+            egui::Button::new(
+                RichText::new("CONNECTING…")
+                    .strong()
+                    .size(12.0)
+                    .color(MUTED),
+            )
+            .fill(SURFACE_RAISED)
         } else if self.connected {
-            egui::Button::new(RichText::new("DISCONNECT DEVICE").strong().size(12.0).color(TEXT))
-                .fill(Color32::from_rgb(65, 35, 46))
+            egui::Button::new(
+                RichText::new("DISCONNECT DEVICE")
+                    .strong()
+                    .size(12.0)
+                    .color(TEXT),
+            )
+            .fill(Color32::from_rgb(65, 35, 46))
         } else {
-            egui::Button::new(RichText::new("CONNECT DEVICE").strong().size(12.0).color(Color32::from_rgb(7, 24, 18)))
-                .fill(Color32::from_rgb(50, 190, 144))
-        }.min_size(Vec2::new(ui.available_width(), 34.0));
+            egui::Button::new(
+                RichText::new("CONNECT DEVICE")
+                    .strong()
+                    .size(12.0)
+                    .color(Color32::from_rgb(7, 24, 18)),
+            )
+            .fill(Color32::from_rgb(50, 190, 144))
+        }
+        .min_size(Vec2::new(ui.available_width(), 34.0));
 
-        if ui.add_enabled(!self.disconnect_requested && self.connection_receiver.is_none(), button).clicked() {
+        if ui
+            .add_enabled(
+                !self.disconnect_requested && self.connection_receiver.is_none(),
+                button,
+            )
+            .clicked()
+        {
             if self.connected {
                 self.request_disconnect();
             } else {
@@ -1061,7 +1691,12 @@ impl TelebotDashboard {
         ui.add_space(11.0);
         ui.separator();
         ui.add_space(7.0);
-        ui.label(RichText::new("CONNECTION STATUS").size(10.0).strong().color(MUTED));
+        ui.label(
+            RichText::new("CONNECTION STATUS")
+                .size(10.0)
+                .strong()
+                .color(MUTED),
+        );
         let log_box_height = 42.0;
         ui.allocate_ui(Vec2::new(ui.available_width(), log_box_height), |box_ui| {
             let scroll_output = egui::ScrollArea::vertical()
@@ -1073,8 +1708,16 @@ impl TelebotDashboard {
                 .enable_scrolling(false)
                 .vertical_scroll_offset(self.connection_log_scroll_offset)
                 .show(box_ui, |log_ui| {
-                    log_ui.label(RichText::new(&self.log_status).size(11.5).color(if self.connected { ACCENT_BRIGHT } else { MUTED }));
-                    log_ui.label(RichText::new(self.device_sync.status()).size(9.5).color(MUTED));
+                    log_ui.label(
+                        RichText::new(&self.log_status)
+                            .size(11.5)
+                            .color(if self.connected { ACCENT_BRIGHT } else { MUTED }),
+                    );
+                    log_ui.label(
+                        RichText::new(self.device_sync.status())
+                            .size(9.5)
+                            .color(MUTED),
+                    );
                 });
             render_external_scrollbar(
                 box_ui,
@@ -1102,10 +1745,12 @@ impl TelebotDashboard {
             .show(ctx, |ui| {
                 ui.set_min_size(screen_rect.size());
                 let backdrop = ui.max_rect();
-                ui.painter().rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
+                ui.painter()
+                    .rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
                 ui.allocate_rect(backdrop, egui::Sense::click());
 
-                let modal_rect = egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, 164.0));
+                let modal_rect =
+                    egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, 164.0));
                 ui.allocate_ui_at_rect(modal_rect, |modal_ui| {
                     Frame::default()
                         .fill(SURFACE)
@@ -1121,7 +1766,11 @@ impl TelebotDashboard {
                                     .color(sync_modal_accent(&progress)),
                             );
                             modal_ui.add_space(6.0);
-                            modal_ui.label(RichText::new(sync_modal_message(&progress)).size(12.0).color(TEXT));
+                            modal_ui.label(
+                                RichText::new(sync_modal_message(&progress))
+                                    .size(12.0)
+                                    .color(TEXT),
+                            );
                             modal_ui.add_space(13.0);
                             let transfer_text = sync_modal_detail(&progress);
                             let progress_value = progress.fraction().unwrap_or(0.2);
@@ -1137,7 +1786,12 @@ impl TelebotDashboard {
                                 if modal_ui
                                     .add_sized(
                                         [modal_ui.available_width(), 28.0],
-                                        egui::Button::new(RichText::new("CLOSE").size(10.0).strong().color(ACCENT_BRIGHT)),
+                                        egui::Button::new(
+                                            RichText::new("CLOSE")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(ACCENT_BRIGHT),
+                                        ),
                                     )
                                     .clicked()
                                 {
@@ -1153,9 +1807,10 @@ impl TelebotDashboard {
     }
 
     fn render_context_change_modal(&mut self, ctx: &egui::Context) {
-        let Some(request) = self.pending_context_request else {
+        let Some(request) = self.context_selection.in_flight_target() else {
             return;
         };
+        let queued_request = self.context_selection.latest_target();
         let progress = self.context_progress.lock().clone();
         let screen_rect = ctx.screen_rect();
         let (title, message) = match request {
@@ -1175,9 +1830,16 @@ impl TelebotDashboard {
             .show(ctx, |ui| {
                 ui.set_min_size(screen_rect.size());
                 let backdrop = ui.max_rect();
-                ui.painter().rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
+                ui.painter()
+                    .rect_filled(backdrop, 0.0, Color32::from_black_alpha(188));
                 ui.allocate_rect(backdrop, egui::Sense::click());
-                let modal_rect = egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, 144.0));
+                let modal_height = if matches!(request, ContextRequest::Game(_)) {
+                    196.0
+                } else {
+                    144.0
+                };
+                let modal_rect =
+                    egui::Rect::from_center_size(backdrop.center(), Vec2::new(342.0, modal_height));
                 ui.allocate_ui_at_rect(modal_rect, |modal_ui| {
                     Frame::default()
                         .fill(SURFACE)
@@ -1186,7 +1848,12 @@ impl TelebotDashboard {
                         .inner_margin(Margin::symmetric(18.0, 16.0))
                         .show(modal_ui, |modal_ui| {
                             modal_ui.set_width(modal_rect.width() - 36.0);
-                            modal_ui.label(RichText::new(title).size(12.0).strong().color(ACCENT_BRIGHT));
+                            modal_ui.label(
+                                RichText::new(title)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(ACCENT_BRIGHT),
+                            );
                             modal_ui.add_space(7.0);
                             modal_ui.label(RichText::new(message).size(12.0).color(TEXT));
                             modal_ui.add_space(14.0);
@@ -1196,12 +1863,33 @@ impl TelebotDashboard {
                                 .unwrap_or_else(|| "Working…".to_string());
                             modal_ui.label(RichText::new(progress_label).size(10.0).color(MUTED));
                             modal_ui.add(
-                                egui::ProgressBar::new(progress.fraction().unwrap_or(0.0).clamp(0.0, 1.0))
-                                    .animate(progress.fraction().is_none())
-                                    .fill(ACCENT_BRIGHT)
-                                    .desired_height(10.0)
-                                    .text(RichText::new("Please wait…").size(10.0).color(TEXT)),
+                                egui::ProgressBar::new(
+                                    progress.fraction().unwrap_or(0.0).clamp(0.0, 1.0),
+                                )
+                                .animate(progress.fraction().is_none())
+                                .fill(ACCENT_BRIGHT)
+                                .desired_height(10.0)
+                                .text(RichText::new("Please wait…").size(10.0).color(TEXT)),
                             );
+                            if matches!(request, ContextRequest::Game(_)) {
+                                modal_ui.add_space(10.0);
+                                modal_ui.horizontal(|modal_ui| {
+                                    for game in supported_games() {
+                                        let queued =
+                                            queued_request == Some(ContextRequest::Game(*game));
+                                        let label = if queued {
+                                            format!("{} (QUEUED)", game.as_wire())
+                                        } else {
+                                            game.as_wire().to_string()
+                                        };
+                                        if modal_ui.button(label).clicked() {
+                                            self.request_context_change(ContextRequest::Game(
+                                                *game,
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
                         });
                 });
             });
@@ -1214,33 +1902,63 @@ impl TelebotDashboard {
         }
         ui.add_space(18.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("NO PMFW PROFILE PACKAGE").size(11.0).strong().color(MUTED));
+            ui.label(
+                RichText::new("NO PMFW PROFILE PACKAGE")
+                    .size(11.0)
+                    .strong()
+                    .color(MUTED),
+            );
             ui.add_space(6.0);
-            ui.label(RichText::new("Connect the controller or import a validated .pmfw package.").size(11.0).color(MUTED));
+            ui.label(
+                RichText::new("Connect the controller or import a validated .pmfw package.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
             ui.add_space(10.0);
-            if ui.button(RichText::new("OPEN PROFILE FIRMWARE").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() { self.page = DashboardPage::Firmware; }
+            if ui
+                .button(
+                    RichText::new("OPEN PROFILE FIRMWARE")
+                        .size(11.0)
+                        .strong()
+                        .color(ACCENT_BRIGHT),
+                )
+                .clicked()
+            {
+                self.page = DashboardPage::Firmware;
+            }
         });
     }
 
     fn render_profile_firmware_profiles(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("CONTROLLER PMFW PROFILES").size(10.0).strong().color(ACCENT_BRIGHT));
+        ui.label(
+            RichText::new("CONTROLLER PMFW PROFILES")
+                .size(10.0)
+                .strong()
+                .color(ACCENT_BRIGHT),
+        );
         ui.add_space(4.0);
         let profile_hint = if self.binding_message.is_empty() {
             "Profiles supplied by the validated controller package are available below."
         } else {
             self.binding_message.as_str()
         };
-        ui.label(
-            RichText::new(profile_hint)
-                .size(10.5)
-                .color(if self.binding_message.is_empty() { MUTED } else { ACCENT_BRIGHT }),
-        );
+        ui.label(RichText::new(profile_hint).size(10.5).color(
+            if self.binding_message.is_empty() {
+                MUTED
+            } else {
+                ACCENT_BRIGHT
+            },
+        ));
         ui.add_space(5.0);
 
         let available_profiles = self.profile_engine.profile_ids();
-        let available_refs = available_profiles.iter().map(String::as_str).collect::<Vec<_>>();
+        let available_refs = available_profiles
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         let weapons = self.saved_control.ordered_profiles(&available_refs);
-        self.profile_tile_positions.retain(|profile, _| weapons.contains(profile));
+        self.profile_tile_positions
+            .retain(|profile, _| weapons.contains(profile));
         let mut selected_profile = None;
         let pointer_released = ui.input(|input| input.pointer.any_released());
         let mut profile_tile_width = None;
@@ -1401,13 +2119,16 @@ impl TelebotDashboard {
                     .cloned()
                     .unwrap_or_default()
                     .activation_bind;
-                egui::Area::new(egui::Id::new(("profile_drag_preview", drag.profile.as_str())))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(pointer - drag.pointer_offset)
-                    .interactable(false)
-                    .show(ui.ctx(), |drag_ui| {
-                        render_profile_drag_preview(drag_ui, tile_width, &display_name, &binding);
-                    });
+                egui::Area::new(egui::Id::new((
+                    "profile_drag_preview",
+                    drag.profile.as_str(),
+                )))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pointer - drag.pointer_offset)
+                .interactable(false)
+                .show(ui.ctx(), |drag_ui| {
+                    render_profile_drag_preview(drag_ui, tile_width, &display_name, &binding);
+                });
             }
         }
 
@@ -1444,7 +2165,9 @@ impl TelebotDashboard {
     }
 
     fn render_rename_profile_dialog(&mut self, ctx: &egui::Context) {
-        let Some(profile) = self.rename_dialog_profile.clone() else { return; };
+        let Some(profile) = self.rename_dialog_profile.clone() else {
+            return;
+        };
         let mut save = false;
         let mut cancel = false;
         let anchor = self.rename_dialog_anchor.unwrap_or(egui::pos2(24.0, 24.0));
@@ -1459,25 +2182,39 @@ impl TelebotDashboard {
                     .inner_margin(Margin::same(8.0))
                     .show(area_ui, |popup_ui| {
                         popup_ui.set_width(144.0);
-                        popup_ui.label(RichText::new("RENAME PROFILE").size(10.0).strong().color(ACCENT_BRIGHT));
+                        popup_ui.label(
+                            RichText::new("RENAME PROFILE")
+                                .size(10.0)
+                                .strong()
+                                .color(ACCENT_BRIGHT),
+                        );
                         popup_ui.add_space(5.0);
                         let edit_response = popup_ui.add(
                             egui::TextEdit::singleline(&mut self.rename_dialog_draft)
                                 .desired_width(popup_ui.available_width()),
                         );
-                        if edit_response.lost_focus() && popup_ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                        if edit_response.lost_focus()
+                            && popup_ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
                             save = true;
                         }
                         popup_ui.add_space(7.0);
                         popup_ui.horizontal(|button_ui| {
                             if button_ui
-                                .add(egui::Button::new(RichText::new("SAVE").size(10.0).strong().color(ACCENT_BRIGHT)))
+                                .add(egui::Button::new(
+                                    RichText::new("SAVE")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(ACCENT_BRIGHT),
+                                ))
                                 .clicked()
                             {
                                 save = true;
                             }
                             if button_ui
-                                .add(egui::Button::new(RichText::new("CANCEL").size(10.0).color(MUTED)))
+                                .add(egui::Button::new(
+                                    RichText::new("CANCEL").size(10.0).color(MUTED),
+                                ))
                                 .clicked()
                             {
                                 cancel = true;
@@ -1486,7 +2223,8 @@ impl TelebotDashboard {
                     });
             });
         if save {
-            self.saved_control.rename_profile(&profile, &self.rename_dialog_draft);
+            self.saved_control
+                .rename_profile(&profile, &self.rename_dialog_draft);
             self.persist_control_state();
             self.binding_message = format!("{profile} renamed");
         }
@@ -1498,7 +2236,9 @@ impl TelebotDashboard {
     }
 
     fn handle_bind_capture(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.binding_capture.clone() else { return; };
+        let Some(target) = self.binding_capture.clone() else {
+            return;
+        };
         if let Some(error) = EventDispatcher::take_capture_error() {
             self.binding_capture = None;
             self.binding_message = format!("Binding capture failed: {error}");
@@ -1506,37 +2246,41 @@ impl TelebotDashboard {
             return;
         }
         let captured = EventDispatcher::take_captured_bind();
-        let Some(bind) = captured else { return; };
+        let Some(bind) = captured else {
+            return;
+        };
         self.binding_capture = None;
         ctx.request_repaint();
         match target {
-            BindCaptureTarget::Profile(weapon) => match self.saved_control.assign_bind(&weapon, &bind) {
-                Ok(()) => {
-                    self.persist_hot_control_state();
-                    self.binding_message = format!("{weapon}: {bind}");
+            BindCaptureTarget::Profile(weapon) => {
+                match self.saved_control.assign_bind(&weapon, &bind) {
+                    Ok(()) => {
+                        self.persist_hot_control_state();
+                        self.binding_message = format!("{weapon}: {bind}");
+                    }
+                    Err(error) => self.binding_message = error,
                 }
-                Err(error) => self.binding_message = error,
-            },
+            }
             BindCaptureTarget::Crouch => {
                 self.saved_control.set_crouch_bind(&bind);
                 self.persist_hot_control_state();
                 self.binding_message = format!("Crouch: {bind}");
-            },
+            }
             BindCaptureTarget::ProfileCycle => {
                 self.saved_control.control.profile_cycle_bind = bind.clone();
                 self.persist_hot_control_state();
                 self.binding_message = format!("Profile cycle: {bind} + wheel");
-            },
+            }
             BindCaptureTarget::MacroToggle => {
                 self.saved_control.control.macro_toggle_bind = bind.clone();
                 self.persist_hot_control_state();
                 self.binding_message = format!("Execution pause: {bind}");
-            },
+            }
             BindCaptureTarget::Ads => {
                 self.saved_control.control.ads_bind = bind.clone();
                 self.persist_hot_control_state();
                 self.binding_message = format!("Aim bind: {bind}");
-            },
+            }
             BindCaptureTarget::Apex(field_id) => {
                 let bind = app_state::normalize_bind(&bind);
                 let target = match field_id {
@@ -1557,7 +2301,7 @@ impl TelebotDashboard {
                     self.request_apex_parameter(field_id, bind.clone());
                     self.binding_message = format!("{field_id}: {bind}");
                 }
-            },
+            }
         }
     }
 
@@ -1570,7 +2314,9 @@ impl TelebotDashboard {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .enable_scrolling(false)
             .vertical_scroll_offset(self.active_modules_scroll_offset)
-            .show(ui, |scroll_ui| self.render_weapon_modules_content(scroll_ui));
+            .show(ui, |scroll_ui| {
+                self.render_weapon_modules_content(scroll_ui)
+            });
         render_external_scrollbar(
             ui,
             scroll_output.inner_rect,
@@ -1582,15 +2328,39 @@ impl TelebotDashboard {
     }
 
     fn render_weapon_modules_content(&mut self, ui: &mut egui::Ui) {
-        if !self.profile_engine.is_loaded() { ui.label(RichText::new("Load the controller PMFW package to configure modules.").size(11.0).color(MUTED)); return; }
-        let Some(availability) = self.profile_engine.module_availability(&self.selected_profile) else { return; };
-        ui.label(RichText::new(&self.selected_profile).size(15.0).strong().color(TEXT));
+        if !self.profile_engine.is_loaded() {
+            ui.label(
+                RichText::new("Load the controller PMFW package to configure modules.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            return;
+        }
+        let Some(availability) = self
+            .profile_engine
+            .module_availability(&self.selected_profile)
+        else {
+            return;
+        };
+        ui.label(
+            RichText::new(&self.selected_profile)
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
         ui.add_space(5.0);
         let mut changed = false;
         let mut changed_fields = BTreeSet::new();
-        let semi_auto = self.profile_engine.profile(&self.selected_profile).is_some_and(|profile| profile.semi_auto);
+        let semi_auto = self
+            .profile_engine
+            .profile(&self.selected_profile)
+            .is_some_and(|profile| profile.semi_auto);
         {
-            let settings = self.saved_control.weapons.entry(self.selected_profile.clone()).or_insert_with(WeaponSettings::default);
+            let settings = self
+                .saved_control
+                .weapons
+                .entry(self.selected_profile.clone())
+                .or_insert_with(WeaponSettings::default);
             if !availability.sights.contains(&settings.sight.as_str()) {
                 settings.sight = "None".to_string();
                 changed = true;
@@ -1654,51 +2424,80 @@ impl TelebotDashboard {
                 changed_fields.insert("gas");
             }
             if availability.sights.len() > 1 {
-                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Sight").size(13.5).strong().color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut selection_changed = false;
-                        egui::ComboBox::from_id_source("active_weapon_sight")
-                            .width(128.0)
-                            .selected_text(&settings.sight)
-                            .show_ui(ui, |ui| {
-                                for sight in &availability.sights {
-                                    selection_changed |= ui
-                                        .selectable_value(&mut settings.sight, sight.to_string(), *sight)
-                                        .changed();
-                                }
-                            })
-                            .response;
-                        let field_changed = selection_changed;
-                        changed |= field_changed;
-                        if field_changed { changed_fields.insert("sight"); }
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Sight").size(13.5).strong().color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut selection_changed = false;
+                            egui::ComboBox::from_id_source("active_weapon_sight")
+                                .width(128.0)
+                                .selected_text(&settings.sight)
+                                .show_ui(ui, |ui| {
+                                    for sight in &availability.sights {
+                                        selection_changed |= ui
+                                            .selectable_value(
+                                                &mut settings.sight,
+                                                sight.to_string(),
+                                                *sight,
+                                            )
+                                            .changed();
+                                    }
+                                })
+                                .response;
+                            let field_changed = selection_changed;
+                            changed |= field_changed;
+                            if field_changed {
+                                changed_fields.insert("sight");
+                            }
+                        });
+                    },
+                );
             }
             if availability.muzzles.len() > 1 {
-                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Muzzle").size(13.5).strong().color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut selection_changed = false;
-                        egui::ComboBox::from_id_source("active_weapon_muzzle")
-                            .width(128.0)
-                            .selected_text(&settings.muzzle)
-                            .show_ui(ui, |ui| {
-                                for muzzle in &availability.muzzles {
-                                    selection_changed |= ui
-                                        .selectable_value(&mut settings.muzzle, muzzle.to_string(), *muzzle)
-                                        .changed();
-                                }
-                            })
-                            .response;
-                        let field_changed = selection_changed;
-                        changed |= field_changed;
-                        if field_changed { changed_fields.insert("muzzle"); }
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Muzzle").size(13.5).strong().color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut selection_changed = false;
+                            egui::ComboBox::from_id_source("active_weapon_muzzle")
+                                .width(128.0)
+                                .selected_text(&settings.muzzle)
+                                .show_ui(ui, |ui| {
+                                    for muzzle in &availability.muzzles {
+                                        selection_changed |= ui
+                                            .selectable_value(
+                                                &mut settings.muzzle,
+                                                muzzle.to_string(),
+                                                *muzzle,
+                                            )
+                                            .changed();
+                                    }
+                                })
+                                .response;
+                            let field_changed = selection_changed;
+                            changed |= field_changed;
+                            if field_changed {
+                                changed_fields.insert("muzzle");
+                            }
+                        });
+                    },
+                );
             }
             if availability.burst {
-                if ui.checkbox(&mut settings.burst, RichText::new("Burst module").size(13.5).strong().color(TEXT)).changed() {
+                if ui
+                    .checkbox(
+                        &mut settings.burst,
+                        RichText::new("Burst module")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .changed()
+                {
                     changed = true;
                     changed_fields.insert("burst");
                     if settings.burst && settings.gas {
@@ -1708,7 +2507,16 @@ impl TelebotDashboard {
                 }
             }
             if availability.gas {
-                if ui.checkbox(&mut settings.gas, RichText::new("Gas compression").size(13.5).strong().color(TEXT)).changed() {
+                if ui
+                    .checkbox(
+                        &mut settings.gas,
+                        RichText::new("Gas compression")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .changed()
+                {
                     changed = true;
                     changed_fields.insert("gas");
                     if settings.gas && settings.burst {
@@ -1718,38 +2526,84 @@ impl TelebotDashboard {
                 }
             }
             if availability.extended_mags {
-                let field_changed = ui.checkbox(&mut settings.extended_mags, RichText::new("Extended magazine").size(13.5).strong().color(TEXT)).changed();
+                let field_changed = ui
+                    .checkbox(
+                        &mut settings.extended_mags,
+                        RichText::new("Extended magazine")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .changed();
                 changed |= field_changed;
-                if field_changed { changed_fields.insert("extmag"); }
+                if field_changed {
+                    changed_fields.insert("extmag");
+                }
             }
             if semi_auto {
-                let field_changed = ui.checkbox(&mut settings.auto_clicker, RichText::new("Auto clicker").size(13.5).strong().color(TEXT)).changed();
+                let field_changed = ui
+                    .checkbox(
+                        &mut settings.auto_clicker,
+                        RichText::new("Auto clicker")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .changed();
                 changed |= field_changed;
-                if field_changed { changed_fields.insert("clicker"); }
+                if field_changed {
+                    changed_fields.insert("clicker");
+                }
             }
-            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Hip-fire modifier").size(13.5).strong().color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let field_changed = ui.add_sized(
-                        [80.0, 32.0],
-                        egui::DragValue::new(&mut settings.hipfire_multiplier)
-                            .range(0.1..=3.0)
-                            .speed(0.05)
-                            .fixed_decimals(2),
-                    ).changed();
-                    changed |= field_changed;
-                    if field_changed { changed_fields.insert("hipfire"); }
-                });
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 32.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("Hip-fire modifier")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let field_changed = ui
+                            .add_sized(
+                                [80.0, 32.0],
+                                egui::DragValue::new(&mut settings.hipfire_multiplier)
+                                    .range(0.1..=3.0)
+                                    .speed(0.05)
+                                    .fixed_decimals(2),
+                            )
+                            .changed();
+                        changed |= field_changed;
+                        if field_changed {
+                            changed_fields.insert("hipfire");
+                        }
+                    });
+                },
+            );
         }
         if changed {
-            self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
+            self.profile_status = self
+                .profile_engine
+                .summary(&self.selected_profile, &self.active_profile_options());
             let profile = self.selected_profile.clone();
             self.saved_control.sanitize();
-            let context = if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
+            let context = if self.active_game == GameId::Apex {
+                ProtocolContext::Secondary
+            } else {
+                ProtocolContext::Primary
+            };
             for field in changed_fields {
-                if let Some((key, value)) = hot_parameter_for_weapon_field(&self.saved_control, &profile, field) {
-                    self.device_sync.queue_hot_parameter_for_key(context, key, value, self.connected);
+                if let Some((key, value)) =
+                    hot_parameter_for_weapon_field(&self.saved_control, &profile, field)
+                {
+                    self.device_sync.queue_hot_parameter_for_key(
+                        context,
+                        key,
+                        value,
+                        self.connected,
+                    );
                 }
             }
         }
@@ -1758,24 +2612,67 @@ impl TelebotDashboard {
     fn render_macro_settings(&mut self, ui: &mut egui::Ui) {
         let mut control = self.saved_control.control.clone();
         let mut changed = false;
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 32.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
                 ui.label(RichText::new("Sensitivity").size(13.5).strong().color(TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed |= ui.add_sized([80.0, 32.0], egui::DragValue::new(&mut control.sensitivity).range(0.01..=5.0).speed(0.01)).changed();
+                    changed |= ui
+                        .add_sized(
+                            [80.0, 32.0],
+                            egui::DragValue::new(&mut control.sensitivity)
+                                .range(0.01..=5.0)
+                                .speed(0.01),
+                        )
+                        .changed();
                 });
-        });
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("ADS Sensitivity").size(13.5).strong().color(TEXT));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 32.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("ADS Sensitivity")
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed |= ui.add_sized([80.0, 32.0], egui::DragValue::new(&mut control.ads_sensitivity).range(0.01..=5.0).speed(0.01)).changed();
+                    changed |= ui
+                        .add_sized(
+                            [80.0, 32.0],
+                            egui::DragValue::new(&mut control.ads_sensitivity)
+                                .range(0.01..=5.0)
+                                .speed(0.01),
+                        )
+                        .changed();
                 });
-        });
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new("Field of View").size(13.5).strong().color(TEXT));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 32.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("Field of View")
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed |= ui.add_sized([80.0, 32.0], egui::DragValue::new(&mut control.fov).range(1.0..=90.0).speed(1.0)).changed();
+                    changed |= ui
+                        .add_sized(
+                            [80.0, 32.0],
+                            egui::DragValue::new(&mut control.fov)
+                                .range(1.0..=90.0)
+                                .speed(1.0),
+                        )
+                        .changed();
                 });
-        });
+            },
+        );
         if changed {
             self.saved_control.control = control;
             self.persist_hot_control_state();
@@ -1783,7 +2680,12 @@ impl TelebotDashboard {
     }
 
     fn active_profile_options(&self) -> ProfileOptions {
-        let weapon = self.saved_control.weapons.get(&self.selected_profile).cloned().unwrap_or_default();
+        let weapon = self
+            .saved_control
+            .weapons
+            .get(&self.selected_profile)
+            .cloned()
+            .unwrap_or_default();
         ProfileOptions {
             sensitivity: self.saved_control.control.sensitivity,
             ads_sensitivity: self.saved_control.control.ads_sensitivity,
@@ -1792,7 +2694,11 @@ impl TelebotDashboard {
             // The controller executes the advanced Rust kinematic curve.  The
             // desktop uses the same mode only for previews and never for
             // autonomous input generation.
-            humanize: if self.saved_control.control.humanizer_enabled { HumanizeMode::Advanced } else { HumanizeMode::Off },
+            humanize: if self.saved_control.control.humanizer_enabled {
+                HumanizeMode::Advanced
+            } else {
+                HumanizeMode::Off
+            },
             humanize_strength: self.saved_control.control.humanizer_strength,
             sight: weapon.sight,
             muzzle_brake: weapon.muzzle == "Muzzle Brake",
@@ -1813,13 +2719,15 @@ impl TelebotDashboard {
             return;
         }
         if !self.connected {
-            self.binding_message = "Connect the controller before assigning a physical binding.".to_string();
+            self.binding_message =
+                "Connect the controller before assigning a physical binding.".to_string();
             return;
         }
         match EventDispatcher::begin_bind_capture() {
             Ok(_) => {
                 self.binding_capture = Some(target);
-                self.binding_message = "Press a key on the keyboard connected to the controller hub.".to_string();
+                self.binding_message =
+                    "Press a key on the keyboard connected to the controller hub.".to_string();
             }
             Err(error) => {
                 self.binding_capture = None;
@@ -1829,7 +2737,9 @@ impl TelebotDashboard {
     }
 
     fn select_profile(&mut self, weapon: &str) {
-        if self.profile_engine.profile(weapon).is_none() { return; }
+        if self.profile_engine.profile(weapon).is_none() {
+            return;
+        }
         if self.selected_profile == weapon {
             return;
         }
@@ -1842,13 +2752,23 @@ impl TelebotDashboard {
         // Sending only active_weapon leaves the ESP32 using stale/default
         // options until another restore or profile switch.
         self.device_sync.queue_profile_activation(
-            if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
+            if self.active_game == GameId::Apex {
+                ProtocolContext::Secondary
+            } else {
+                ProtocolContext::Primary
+            },
             &self.saved_control,
             &self.selected_profile,
             self.connected,
         );
-        self.console_log.push(ConsoleSource::Profile, ConsoleKind::Info, format!("profile selected: {weapon}"));
-        self.profile_status = self.profile_engine.summary(&self.selected_profile, &self.active_profile_options());
+        self.console_log.push(
+            ConsoleSource::Profile,
+            ConsoleKind::Info,
+            format!("profile selected: {weapon}"),
+        );
+        self.profile_status = self
+            .profile_engine
+            .summary(&self.selected_profile, &self.active_profile_options());
         self.binding_message = format!("{} selected", self.selected_profile);
     }
 
@@ -1861,7 +2781,11 @@ impl TelebotDashboard {
         self.saved_control.sanitize();
         for (key, value) in hot_parameters_for_control_state(&self.saved_control) {
             self.device_sync.queue_hot_parameter_for_key(
-                if self.active_game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
+                if self.active_game == GameId::Apex {
+                    ProtocolContext::Secondary
+                } else {
+                    ProtocolContext::Primary
+                },
                 key,
                 value,
                 self.connected,
@@ -1882,9 +2806,14 @@ impl TelebotDashboard {
     fn install_profile_engine(&mut self, engine: ProfileEngine) {
         let available = engine.profile_ids();
         self.profile_engine = engine;
-        if self.profile_engine.profile(&self.selected_profile).is_none() {
+        if self
+            .profile_engine
+            .profile(&self.selected_profile)
+            .is_none()
+        {
             self.selected_profile = available.first().cloned().unwrap_or_default();
-            self.saved_control.selected_weapon = (!self.selected_profile.is_empty()).then(|| self.selected_profile.clone());
+            self.saved_control.selected_weapon =
+                (!self.selected_profile.is_empty()).then(|| self.selected_profile.clone());
         }
     }
 
@@ -1897,7 +2826,8 @@ impl TelebotDashboard {
             if self.binding_capture.take().is_some() {
                 EventDispatcher::cancel_bind_capture();
             }
-            self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, "disconnect requested");
+            self.console_log
+                .push(ConsoleSource::Ui, ConsoleKind::Info, "disconnect requested");
             // Signal cancellation without taking the bus mutex.  A profile
             // activation/runtime poll may currently own it; waiting for that
             // request to time out is what left the UI stuck on DISCONNECTING.
@@ -1907,12 +2837,14 @@ impl TelebotDashboard {
             self.device_sync.on_disconnected();
             self.runtime_status = None;
             self.pending_profile_selection = None;
-            self.pending_context_request = None;
+            self.context_selection.cancel();
+            self.context_refresh_warning = None;
             self.context_receiver = None;
             self.rust_profile_firmware_cache = Some(device_sync::bundled_profile_firmware());
             self.install_profile_engine(ProfileEngine::new());
             self.disconnect_requested = true;
-            self.log_status = "Device link disconnected; releasing the controller handle…".to_string();
+            self.log_status =
+                "Device link disconnected; releasing the controller handle…".to_string();
         }
     }
 
@@ -1932,92 +2864,146 @@ impl TelebotDashboard {
         // the next generation by clearing the flag.
         self.disconnect_requested = false;
         self.log_status = "Device link disconnected.".to_string();
-        self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, "disconnected");
+        self.console_log
+            .push(ConsoleSource::Ui, ConsoleKind::Info, "disconnected");
     }
 
     fn request_context_change(&mut self, request: ContextRequest) {
-        if !self.connected || self.pending_context_request.is_some() {
+        if !self.connected {
             return;
         }
-        // The controller has separate hot namespaces per game.  A shadow
-        // entry from the previous context must never suppress a same-valued
-        // write after switching back (for example the Rust pause bind).
+        let Some(ticket) = self.context_selection.request(request) else {
+            self.log_status = match self.context_selection.latest_target() {
+                Some(ContextRequest::Game(game)) => {
+                    format!("Queued latest controller context: {}.", game.as_wire())
+                }
+                Some(ContextRequest::InputMode(mode)) => {
+                    format!("Queued latest input mode: {}.", mode.as_wire())
+                }
+                None => "Controller context switch is already in progress.".to_string(),
+            };
+            return;
+        };
+        self.start_context_worker(ticket);
+    }
+
+    fn start_context_worker(&mut self, ticket: SelectionTicket<ContextRequest>) {
+        let request = ticket.target;
+        // The controller has separate hot namespaces per game. A shadow from
+        // the previous context must not suppress a same-valued write after
+        // switching back.
         if matches!(request, ContextRequest::Game(_)) {
             self.device_sync.reset_hot_parameter_shadow();
         }
         let bus = self.bus.clone();
         let context_progress = self.context_progress.clone();
-        let cached_rust_firmware = cached_rust_profile_firmware(self.rust_profile_firmware_cache.clone());
+        let cached_rust_firmware =
+            cached_rust_profile_firmware(self.rust_profile_firmware_cache.clone());
         let cached_hot_parameters = match request {
             ContextRequest::Game(game) => cached_context_hot_parameters(
                 &self.hot_context_cache,
-                if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary },
+                if game == GameId::Apex {
+                    ProtocolContext::Secondary
+                } else {
+                    ProtocolContext::Primary
+                },
             ),
             ContextRequest::InputMode(_) => None,
         };
-        *context_progress.lock() = SyncProgress::phase(SyncStage::Checking, "Switching controller context");
+        *context_progress.lock() =
+            SyncProgress::phase(SyncStage::Checking, "Switching controller context");
         let (sender, receiver) = mpsc::channel();
-        self.pending_context_request = Some(request);
         self.context_receiver = Some(receiver);
         std::thread::spawn(move || {
-            let result: Result<ContextReadyPayload, String> = (|| {
+            let result: Result<ContextWorkerResult, ContextWorkerFailure> = (|| {
                 let mut interface = bus.lock();
-                *context_progress.lock() = SyncProgress::phase(SyncStage::Restoring, "Reading controller context");
+                *context_progress.lock() =
+                    SyncProgress::phase(SyncStage::Restoring, "Reading controller context");
                 match request {
                     ContextRequest::Game(game) => {
-                        match interface.set_active_context(if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary }) {
-                            Ok(()) => {
-                                let hot_parameters = if let Some(cached) = cached_hot_parameters {
-                                    // This snapshot was previously received
-                                    // from the controller in this process.
-                                    // Avoid the slow line-by-line `L` replay;
-                                    // subsequent controller events still
-                                    // refresh the mirror and remain authoritative.
-                                    *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 2);
-                                    cached
-                                } else {
-                                    let parameters = interface.load_hot_parameters()?;
-                                    *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 2);
-                                    parameters
-                                };
-                                let firmware = if game == GameId::Apex {
-                                    None
-                                } else if let Some(cached) = cached_rust_firmware.clone() {
-                                    // PMFW is immutable during a context
-                                    // switch and already came from the
-                                    // controller. Reuse the in-memory copy
-                                    // instead of replaying the full archive
-                                    // over HID and blocking input.
-                                    *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 2, 2);
-                                    Some(cached)
-                                } else {
-                                    let progress = context_progress.clone();
-                                    let restored = device_sync::restore_controller_profile_firmware_with_progress(&mut interface, move |completed, total| {
-                                        *progress.lock() = SyncProgress::transfer(SyncStage::Restoring, total.saturating_add(completed), total.saturating_mul(2).max(1));
-                                    })?;
-                                    Some(restored)
-                                };
-                                *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 2, 2);
-                                Ok(ContextReadyPayload { firmware, hot_parameters })
+                        if let Err(error) = interface.set_active_context(if game == GameId::Apex {
+                            ProtocolContext::Secondary
+                        } else {
+                            ProtocolContext::Primary
+                        }) {
+                            return Err(ContextWorkerFailure { ticket, error });
+                        }
+                        let hot_parameters = if let Some(cached) = cached_hot_parameters {
+                            Ok(cached)
+                        } else {
+                            load_hot_parameters_with_one_retry(|| interface.load_hot_parameters())
+                        };
+                        let hot_parameters = match hot_parameters {
+                            Ok(parameters) => parameters,
+                            Err(error) => {
+                                return Ok(ContextWorkerResult {
+                                    ticket,
+                                    refresh: ContextRefresh::Degraded {
+                                        cached_hot_parameters: None,
+                                        error,
+                                    },
+                                });
                             }
-                            Err(error) => Err(error),
+                        };
+                        *context_progress.lock() =
+                            SyncProgress::transfer(SyncStage::Restoring, 1, 2);
+                        let firmware = if game == GameId::Apex {
+                            Ok(None)
+                        } else if let Some(cached) = cached_rust_firmware.clone() {
+                            Ok(Some(cached))
+                        } else {
+                            let progress = context_progress.clone();
+                            device_sync::restore_controller_profile_firmware_with_progress(
+                                &mut interface,
+                                move |completed, total| {
+                                    *progress.lock() = SyncProgress::transfer(
+                                        SyncStage::Restoring,
+                                        total.saturating_add(completed),
+                                        total.saturating_mul(2).max(1),
+                                    );
+                                },
+                            )
+                            .map(Some)
+                        };
+                        match firmware {
+                            Ok(firmware) => {
+                                *context_progress.lock() =
+                                    SyncProgress::transfer(SyncStage::Restoring, 2, 2);
+                                Ok(ContextWorkerResult {
+                                    ticket,
+                                    refresh: ContextRefresh::Ready(ContextReadyPayload {
+                                        firmware,
+                                        hot_parameters,
+                                    }),
+                                })
+                            }
+                            Err(error) => Ok(ContextWorkerResult {
+                                ticket,
+                                refresh: ContextRefresh::Degraded {
+                                    cached_hot_parameters: Some(hot_parameters),
+                                    error,
+                                },
+                            }),
                         }
                     }
                     ContextRequest::InputMode(mode) => {
-                        match interface.set_input_mode(mode) {
-                            Ok(()) => {
-                                *context_progress.lock() = SyncProgress::transfer(SyncStage::Restoring, 1, 1);
-                                Ok(ContextReadyPayload::default())
-                            }
-                            Err(error) => Err(error),
+                        if let Err(error) = interface.set_input_mode(mode) {
+                            return Err(ContextWorkerFailure { ticket, error });
                         }
+                        *context_progress.lock() =
+                            SyncProgress::transfer(SyncStage::Restoring, 1, 1);
+                        Ok(ContextWorkerResult {
+                            ticket,
+                            refresh: ContextRefresh::Ready(ContextReadyPayload::default()),
+                        })
                     }
                 }
             })();
             if result.is_err() {
-                *context_progress.lock() = SyncProgress::phase(SyncStage::Error, "Controller context switch failed");
+                *context_progress.lock() =
+                    SyncProgress::phase(SyncStage::Error, "Controller context switch failed");
             }
-            let _ = sender.send(result.map(|payload| (request, payload)));
+            let _ = sender.send(result);
         });
     }
 
@@ -2029,22 +3015,27 @@ impl TelebotDashboard {
         let (sender, receiver) = mpsc::channel();
         self.connection_receiver = Some(receiver);
         self.log_status = format!("Connecting to {port}…");
-        self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, format!("connection requested: {port}"));
+        self.console_log.push(
+            ConsoleSource::Ui,
+            ConsoleKind::Info,
+            format!("connection requested: {port}"),
+        );
         std::thread::spawn(move || {
-            let result = bus
-                .lock()
-                .attach(&port)
-                .map(|message| (port, message));
+            let result = bus.lock().attach(&port).map(|message| (port, message));
             let _ = sender.send(result);
         });
     }
 
     fn poll_connect_request(&mut self) {
-        let Some(receiver) = self.connection_receiver.as_ref() else { return; };
+        let Some(receiver) = self.connection_receiver.as_ref() else {
+            return;
+        };
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("Connection worker stopped unexpectedly.".to_string()),
+            Err(TryRecvError::Disconnected) => {
+                Err("Connection worker stopped unexpectedly.".to_string())
+            }
         };
         self.connection_receiver = None;
         match result {
@@ -2053,7 +3044,11 @@ impl TelebotDashboard {
                 self.connected = true;
                 self.runtime_status = None;
                 self.log_status = message;
-                self.console_log.push(ConsoleSource::Ui, ConsoleKind::Info, format!("connected to {port}"));
+                self.console_log.push(
+                    ConsoleSource::Ui,
+                    ConsoleKind::Info,
+                    format!("connected to {port}"),
+                );
                 self.device_sync.begin_connection_sync(
                     self.bus.clone(),
                     self.saved_control.clone(),
@@ -2063,61 +3058,219 @@ impl TelebotDashboard {
             Err(error) => {
                 self.connected = false;
                 self.state.lock().is_attached = false;
-                self.console_log.push(ConsoleSource::Ui, ConsoleKind::Error, format!("connection failed: {error}"));
+                self.console_log.push(
+                    ConsoleSource::Ui,
+                    ConsoleKind::Error,
+                    format!("connection failed: {error}"),
+                );
                 self.log_status = format!("Connection failed: {error}");
             }
         }
     }
 
     fn poll_context_request(&mut self) {
-        let Some(receiver) = self.context_receiver.as_ref() else { return; };
+        let Some(receiver) = self.context_receiver.as_ref() else {
+            return;
+        };
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("Context request worker stopped unexpectedly.".to_string()),
+            Err(TryRecvError::Disconnected) => {
+                self.context_receiver = None;
+                self.context_selection.cancel();
+                let error = "Context request worker stopped unexpectedly.".to_string();
+                self.console_log
+                    .push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
+                self.log_status = format!("Controller context change failed: {error}");
+                *self.context_progress.lock() = SyncProgress::phase(SyncStage::Error, error);
+                return;
+            }
         };
         self.context_receiver = None;
-        self.pending_context_request = None;
         match result {
-            Ok((ContextRequest::Game(game), payload)) => {
-                self.active_game = game;
-                let context = if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
-                self.hot_context_cache[context.wire_id() as usize] = Some(payload.hot_parameters.clone());
-                self.device_sync.seed_hot_parameters(&payload.hot_parameters);
-                if game == GameId::Apex {
-                    self.profile_engine = ProfileEngine::new();
-                    self.selected_profile.clear();
-                    self.saved_control.selected_weapon = None;
+            Ok(result) => {
+                if let Some(next) = self.apply_context_worker_result(result) {
+                    self.start_context_worker(next);
+                }
+            }
+            Err(failure) => match self.context_selection.complete(failure.ticket) {
+                Completion::Ignore => {
+                    self.console_log.push(
+                        ConsoleSource::Sync,
+                        ConsoleKind::Info,
+                        format!("ignored stale context failure: {}", failure.error),
+                    );
+                }
+                Completion::Start(next) => {
+                    self.console_log.push(
+                        ConsoleSource::Sync,
+                        ConsoleKind::Info,
+                        format!("superseded context failure: {}", failure.error),
+                    );
+                    self.start_context_worker(next);
+                }
+                Completion::Publish => {
+                    self.console_log.push(
+                        ConsoleSource::Sync,
+                        ConsoleKind::Error,
+                        failure.error.clone(),
+                    );
+                    self.log_status =
+                        format!("Controller context change failed: {}", failure.error);
+                    *self.context_progress.lock() =
+                        SyncProgress::phase(SyncStage::Error, failure.error);
+                }
+            },
+        }
+    }
+
+    fn apply_confirmed_game_payload(&mut self, game: GameId, payload: ContextReadyPayload) {
+        self.active_game = game;
+        let context = if game == GameId::Apex {
+            ProtocolContext::Secondary
+        } else {
+            ProtocolContext::Primary
+        };
+        self.hot_context_cache[context.wire_id() as usize] = Some(payload.hot_parameters.clone());
+        self.device_sync
+            .seed_hot_parameters(&payload.hot_parameters);
+        if game == GameId::Apex {
+            self.profile_engine = ProfileEngine::new();
+            self.selected_profile.clear();
+            self.saved_control.selected_weapon = None;
+            self.apex_settings = ApexSettings::default();
+            for (key, value) in payload.hot_parameters {
+                self.apply_controller_parameter(&key, &value);
+            }
+            self.profile_status =
+                "APEX action context selected; Rust PMFW is inactive.".to_string();
+        } else {
+            let bytes = rust_context_firmware_or_bundled(payload.firmware);
+            self.rust_profile_firmware_cache = Some(bytes.clone());
+            match ProfileEngine::from_bytes(&bytes) {
+                Ok(engine) => {
+                    self.install_profile_engine(engine);
                     for (key, value) in payload.hot_parameters {
                         self.apply_controller_parameter(&key, &value);
                     }
-                    self.profile_status = "APEX action context selected; Rust PMFW is inactive.".to_string();
-                } else {
-                    let bytes = rust_context_firmware_or_bundled(payload.firmware);
-                    self.rust_profile_firmware_cache = Some(bytes.clone());
-                    match ProfileEngine::from_bytes(&bytes) {
-                        Ok(engine) => {
-                            self.install_profile_engine(engine);
-                            for (key, value) in payload.hot_parameters {
-                                self.apply_controller_parameter(&key, &value);
-                            }
-                            self.profile_status = format!("{} PMFW package loaded from controller.", game.as_wire());
-                        }
-                        Err(error) => self.profile_status = format!("{} PMFW package rejected: {error}", game.as_wire()),
+                    self.profile_status =
+                        format!("{} PMFW package loaded from controller.", game.as_wire());
+                }
+                Err(error) => {
+                    self.profile_status =
+                        format!("{} PMFW package rejected: {error}", game.as_wire())
+                }
+            }
+        }
+        self.console_log.push(
+            ConsoleSource::Sync,
+            ConsoleKind::Info,
+            format!("active game synchronized: {}", game.as_wire()),
+        );
+    }
+
+    fn apply_confirmed_game_degraded(
+        &mut self,
+        game: GameId,
+        cached_hot_parameters: Option<BTreeMap<String, String>>,
+        error: &str,
+    ) {
+        self.active_game = game;
+        let context = if game == GameId::Apex {
+            ProtocolContext::Secondary
+        } else {
+            ProtocolContext::Primary
+        };
+        self.hot_context_cache[context.wire_id() as usize] = cached_hot_parameters.clone();
+
+        if game == GameId::Apex {
+            self.profile_engine = ProfileEngine::new();
+            self.selected_profile.clear();
+            self.saved_control.selected_weapon = None;
+            self.apex_settings = ApexSettings::default();
+        } else if let Some(bytes) =
+            cached_rust_profile_firmware(self.rust_profile_firmware_cache.clone())
+        {
+            if let Ok(engine) = ProfileEngine::from_bytes(&bytes) {
+                self.install_profile_engine(engine);
+            }
+        }
+
+        if let Some(parameters) = cached_hot_parameters {
+            self.device_sync.seed_hot_parameters(&parameters);
+            for (key, value) in parameters {
+                self.apply_controller_parameter(&key, &value);
+            }
+        }
+        self.profile_status = format!(
+            "{} context confirmed; settings refresh is temporarily unavailable.",
+            game.as_wire()
+        );
+        self.log_status = format!(
+            "{} context confirmed; settings refresh failed: {error}",
+            game.as_wire()
+        );
+        self.console_log.push(
+            ConsoleSource::Sync,
+            ConsoleKind::Warn,
+            format!(
+                "{} context confirmed; refresh failed: {error}",
+                game.as_wire()
+            ),
+        );
+    }
+
+    fn apply_context_worker_result(
+        &mut self,
+        result: ContextWorkerResult,
+    ) -> Option<SelectionTicket<ContextRequest>> {
+        match self.context_selection.complete(result.ticket) {
+            Completion::Ignore => {
+                self.console_log.push(
+                    ConsoleSource::Sync,
+                    ConsoleKind::Info,
+                    "ignored stale context worker result",
+                );
+                None
+            }
+            Completion::Start(next) => Some(next),
+            Completion::Publish => {
+                let target = result.ticket.target;
+                match (target, result.refresh) {
+                    (ContextRequest::Game(game), ContextRefresh::Ready(payload)) => {
+                        self.context_refresh_warning = None;
+                        self.apply_confirmed_game_payload(game, payload);
+                    }
+                    (
+                        ContextRequest::Game(game),
+                        ContextRefresh::Degraded {
+                            cached_hot_parameters,
+                            error,
+                        },
+                    ) => {
+                        self.context_refresh_warning = Some(error.clone());
+                        self.apply_confirmed_game_degraded(game, cached_hot_parameters, &error);
+                    }
+                    (ContextRequest::InputMode(mode), ContextRefresh::Ready(_)) => {
+                        self.context_refresh_warning = None;
+                        self.input_mode = mode;
+                        self.console_log.push(
+                            ConsoleSource::Sync,
+                            ConsoleKind::Info,
+                            format!("input mode synchronized: {}", mode.as_wire()),
+                        );
+                    }
+                    (ContextRequest::InputMode(mode), ContextRefresh::Degraded { error, .. }) => {
+                        self.input_mode = mode;
+                        self.log_status = format!(
+                            "{} input mode confirmed; settings refresh failed: {error}",
+                            mode.as_wire()
+                        );
+                        self.context_refresh_warning = Some(error);
                     }
                 }
-                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info, format!("active game synchronized: {}", game.as_wire()));
                 *self.context_progress.lock() = SyncProgress::idle();
-            }
-            Ok((ContextRequest::InputMode(mode), _)) => {
-                self.input_mode = mode;
-                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info, format!("input mode synchronized: {}", mode.as_wire()));
-                *self.context_progress.lock() = SyncProgress::idle();
-            }
-            Err(error) => {
-                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
-                self.log_status = format!("Controller context change failed: {error}");
-                *self.context_progress.lock() = SyncProgress::phase(SyncStage::Error, error);
+                None
             }
         }
     }
@@ -2129,44 +3282,70 @@ impl TelebotDashboard {
             return;
         }
         self.poll_context_request();
-        for event in self.device_sync.drain_controller_events(self.bus.clone(), self.connected) {
+        for event in self
+            .device_sync
+            .drain_controller_events(self.bus.clone(), self.connected)
+        {
             self.apply_controller_event(event);
         }
         if let Some(result) = self.device_sync.poll_hot_parameters() {
             if let Err(error) = result {
                 if error != "Controller operation cancelled." {
                     self.pending_profile_selection = None;
-                    self.console_log.push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
+                    self.console_log
+                        .push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
                     self.log_status = format!("Hot parameter sync failed: {error}");
                 }
             }
         }
-        if let Some(result) = self.device_sync.poll_profile_activation(self.bus.clone(), self.connected) {
+        if let Some(result) = self
+            .device_sync
+            .poll_profile_activation(self.bus.clone(), self.connected)
+        {
             match result {
                 Ok(profile) => {
                     self.log_status = format!("Active profile command acknowledged: {profile}.");
-                    self.console_log.push(ConsoleSource::Profile, ConsoleKind::Info, format!("UI profile acknowledged: {profile}"));
+                    self.console_log.push(
+                        ConsoleSource::Profile,
+                        ConsoleKind::Info,
+                        format!("UI profile acknowledged: {profile}"),
+                    );
                 }
                 Err(error) => {
-                    self.console_log.push(ConsoleSource::Profile, ConsoleKind::Error, error.clone());
+                    self.console_log.push(
+                        ConsoleSource::Profile,
+                        ConsoleKind::Error,
+                        error.clone(),
+                    );
                     self.log_status = format!("Profile activation failed: {error}");
                 }
             }
         }
         if let Some(result) = self.device_sync.poll() {
             match result {
-                DeviceSyncResult::ContextReady { game, hot_parameters } => {
-                    self.active_game = game;
-                    let context = if game == GameId::Apex { ProtocolContext::Secondary } else { ProtocolContext::Primary };
-                    self.hot_context_cache[context.wire_id() as usize] = Some(hot_parameters.clone());
-                    if game == GameId::Apex {
+                DeviceSyncResult::ContextReady {
+                    game,
+                    hot_parameters,
+                } => {
+                    let context = if game == GameId::Apex {
+                        ProtocolContext::Secondary
+                    } else {
+                        ProtocolContext::Primary
+                    };
+                    self.hot_context_cache[context.wire_id() as usize] =
+                        Some(hot_parameters.clone());
+                    if self.accept_async_game(game) {
+                        self.active_game = game;
+                    }
+                    if game == GameId::Apex && self.active_game == GameId::Apex {
                         self.profile_engine = ProfileEngine::new();
                         self.selected_profile.clear();
                         self.saved_control.selected_weapon = None;
                         for (key, value) in hot_parameters {
                             self.apply_controller_parameter(&key, &value);
                         }
-                        self.profile_status = "Apex action context restored from controller.".to_string();
+                        self.profile_status =
+                            "Apex action context restored from controller.".to_string();
                     }
                 }
                 DeviceSyncResult::Restored { restored, firmware } => {
@@ -2181,9 +3360,13 @@ impl TelebotDashboard {
                         match ProfileEngine::from_bytes(&bytes) {
                             Ok(engine) => {
                                 self.install_profile_engine(engine);
-                                self.profile_status = "Controller PMFW package restored and validated.".to_string();
+                                self.profile_status =
+                                    "Controller PMFW package restored and validated.".to_string();
                             }
-                            Err(error) => self.profile_status = format!("Controller PMFW package rejected: {error}"),
+                            Err(error) => {
+                                self.profile_status =
+                                    format!("Controller PMFW package rejected: {error}")
+                            }
                         }
                     }
                 }
@@ -2200,18 +3383,27 @@ impl TelebotDashboard {
                         match ProfileEngine::from_bytes(&bytes) {
                             Ok(engine) => {
                                 self.install_profile_engine(engine);
-                                self.profile_status = "Controller PMFW package loaded and validated.".to_string();
+                                self.profile_status =
+                                    "Controller PMFW package loaded and validated.".to_string();
                             }
-                            Err(error) => self.profile_status = format!("Controller PMFW package rejected: {error}"),
+                            Err(error) => {
+                                self.profile_status =
+                                    format!("Controller PMFW package rejected: {error}")
+                            }
                         }
                     }
                 }
                 DeviceSyncResult::Cancelled => {
                     self.log_status = "Previous save stopped for the selected profile.".to_string();
-                    self.console_log.push(ConsoleSource::Sync, ConsoleKind::Warn, "previous save cancelled");
+                    self.console_log.push(
+                        ConsoleSource::Sync,
+                        ConsoleKind::Warn,
+                        "previous save cancelled",
+                    );
                 }
                 DeviceSyncResult::Failed { error, .. } => {
-                    self.console_log.push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
+                    self.console_log
+                        .push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
                     self.log_status = format!("Device state sync failed: {error}");
                     if let Some(interface) = self.bus.try_lock() {
                         self.connected = interface.is_active();
@@ -2220,19 +3412,26 @@ impl TelebotDashboard {
                 }
             }
         }
-        self.device_sync.flush_hot_parameters(self.bus.clone(), self.connected);
+        self.device_sync
+            .flush_hot_parameters(self.bus.clone(), self.connected);
         self.device_sync.begin_pending_export(
             self.bus.clone(),
             self.saved_control.clone(),
             self.connected,
         );
         if let Some(error) = self.device_sync.take_runtime_error() {
-            self.console_log.push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
+            self.console_log
+                .push(ConsoleSource::Sync, ConsoleKind::Error, error.clone());
             self.log_status = format!("Controller status sync failed: {error}");
         }
     }
 
     fn apply_runtime_status(&mut self, status: ControllerRuntimeStatus, allow_profile_sync: bool) {
+        let mut status = status;
+        status.game = status.game.filter(|game| self.accept_async_game(*game));
+        status.input_mode = status
+            .input_mode
+            .filter(|mode| self.accept_async_input_mode(*mode));
         if let Some(game) = status.game {
             self.active_game = game;
         }
@@ -2240,7 +3439,12 @@ impl TelebotDashboard {
             self.input_mode = mode;
         }
         EventDispatcher::set_macro_execution_enabled(status.macro_enabled);
-        if allow_profile_sync && self.profile_engine.profile(&status.active_profile).is_some() {
+        if allow_profile_sync
+            && self
+                .profile_engine
+                .profile(&status.active_profile)
+                .is_some()
+        {
             let stale_for_pending_selection = self
                 .pending_profile_selection
                 .as_deref()
@@ -2272,9 +3476,14 @@ impl TelebotDashboard {
 
     fn apply_device_restore(&mut self, restored: RestoredState) {
         self.saved_control = restored.control_state;
-        self.selected_profile = self.saved_control.selected_weapon.clone().unwrap_or_default();
+        self.selected_profile = self
+            .saved_control
+            .selected_weapon
+            .clone()
+            .unwrap_or_default();
         self.pending_profile_selection = None;
-        self.profile_status = "Controller state restored; PMFW profile data remains controller-owned.".to_string();
+        self.profile_status =
+            "Controller state restored; PMFW profile data remains controller-owned.".to_string();
         self.selected_pack = None;
         self.pending_pack_delete = None;
         self.pending_preset_delete = None;
@@ -2308,74 +3517,166 @@ impl TelebotDashboard {
         let mut control = self.saved_control.control.clone();
         let mut changed = false;
         let mut capture_target = None;
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.label(RichText::new("Profile cycle · hold + wheel").size(13.0).strong().color(TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let capturing = self.binding_capture == Some(BindCaptureTarget::ProfileCycle);
-                let label = if capturing { "PRESS KEY" } else { control.profile_cycle_bind.as_str() };
-                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() {
-                    capture_target = Some(BindCaptureTarget::ProfileCycle);
-                }
-            });
-        });
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let macros_enabled = self
-                .runtime_status
-                .as_ref()
-                .map(|status| status.macro_enabled)
-                .unwrap_or_else(EventDispatcher::macro_execution_enabled);
-            ui.label(RichText::new("Execution pause · toggle").size(13.0).strong().color(TEXT));
-            ui.label(RichText::new(if macros_enabled { "RUNNING" } else { "PAUSED" }).size(9.0).strong().color(if macros_enabled { Color32::from_rgb(74, 220, 156) } else { MUTED }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let capturing = self.binding_capture == Some(BindCaptureTarget::MacroToggle);
-                let label = if capturing { "PRESS KEY" } else { control.macro_toggle_bind.as_str() };
-                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() {
-                    capture_target = Some(BindCaptureTarget::MacroToggle);
-                }
-            });
-        });
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            changed |= ui.checkbox(&mut control.crouch_enabled, RichText::new("Crouch compensation").size(12.5).strong().color(TEXT)).changed();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let capturing = self.binding_capture == Some(BindCaptureTarget::Crouch);
-                let label = if capturing { "PRESS KEY" } else { control.crouch_bind.as_str() };
-                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() && control.crouch_enabled {
-                    capture_target = Some(BindCaptureTarget::Crouch);
-                }
-            });
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("Profile cycle · hold + wheel")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let capturing = self.binding_capture == Some(BindCaptureTarget::ProfileCycle);
+                    let label = if capturing {
+                        "PRESS KEY"
+                    } else {
+                        control.profile_cycle_bind.as_str()
+                    };
+                    if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() {
+                        capture_target = Some(BindCaptureTarget::ProfileCycle);
+                    }
+                });
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let macros_enabled = self
+                    .runtime_status
+                    .as_ref()
+                    .map(|status| status.macro_enabled)
+                    .unwrap_or_else(EventDispatcher::macro_execution_enabled);
+                ui.label(
+                    RichText::new("Execution pause · toggle")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(if macros_enabled { "RUNNING" } else { "PAUSED" })
+                        .size(9.0)
+                        .strong()
+                        .color(if macros_enabled {
+                            Color32::from_rgb(74, 220, 156)
+                        } else {
+                            MUTED
+                        }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let capturing = self.binding_capture == Some(BindCaptureTarget::MacroToggle);
+                    let label = if capturing {
+                        "PRESS KEY"
+                    } else {
+                        control.macro_toggle_bind.as_str()
+                    };
+                    if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() {
+                        capture_target = Some(BindCaptureTarget::MacroToggle);
+                    }
+                });
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut control.crouch_enabled,
+                        RichText::new("Crouch compensation")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .changed();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let capturing = self.binding_capture == Some(BindCaptureTarget::Crouch);
+                    let label = if capturing {
+                        "PRESS KEY"
+                    } else {
+                        control.crouch_bind.as_str()
+                    };
+                    if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked()
+                        && control.crouch_enabled
+                    {
+                        capture_target = Some(BindCaptureTarget::Crouch);
+                    }
+                });
+            },
+        );
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Kinematic Tremor (WindMouse)").size(12.5).strong().color(TEXT)).on_hover_text("FPU-accelerated 8-12 Hz biomechanical tremor simulation with Fitts's Law damping").changed();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 changed |= ui.add_enabled(control.humanizer_enabled, egui::DragValue::new(&mut control.humanizer_strength).range(0.1..=2.0).speed(0.05).min_decimals(2).max_decimals(2)).changed();
             });
         });
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            changed |= ui.checkbox(&mut control.ads_only_enabled, RichText::new("Only while aiming").size(12.5).strong().color(TEXT)).changed();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let capturing = self.binding_capture == Some(BindCaptureTarget::Ads);
-                let label = if capturing { "PRESS KEY" } else { control.ads_bind.as_str() };
-                if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked() && control.ads_only_enabled {
-                    capture_target = Some(BindCaptureTarget::Ads);
-                }
-            });
-        });
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            changed |= ui.checkbox(&mut control.hipfire_enabled, RichText::new("Hip-fire mode").size(12.5).strong().color(TEXT)).changed();
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut control.ads_only_enabled,
+                        RichText::new("Only while aiming")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .changed();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let capturing = self.binding_capture == Some(BindCaptureTarget::Ads);
+                    let label = if capturing {
+                        "PRESS KEY"
+                    } else {
+                        control.ads_bind.as_str()
+                    };
+                    if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing).clicked()
+                        && control.ads_only_enabled
+                    {
+                        capture_target = Some(BindCaptureTarget::Ads);
+                    }
+                });
+            },
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut control.hipfire_enabled,
+                        RichText::new("Hip-fire mode")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT),
+                    )
+                    .changed();
+            },
+        );
         for (label, value) in [
             ("ST % (Crouch Timing)", &mut control.crouch_timing_percent),
             ("ST % (Stand Timing)", &mut control.stand_timing_percent),
         ] {
-            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new(label).size(12.5).strong().color(TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed |= ui.add_sized(
-                        [80.0, 28.0],
-                        egui::DragValue::new(value).range(0.0..=100.0).speed(1.0).suffix("%"),
-                    ).changed();
-                });
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 30.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(12.5).strong().color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= ui
+                            .add_sized(
+                                [80.0, 28.0],
+                                egui::DragValue::new(value)
+                                    .range(0.0..=100.0)
+                                    .speed(1.0)
+                                    .suffix("%"),
+                            )
+                            .changed();
+                    });
+                },
+            );
         }
         if let Some(target) = capture_target {
             self.start_bind_capture(target);
@@ -2385,10 +3686,13 @@ impl TelebotDashboard {
             self.persist_hot_control_state();
         }
         ui.add_space(4.0);
-        if ui.add_sized(
-            [ui.available_width(), 32.0],
-            egui::Button::new(RichText::new("PC CLEANER").size(11.0).strong()),
-        ).clicked() {
+        if ui
+            .add_sized(
+                [ui.available_width(), 32.0],
+                egui::Button::new(RichText::new("PC CLEANER").size(11.0).strong()),
+            )
+            .clicked()
+        {
             self.log_status = match runtime_storage::clear_legacy_local_state() {
                 Ok(()) => "PC cleaner completed.".to_string(),
                 Err(error) => format!("PC cleaner failed: {error}"),
@@ -2407,9 +3711,16 @@ fn render_bind_button(
     let response = ui.add_sized(
         [size.x, size.y],
         egui::Button::new("")
-        .fill(if capturing { accent_fill } else { SURFACE_RAISED })
-        .stroke(Stroke::new(1.0, if capturing { ACCENT_BRIGHT } else { BORDER }))
-        .rounding(Rounding::same(5.0)),
+            .fill(if capturing {
+                accent_fill
+            } else {
+                SURFACE_RAISED
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if capturing { ACCENT_BRIGHT } else { BORDER },
+            ))
+            .rounding(Rounding::same(5.0)),
     );
 
     let value_size = 12.0;
@@ -2418,7 +3729,13 @@ fn render_bind_button(
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(value_size),
-        if capturing { ACCENT_BRIGHT } else if label == "Unbound" { Color32::from_rgb(157, 166, 181) } else { TEXT },
+        if capturing {
+            ACCENT_BRIGHT
+        } else if label == "Unbound" {
+            Color32::from_rgb(157, 166, 181)
+        } else {
+            TEXT
+        },
     );
     if capturing {
         ui.painter().text(
@@ -2477,11 +3794,7 @@ fn sync_modal_accent(progress: &SyncProgress) -> Color32 {
 }
 
 fn render_profile_clear_bind_button(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
-    let mut button_ui = ui.child_ui(
-        rect,
-        egui::Layout::left_to_right(egui::Align::Center),
-        None,
-    );
+    let mut button_ui = ui.child_ui(rect, egui::Layout::left_to_right(egui::Align::Center), None);
     // Reuse the exact bind-button primitive: besides the allocated rect, it
     // preserves the same visual expansion and frame geometry at every DPI.
     // It deliberately inherits the tile/scroll viewport clip. Constraining it
@@ -2533,11 +3846,14 @@ fn render_external_scrollbar(
     let hover_progress = ui
         .ctx()
         .animate_bool_responsive(scrollbar_id.with("hover"), bar_hovered);
-    let displayed_width = scroll_style.floating_width
-        + (full_width - scroll_style.floating_width) * hover_progress;
+    let displayed_width =
+        scroll_style.floating_width + (full_width - scroll_style.floating_width) * hover_progress;
     let outer_scroll_rect = egui::Rect::from_min_max(
         full_bar_rect.min,
-        egui::pos2(full_bar_rect.left() + displayed_width, full_bar_rect.bottom()),
+        egui::pos2(
+            full_bar_rect.left() + displayed_width,
+            full_bar_rect.bottom(),
+        ),
     );
 
     let handle_height = (viewport_rect.height() * viewport_rect.height() / content_height)
@@ -2579,7 +3895,12 @@ fn render_external_scrollbar(
     }
 
     let handle_hovered = response.hovered()
-        && ui.input(|input| input.pointer.latest_pos().is_some_and(|pointer| handle_rect.contains(pointer)));
+        && ui.input(|input| {
+            input
+                .pointer
+                .latest_pos()
+                .is_some_and(|pointer| handle_rect.contains(pointer))
+        });
     let visuals = if response.is_pointer_button_down_on() {
         &ui.visuals().widgets.active
     } else if handle_hovered {
@@ -2614,7 +3935,9 @@ fn render_external_scrollbar(
     ui.painter().rect_filled(
         outer_scroll_rect,
         visuals.rounding,
-        ui.visuals().extreme_bg_color.gamma_multiply(background_opacity),
+        ui.visuals()
+            .extreme_bg_color
+            .gamma_multiply(background_opacity),
     );
     handle_rect.set_left(outer_scroll_rect.left());
     handle_rect.set_right(outer_scroll_rect.right());
@@ -2629,7 +3952,10 @@ fn preview_profile_order(profiles: &[String], dragging: Option<(&str, usize)>) -
     let Some((dragged_profile, insertion_index)) = dragging else {
         return profiles.to_vec();
     };
-    let Some(source_index) = profiles.iter().position(|profile| profile == dragged_profile) else {
+    let Some(source_index) = profiles
+        .iter()
+        .position(|profile| profile == dragged_profile)
+    else {
         return profiles.to_vec();
     };
     let mut preview = profiles.to_vec();
@@ -2661,7 +3987,10 @@ fn profile_grid_slot_rect(grid_rect: egui::Rect, tile_width: f32, index: usize) 
         column as f32 * (tile_width + PROFILE_TILE_GAP),
         row as f32 * (PROFILE_TILE_HEIGHT + PROFILE_TILE_GAP),
     );
-    egui::Rect::from_min_size(grid_rect.min + offset, Vec2::new(tile_width, PROFILE_TILE_HEIGHT))
+    egui::Rect::from_min_size(
+        grid_rect.min + offset,
+        Vec2::new(tile_width, PROFILE_TILE_HEIGHT),
+    )
 }
 
 fn profile_grid_insertion_index(
@@ -2685,16 +4014,21 @@ fn profile_grid_insertion_index(
 #[cfg(test)]
 mod profile_grid_tests {
     use super::{
-        profile_bind_width, profile_tile_content_height, profile_tile_layout,
-        preview_profile_order, render_bind_button, render_profile_clear_bind_button, setup_custom_styles,
-        footer_label_position, footer_layout_height, sync_modal_detail, sync_modal_title, PROFILE_BIND_HEIGHT,
-        PROFILE_TILE_HEIGHT,
+        footer_label_position, footer_layout_height, preview_profile_order, profile_bind_width,
+        profile_tile_content_height, profile_tile_layout, render_bind_button,
+        render_profile_clear_bind_button, setup_custom_styles, sync_modal_detail, sync_modal_title,
+        PROFILE_BIND_HEIGHT, PROFILE_TILE_HEIGHT,
     };
     use crate::device_sync::{SyncProgress, SyncStage};
 
     #[test]
     fn dragging_a_profile_previews_a_shifted_row_major_order() {
-        let profiles = vec!["AK47".to_string(), "LR300".to_string(), "P250".to_string(), "M92".to_string()];
+        let profiles = vec![
+            "AK47".to_string(),
+            "LR300".to_string(),
+            "P250".to_string(),
+            "M92".to_string(),
+        ];
 
         assert_eq!(
             preview_profile_order(&profiles, Some(("AK47", 2))),
@@ -2728,7 +4062,10 @@ mod profile_grid_tests {
 
     #[test]
     fn profile_tile_has_a_clear_lower_inset_below_its_bind_control() {
-        let tile_rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, PROFILE_TILE_HEIGHT));
+        let tile_rect = egui::Rect::from_min_size(
+            egui::pos2(10.0, 20.0),
+            egui::vec2(160.0, PROFILE_TILE_HEIGHT),
+        );
         let layout = profile_tile_layout(tile_rect, true);
 
         assert!(tile_rect.bottom() - layout.bind_rect.bottom() >= 12.0);
@@ -2736,11 +4073,20 @@ mod profile_grid_tests {
 
     #[test]
     fn assigned_bind_and_clear_action_stay_inside_the_fixed_profile_tile() {
-        let tile_rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, PROFILE_TILE_HEIGHT));
+        let tile_rect = egui::Rect::from_min_size(
+            egui::pos2(10.0, 20.0),
+            egui::vec2(160.0, PROFILE_TILE_HEIGHT),
+        );
         let layout = profile_tile_layout(tile_rect, true);
 
-        assert_eq!(layout.bind_rect.height(), layout.clear_rect.unwrap().height());
-        assert_eq!(layout.bind_rect.center().y, layout.clear_rect.unwrap().center().y);
+        assert_eq!(
+            layout.bind_rect.height(),
+            layout.clear_rect.unwrap().height()
+        );
+        assert_eq!(
+            layout.bind_rect.center().y,
+            layout.clear_rect.unwrap().center().y
+        );
         assert!(layout.clear_rect.unwrap().right() <= tile_rect.right());
         assert!(layout.bind_rect.bottom() <= tile_rect.bottom());
     }
@@ -2753,8 +4099,14 @@ mod profile_grid_tests {
         let mut bind_height = 0.0;
         let mut rendered_height = 0.0;
         egui::CentralPanel::default().show(&ctx, |ui| {
-            bind_height = render_bind_button(ui, "A", egui::vec2(126.0, PROFILE_BIND_HEIGHT), false).rect.height();
-            let rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(18.0, PROFILE_BIND_HEIGHT));
+            bind_height =
+                render_bind_button(ui, "A", egui::vec2(126.0, PROFILE_BIND_HEIGHT), false)
+                    .rect
+                    .height();
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(20.0, 20.0),
+                egui::vec2(18.0, PROFILE_BIND_HEIGHT),
+            );
             rendered_height = render_profile_clear_bind_button(ui, rect).rect.height();
         });
         let output = ctx.end_frame();
@@ -2771,7 +4123,8 @@ mod profile_grid_tests {
 
     #[test]
     fn footer_label_uses_the_exact_center_of_the_empty_footer_area() {
-        let footer_rect = egui::Rect::from_min_size(egui::pos2(12.0, 720.0), egui::vec2(700.0, 24.0));
+        let footer_rect =
+            egui::Rect::from_min_size(egui::pos2(12.0, 720.0), egui::vec2(700.0, 24.0));
 
         assert_eq!(footer_label_position(footer_rect), footer_rect.center());
     }
@@ -2781,46 +4134,73 @@ mod profile_grid_tests {
         assert_eq!(footer_layout_height(0.0), 34.0);
         assert_eq!(footer_layout_height(8.0), 26.0);
     }
-
 }
 
 impl TelebotDashboard {
+    fn game_selection_active(&self) -> bool {
+        matches!(
+            self.context_selection.in_flight_target(),
+            Some(ContextRequest::Game(_))
+        ) || matches!(
+            self.context_selection.latest_target(),
+            Some(ContextRequest::Game(_))
+        )
+    }
+
+    fn input_mode_selection_active(&self) -> bool {
+        matches!(
+            self.context_selection.in_flight_target(),
+            Some(ContextRequest::InputMode(_))
+        ) || matches!(
+            self.context_selection.latest_target(),
+            Some(ContextRequest::InputMode(_))
+        )
+    }
+
+    fn accept_async_game(&self, _game: GameId) -> bool {
+        !self.game_selection_active()
+    }
+
+    fn accept_async_input_mode(&self, _mode: InputMode) -> bool {
+        !self.input_mode_selection_active()
+    }
+
     fn apply_controller_event(&mut self, event: ControllerEvent) {
         match event {
             ControllerEvent::Runtime(runtime) => {
                 let previous_game = self.active_game;
-                if let Some(game) = runtime.game {
-                    self.active_game = game;
-                }
-                if let Some(mode) = runtime.input_mode {
-                    self.input_mode = mode;
-                }
+                self.apply_runtime_status(
+                    ControllerRuntimeStatus {
+                        game: runtime.game,
+                        input_mode: runtime.input_mode,
+                        macro_enabled: runtime.macro_enabled,
+                        streaming: runtime.streaming,
+                        active_profile: runtime.active_profile,
+                        crouching: runtime.crouching,
+                        keyboard_crouch: runtime.keyboard_crouch,
+                        keyboard_ads: runtime.keyboard_ads,
+                        // Runtime events carry the authoritative state edges. The
+                        // optional calculation counters are sampled explicitly
+                        // from `PM1 RUNTIME` when diagnostics request them.
+                        kinematic_last_us: None,
+                        kinematic_max_us: None,
+                        kinematic_late_ticks: None,
+                        kinematic_total_ticks: None,
+                    },
+                    true,
+                );
                 if previous_game != self.active_game {
                     self.profile_status = "Controller context changed.".to_string();
                 }
-                self.apply_runtime_status(ControllerRuntimeStatus {
-                    game: runtime.game,
-                    input_mode: runtime.input_mode,
-                    macro_enabled: runtime.macro_enabled,
-                    streaming: runtime.streaming,
-                    active_profile: runtime.active_profile,
-                    crouching: runtime.crouching,
-                    keyboard_crouch: runtime.keyboard_crouch,
-                    keyboard_ads: runtime.keyboard_ads,
-                    // Runtime events carry the authoritative state edges. The
-                    // optional calculation counters are sampled explicitly
-                    // from `PM1 RUNTIME` when diagnostics request them.
-                    kinematic_last_us: None,
-                    kinematic_max_us: None,
-                    kinematic_late_ticks: None,
-                    kinematic_total_ticks: None,
-                }, true);
             }
             ControllerEvent::ApexRuntime(runtime) => {
-                if self.active_game != GameId::Apex {
+                if self.active_game != GameId::Apex && self.accept_async_game(GameId::Apex) {
                     self.active_game = GameId::Apex;
                 }
-                if let Some(mode) = runtime.input_mode {
+                if let Some(mode) = runtime
+                    .input_mode
+                    .filter(|mode| self.accept_async_input_mode(*mode))
+                {
                     self.input_mode = mode;
                 }
                 self.apex_phase = runtime.phase;
@@ -2830,48 +4210,80 @@ impl TelebotDashboard {
                     "Apex controller phase {} · jitter {} · armor {}",
                     runtime.phase,
                     if runtime.jitter { "ON" } else { "OFF" },
-                    if runtime.armor_armed { "ARMED" } else { "READY" },
+                    if runtime.armor_armed {
+                        "ARMED"
+                    } else {
+                        "READY"
+                    },
                 );
             }
             ControllerEvent::Parameter(parameter) => {
-                let context = parameter.context.unwrap_or(if self.active_game == GameId::Apex {
-                    ProtocolContext::Secondary
-                } else {
-                    ProtocolContext::Primary
-                });
+                let context = parameter
+                    .context
+                    .unwrap_or(if self.active_game == GameId::Apex {
+                        ProtocolContext::Secondary
+                    } else {
+                        ProtocolContext::Primary
+                    });
                 self.hot_context_cache[context.wire_id() as usize]
                     .get_or_insert_with(BTreeMap::new)
                     .insert(parameter.key.clone(), parameter.value.clone());
-                self.apply_controller_parameter(&parameter.key, &parameter.value);
-                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
-                    format!("device parameter updated: {}", parameter.key));
+                let active_context = if self.active_game == GameId::Apex {
+                    ProtocolContext::Secondary
+                } else {
+                    ProtocolContext::Primary
+                };
+                if context == active_context && !self.game_selection_active() {
+                    self.apply_controller_parameter(&parameter.key, &parameter.value);
+                }
+                self.console_log.push(
+                    ConsoleSource::Sync,
+                    ConsoleKind::Info,
+                    format!("device parameter updated: {}", parameter.key),
+                );
             }
             ControllerEvent::Host(host) => {
-                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
-                    format!("device host state: ready={} active={} addr={} iface={}",
-                        host.ready, host.mouse_active, host.address, host.interface_number));
+                self.console_log.push(
+                    ConsoleSource::Sync,
+                    ConsoleKind::Info,
+                    format!(
+                        "device host state: ready={} active={} addr={} iface={}",
+                        host.ready, host.mouse_active, host.address, host.interface_number
+                    ),
+                );
             }
             ControllerEvent::BindCapture(capture) => {
                 EventDispatcher::accept_bind_capture(capture.token, capture.label);
             }
-            ControllerEvent::Metadata { changed, game, input_mode, .. } => {
+            ControllerEvent::Metadata {
+                changed,
+                game,
+                input_mode,
+                ..
+            } => {
                 let previous_game = self.active_game;
-                if let Some(game) = game {
+                if let Some(game) = game.filter(|game| self.accept_async_game(*game)) {
                     self.active_game = game;
                 }
-                if let Some(mode) = input_mode {
+                if let Some(mode) = input_mode.filter(|mode| self.accept_async_input_mode(*mode)) {
                     self.input_mode = mode;
                 }
                 if previous_game != self.active_game {
                     self.profile_status = "Controller context changed.".to_string();
                 }
-                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
-                    format!("device metadata changed: {changed}"));
+                self.console_log.push(
+                    ConsoleSource::Sync,
+                    ConsoleKind::Info,
+                    format!("device metadata changed: {changed}"),
+                );
                 self.profile_status = "Controller metadata changed; refresh available.".to_string();
             }
             ControllerEvent::Raw { kind, .. } => {
-                self.console_log.push(ConsoleSource::Sync, ConsoleKind::Info,
-                    format!("device event: {kind}"));
+                self.console_log.push(
+                    ConsoleSource::Sync,
+                    ConsoleKind::Info,
+                    format!("device event: {kind}"),
+                );
             }
         }
     }
@@ -2892,20 +4304,66 @@ impl TelebotDashboard {
         }
         let mut changed = false;
         match key {
-            "sensitivity" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.sensitivity = v; changed = true; }),
-            "ads_sensitivity" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.ads_sensitivity = v; changed = true; }),
-            "fov" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.fov = v; changed = true; }),
-            "crouch_enabled" => flag(value).map(|v| { self.saved_control.control.crouch_enabled = v; changed = true; }),
-            "crouch_bind" => { self.saved_control.control.crouch_bind = app_state::normalize_bind(value); changed = true; Some(()) },
-            "humanizer_enabled" => flag(value).map(|v| { self.saved_control.control.humanizer_enabled = v; changed = true; }),
-            "humanizer_strength" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.humanizer_strength = v; changed = true; }),
-            "hipfire_en" => flag(value).map(|v| { self.saved_control.control.hipfire_enabled = v; changed = true; }),
-            "stp_crouch" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.crouch_timing_percent = v; changed = true; }),
-            "stp_stand" => value.parse::<f32>().ok().map(|v| { self.saved_control.control.stand_timing_percent = v; changed = true; }),
-            "cycle_bind" => { self.saved_control.control.profile_cycle_bind = app_state::normalize_bind(value); changed = true; Some(()) },
-            "toggle_bind" => { self.saved_control.control.macro_toggle_bind = app_state::normalize_bind(value); changed = true; Some(()) },
-            "ads_only" => flag(value).map(|v| { self.saved_control.control.ads_only_enabled = v; changed = true; }),
-            "ads_bind" => { self.saved_control.control.ads_bind = app_state::normalize_bind(value); changed = true; Some(()) },
+            "sensitivity" => value.parse::<f32>().ok().map(|v| {
+                self.saved_control.control.sensitivity = v;
+                changed = true;
+            }),
+            "ads_sensitivity" => value.parse::<f32>().ok().map(|v| {
+                self.saved_control.control.ads_sensitivity = v;
+                changed = true;
+            }),
+            "fov" => value.parse::<f32>().ok().map(|v| {
+                self.saved_control.control.fov = v;
+                changed = true;
+            }),
+            "crouch_enabled" => flag(value).map(|v| {
+                self.saved_control.control.crouch_enabled = v;
+                changed = true;
+            }),
+            "crouch_bind" => {
+                self.saved_control.control.crouch_bind = app_state::normalize_bind(value);
+                changed = true;
+                Some(())
+            }
+            "humanizer_enabled" => flag(value).map(|v| {
+                self.saved_control.control.humanizer_enabled = v;
+                changed = true;
+            }),
+            "humanizer_strength" => value.parse::<f32>().ok().map(|v| {
+                self.saved_control.control.humanizer_strength = v;
+                changed = true;
+            }),
+            "hipfire_en" => flag(value).map(|v| {
+                self.saved_control.control.hipfire_enabled = v;
+                changed = true;
+            }),
+            "stp_crouch" => value.parse::<f32>().ok().map(|v| {
+                self.saved_control.control.crouch_timing_percent = v;
+                changed = true;
+            }),
+            "stp_stand" => value.parse::<f32>().ok().map(|v| {
+                self.saved_control.control.stand_timing_percent = v;
+                changed = true;
+            }),
+            "cycle_bind" => {
+                self.saved_control.control.profile_cycle_bind = app_state::normalize_bind(value);
+                changed = true;
+                Some(())
+            }
+            "toggle_bind" => {
+                self.saved_control.control.macro_toggle_bind = app_state::normalize_bind(value);
+                changed = true;
+                Some(())
+            }
+            "ads_only" => flag(value).map(|v| {
+                self.saved_control.control.ads_only_enabled = v;
+                changed = true;
+            }),
+            "ads_bind" => {
+                self.saved_control.control.ads_bind = app_state::normalize_bind(value);
+                changed = true;
+                Some(())
+            }
             "active_weapon" => {
                 if self
                     .pending_profile_selection
@@ -2949,26 +4407,75 @@ impl TelebotDashboard {
                 Some(())
             }
             _ => {
-                let Some(rest) = key.strip_prefix("w_") else { return; };
-                let Some((profile, field)) = rest.rsplit_once('_') else { return; };
-                let settings = self.saved_control.weapons.entry(profile.to_string()).or_default();
+                let Some(rest) = key.strip_prefix("w_") else {
+                    return;
+                };
+                let Some((profile, field)) = rest.rsplit_once('_') else {
+                    return;
+                };
+                let settings = self
+                    .saved_control
+                    .weapons
+                    .entry(profile.to_string())
+                    .or_default();
                 match field {
-                    "bind" => { settings.activation_bind = app_state::normalize_bind(value); changed = true; }
-                    "sight" => { settings.sight = value.to_string(); changed = true; }
+                    "bind" => {
+                        settings.activation_bind = app_state::normalize_bind(value);
+                        changed = true;
+                    }
+                    "sight" => {
+                        settings.sight = value.to_string();
+                        changed = true;
+                    }
                     "muzzle" => {
                         settings.muzzle = value.to_string();
                         settings.silencer = value.eq_ignore_ascii_case("Silencer");
                         settings.muzzle_boost = value.eq_ignore_ascii_case("Muzzle Boost");
                         changed = true;
                     }
-                    "burst" => if let Some(v) = flag(value) { settings.burst = v; changed = true; },
-                    "gas" => if let Some(v) = flag(value) { settings.gas = v; changed = true; },
-                    "extmag" => if let Some(v) = flag(value) { settings.extended_mags = v; changed = true; },
-                    "clicker" => if let Some(v) = flag(value) { settings.auto_clicker = v; changed = true; },
-                    "hipfire" => if let Ok(v) = value.parse::<f32>() { settings.hipfire_multiplier = v; changed = true; },
-                    "sil" => if let Some(v) = flag(value) { settings.silencer = v; changed = true; },
-                    "boost" => if let Some(v) = flag(value) { settings.muzzle_boost = v; changed = true; },
-                    _ => {},
+                    "burst" => {
+                        if let Some(v) = flag(value) {
+                            settings.burst = v;
+                            changed = true;
+                        }
+                    }
+                    "gas" => {
+                        if let Some(v) = flag(value) {
+                            settings.gas = v;
+                            changed = true;
+                        }
+                    }
+                    "extmag" => {
+                        if let Some(v) = flag(value) {
+                            settings.extended_mags = v;
+                            changed = true;
+                        }
+                    }
+                    "clicker" => {
+                        if let Some(v) = flag(value) {
+                            settings.auto_clicker = v;
+                            changed = true;
+                        }
+                    }
+                    "hipfire" => {
+                        if let Ok(v) = value.parse::<f32>() {
+                            settings.hipfire_multiplier = v;
+                            changed = true;
+                        }
+                    }
+                    "sil" => {
+                        if let Some(v) = flag(value) {
+                            settings.silencer = v;
+                            changed = true;
+                        }
+                    }
+                    "boost" => {
+                        if let Some(v) = flag(value) {
+                            settings.muzzle_boost = v;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
                 };
                 Some(())
             }
@@ -2986,8 +4493,10 @@ mod runtime_status_tests {
     use std::sync::Arc;
 
     fn dashboard_fixture() -> TelebotDashboard {
-        let profile_engine = ProfileEngine::from_bytes(include_bytes!("../firmware/profile_packages/rust_universal_modules.pmfw"))
-            .expect("checked-in PMFW");
+        let profile_engine = ProfileEngine::from_bytes(include_bytes!(
+            "../firmware/profile_packages/rust_universal_modules.pmfw"
+        ))
+        .expect("checked-in PMFW");
         let selected_profile = "SAR".to_string();
         let saved_control = SavedControlState {
             selected_weapon: Some(selected_profile.clone()),
@@ -3045,7 +4554,8 @@ mod runtime_status_tests {
             apex_phase: 0,
             apex_jitter_active: false,
             apex_armor_armed: false,
-            pending_context_request: None,
+            context_selection: SelectionCoordinator::new(),
+            context_refresh_warning: None,
             context_receiver: None,
             context_progress: Arc::new(Mutex::new(SyncProgress::idle())),
             connection_receiver: None,
@@ -3066,25 +4576,43 @@ mod runtime_status_tests {
     fn pause_status_updates_without_overwriting_pending_profile_selection() {
         let mut dashboard = dashboard_fixture();
         dashboard.device_sync.mark_changed(true);
-        dashboard.apply_runtime_status(ControllerRuntimeStatus {
-            game: None,
-            input_mode: None,
-            macro_enabled: false,
-            streaming: false,
-            active_profile: "T1_SMG".to_string(),
-            crouching: false,
-            keyboard_crouch: false,
-            keyboard_ads: false,
-            kinematic_last_us: None,
-            kinematic_max_us: None,
-            kinematic_late_ticks: None,
-            kinematic_total_ticks: None,
-        }, false);
+        dashboard.apply_runtime_status(
+            ControllerRuntimeStatus {
+                game: None,
+                input_mode: None,
+                macro_enabled: false,
+                streaming: false,
+                active_profile: "T1_SMG".to_string(),
+                crouching: false,
+                keyboard_crouch: false,
+                keyboard_ads: false,
+                kinematic_last_us: None,
+                kinematic_max_us: None,
+                kinematic_late_ticks: None,
+                kinematic_total_ticks: None,
+            },
+            false,
+        );
 
         assert_eq!(dashboard.selected_profile, "SAR");
-        assert_eq!(dashboard.saved_control.selected_weapon.as_deref(), Some("SAR"));
-        assert_eq!(dashboard.runtime_status.as_ref().map(|status| status.macro_enabled), Some(false));
-        assert_eq!(dashboard.runtime_status.as_ref().map(|status| status.streaming), Some(false));
+        assert_eq!(
+            dashboard.saved_control.selected_weapon.as_deref(),
+            Some("SAR")
+        );
+        assert_eq!(
+            dashboard
+                .runtime_status
+                .as_ref()
+                .map(|status| status.macro_enabled),
+            Some(false)
+        );
+        assert_eq!(
+            dashboard
+                .runtime_status
+                .as_ref()
+                .map(|status| status.streaming),
+            Some(false)
+        );
     }
 
     #[test]
@@ -3093,38 +4621,44 @@ mod runtime_status_tests {
         dashboard.select_profile("AK47");
         assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
 
-        dashboard.apply_runtime_status(ControllerRuntimeStatus {
-            game: None,
-            input_mode: None,
-            macro_enabled: true,
-            streaming: false,
-            active_profile: "SAR".to_string(),
-            crouching: false,
-            keyboard_crouch: false,
-            keyboard_ads: false,
-            kinematic_last_us: None,
-            kinematic_max_us: None,
-            kinematic_late_ticks: None,
-            kinematic_total_ticks: None,
-        }, true);
+        dashboard.apply_runtime_status(
+            ControllerRuntimeStatus {
+                game: None,
+                input_mode: None,
+                macro_enabled: true,
+                streaming: false,
+                active_profile: "SAR".to_string(),
+                crouching: false,
+                keyboard_crouch: false,
+                keyboard_ads: false,
+                kinematic_last_us: None,
+                kinematic_max_us: None,
+                kinematic_late_ticks: None,
+                kinematic_total_ticks: None,
+            },
+            true,
+        );
 
         assert_eq!(dashboard.selected_profile, "AK47");
         assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
 
-        dashboard.apply_runtime_status(ControllerRuntimeStatus {
-            game: None,
-            input_mode: None,
-            macro_enabled: true,
-            streaming: false,
-            active_profile: "AK47".to_string(),
-            crouching: false,
-            keyboard_crouch: false,
-            keyboard_ads: false,
-            kinematic_last_us: None,
-            kinematic_max_us: None,
-            kinematic_late_ticks: None,
-            kinematic_total_ticks: None,
-        }, true);
+        dashboard.apply_runtime_status(
+            ControllerRuntimeStatus {
+                game: None,
+                input_mode: None,
+                macro_enabled: true,
+                streaming: false,
+                active_profile: "AK47".to_string(),
+                crouching: false,
+                keyboard_crouch: false,
+                keyboard_ads: false,
+                kinematic_last_us: None,
+                kinematic_max_us: None,
+                kinematic_late_ticks: None,
+                kinematic_total_ticks: None,
+            },
+            true,
+        );
         assert_eq!(dashboard.pending_profile_selection, None);
         assert_eq!(dashboard.selected_profile, "AK47");
     }
@@ -3138,6 +4672,102 @@ mod runtime_status_tests {
         assert_eq!(dashboard.pending_profile_selection.as_deref(), Some("AK47"));
         dashboard.apply_controller_parameter("active_weapon", "AK47");
         assert_eq!(dashboard.pending_profile_selection, None);
+    }
+
+    #[test]
+    fn cancelled_context_worker_cannot_change_the_active_game() {
+        let mut dashboard = dashboard_fixture();
+        let ticket = dashboard
+            .context_selection
+            .request(ContextRequest::Game(GameId::Apex))
+            .unwrap();
+        dashboard.context_selection.cancel();
+
+        let next = dashboard.apply_context_worker_result(ContextWorkerResult {
+            ticket,
+            refresh: ContextRefresh::Ready(ContextReadyPayload::default()),
+        });
+
+        assert_eq!(next, None);
+        assert_eq!(dashboard.active_game, GameId::Rust);
+    }
+
+    #[test]
+    fn confirmed_game_survives_a_settings_refresh_failure() {
+        let mut dashboard = dashboard_fixture();
+        let ticket = dashboard
+            .context_selection
+            .request(ContextRequest::Game(GameId::Apex))
+            .unwrap();
+
+        let next = dashboard.apply_context_worker_result(ContextWorkerResult {
+            ticket,
+            refresh: ContextRefresh::Degraded {
+                cached_hot_parameters: None,
+                error: "temporary L timeout".to_string(),
+            },
+        });
+
+        assert_eq!(next, None);
+        assert_eq!(dashboard.active_game, GameId::Apex);
+        assert_eq!(
+            dashboard.context_refresh_warning.as_deref(),
+            Some("temporary L timeout")
+        );
+    }
+
+    #[test]
+    fn intermediate_context_result_starts_latest_intent_without_ui_rollback() {
+        let mut dashboard = dashboard_fixture();
+        let apex = dashboard
+            .context_selection
+            .request(ContextRequest::Game(GameId::Apex))
+            .unwrap();
+        assert_eq!(
+            dashboard
+                .context_selection
+                .request(ContextRequest::Game(GameId::Rust)),
+            None
+        );
+
+        let next = dashboard
+            .apply_context_worker_result(ContextWorkerResult {
+                ticket: apex,
+                refresh: ContextRefresh::Ready(ContextReadyPayload::default()),
+            })
+            .expect("latest Rust intent must start next");
+
+        assert_eq!(next.target, ContextRequest::Game(GameId::Rust));
+        assert_eq!(dashboard.active_game, GameId::Rust);
+    }
+
+    #[test]
+    fn asynchronous_runtime_cannot_change_game_during_local_selection() {
+        let mut dashboard = dashboard_fixture();
+        dashboard
+            .context_selection
+            .request(ContextRequest::Game(GameId::Apex))
+            .unwrap();
+
+        dashboard.apply_runtime_status(
+            ControllerRuntimeStatus {
+                game: Some(GameId::Apex),
+                input_mode: None,
+                macro_enabled: true,
+                streaming: false,
+                active_profile: String::new(),
+                crouching: false,
+                keyboard_crouch: false,
+                keyboard_ads: false,
+                kinematic_last_us: None,
+                kinematic_max_us: None,
+                kinematic_late_ticks: None,
+                kinematic_total_ticks: None,
+            },
+            false,
+        );
+
+        assert_eq!(dashboard.active_game, GameId::Rust);
     }
 
     #[test]
@@ -3185,10 +4815,19 @@ mod runtime_status_tests {
 
         dashboard.request_disconnect();
 
-        assert!(!dashboard.connected, "Disconnect must not wait for an archive worker");
+        assert!(
+            !dashboard.connected,
+            "Disconnect must not wait for an archive worker"
+        );
         assert!(!dashboard.state.lock().is_attached);
-        assert!(dashboard.disconnect_requested, "physical handle cleanup continues in the background");
-        assert!(dashboard.bus_abort.is_requested(), "in-flight transport operations must be cancelled");
+        assert!(
+            dashboard.disconnect_requested,
+            "physical handle cleanup continues in the background"
+        );
+        assert!(
+            dashboard.bus_abort.is_requested(),
+            "in-flight transport operations must be cancelled"
+        );
 
         drop(guard);
         dashboard.process_pending_disconnect();
@@ -3196,7 +4835,10 @@ mod runtime_status_tests {
         assert!(!dashboard.connected);
         assert!(!dashboard.disconnect_requested);
         assert!(!dashboard.state.lock().is_attached);
-        assert!(dashboard.bus_abort.is_requested(), "cancel generation stays armed until the next attach");
+        assert!(
+            dashboard.bus_abort.is_requested(),
+            "cancel generation stays armed until the next attach"
+        );
     }
 }
 
@@ -3216,16 +4858,36 @@ fn format_console_elapsed(elapsed_ms: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
 }
 
-fn format_console_line(elapsed: &str, sequence: u64, source: &str, kind: &str, text: &str) -> String {
+fn format_console_line(
+    elapsed: &str,
+    sequence: u64,
+    source: &str,
+    kind: &str,
+    text: &str,
+) -> String {
     let display_text = text.replace('\r', "").replace('\n', " ↵ ");
     format!("{elapsed}  {sequence:04}  [{source} / {kind}]  {display_text}")
 }
 
-fn render_panel_card<F>(ui: &mut egui::Ui, title: &str, description: &str, min_content_height: f32, content: F, app: &mut TelebotDashboard)
-where
+fn render_panel_card<F>(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    min_content_height: f32,
+    content: F,
+    app: &mut TelebotDashboard,
+) where
     F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
 {
-    render_panel_card_impl(ui, title, description, min_content_height, false, content, app);
+    render_panel_card_impl(
+        ui,
+        title,
+        description,
+        min_content_height,
+        false,
+        content,
+        app,
+    );
 }
 
 /// Render two cards inside the exact width of their parent. `Ui::columns`
@@ -3238,14 +4900,17 @@ fn render_two_column_row<L, R>(
     left: L,
     right: R,
     app: &mut TelebotDashboard,
-)
-where
+) where
     L: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
     R: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
 {
     let gap = ui.spacing().item_spacing.x;
     let column_width = ((ui.available_width() - gap).max(0.0)) / 2.0;
-    let row_height = if fill_height { ui.available_height().max(0.0) } else { 0.0 };
+    let row_height = if fill_height {
+        ui.available_height().max(0.0)
+    } else {
+        0.0
+    };
     ui.horizontal_top(|row| {
         row.allocate_ui_with_layout(
             Vec2::new(column_width, row_height),
@@ -3260,11 +4925,25 @@ where
     });
 }
 
-fn render_fill_panel_card<F>(ui: &mut egui::Ui, title: &str, description: &str, min_content_height: f32, content: F, app: &mut TelebotDashboard)
-where
+fn render_fill_panel_card<F>(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    min_content_height: f32,
+    content: F,
+    app: &mut TelebotDashboard,
+) where
     F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
 {
-    render_panel_card_impl(ui, title, description, min_content_height, true, content, app);
+    render_panel_card_impl(
+        ui,
+        title,
+        description,
+        min_content_height,
+        true,
+        content,
+        app,
+    );
 }
 
 fn render_panel_card_impl<F>(
@@ -3275,8 +4954,7 @@ fn render_panel_card_impl<F>(
     fill_remaining_height: bool,
     content: F,
     app: &mut TelebotDashboard,
-)
-where
+) where
     F: FnOnce(&mut egui::Ui, &mut TelebotDashboard),
 {
     Frame::default()
@@ -3307,10 +4985,21 @@ where
 }
 
 fn render_status_pill(ui: &mut egui::Ui, text: &str, active: bool) {
-    let color = if active { Color32::from_rgb(74, 220, 156) } else { Color32::from_rgb(130, 149, 180) };
+    let color = if active {
+        Color32::from_rgb(74, 220, 156)
+    } else {
+        Color32::from_rgb(130, 149, 180)
+    };
     Frame::default()
         .fill(Color32::from_rgb(14, 27, 43))
-        .stroke(Stroke::new(1.0, if active { Color32::from_rgb(39, 129, 101) } else { BORDER }))
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                Color32::from_rgb(39, 129, 101)
+            } else {
+                BORDER
+            },
+        ))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(10.0, 5.0))
         .show(ui, |ui| {
@@ -3330,12 +5019,16 @@ fn render_profile_marker(ui: &mut egui::Ui, selected: bool) {
 fn paint_profile_marker(painter: &egui::Painter, rect: egui::Rect, selected: bool) {
     let center = rect.center();
     if selected {
-        painter.add(egui::Shape::convex_polygon(vec![
-            egui::pos2(center.x, center.y - 4.0),
-            egui::pos2(center.x + 4.0, center.y),
-            egui::pos2(center.x, center.y + 4.0),
-            egui::pos2(center.x - 4.0, center.y),
-        ], ACCENT_BRIGHT, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(center.x, center.y - 4.0),
+                egui::pos2(center.x + 4.0, center.y),
+                egui::pos2(center.x, center.y + 4.0),
+                egui::pos2(center.x - 4.0, center.y),
+            ],
+            ACCENT_BRIGHT,
+            Stroke::NONE,
+        ));
     } else {
         painter.circle_stroke(center, 3.5, Stroke::new(1.2, MUTED));
     }
@@ -3351,10 +5044,14 @@ struct ProfileTileLayout {
 
 fn profile_tile_layout(tile_rect: egui::Rect, has_clear_action: bool) -> ProfileTileLayout {
     let content_rect = tile_rect.shrink2(Vec2::new(8.0, PROFILE_TILE_VERTICAL_PADDING));
-    let marker_rect = egui::Rect::from_min_size(content_rect.min, Vec2::new(13.0, PROFILE_TITLE_HEIGHT));
+    let marker_rect =
+        egui::Rect::from_min_size(content_rect.min, Vec2::new(13.0, PROFILE_TITLE_HEIGHT));
     let title_rect = egui::Rect::from_min_max(
         egui::pos2(marker_rect.right() + 6.0, content_rect.top()),
-        egui::pos2(content_rect.right(), content_rect.top() + PROFILE_TITLE_HEIGHT),
+        egui::pos2(
+            content_rect.right(),
+            content_rect.top() + PROFILE_TITLE_HEIGHT,
+        ),
     );
     let bind_top = content_rect.top() + PROFILE_TITLE_HEIGHT + PROFILE_TITLE_TO_BIND_GAP;
     let bind_width = profile_bind_width(content_rect.width(), has_clear_action);
@@ -3368,29 +5065,29 @@ fn profile_tile_layout(tile_rect: egui::Rect, has_clear_action: bool) -> Profile
             Vec2::new(PROFILE_BIND_CLEAR_WIDTH, PROFILE_BIND_HEIGHT),
         )
     });
-    ProfileTileLayout { marker_rect, title_rect, bind_rect, clear_rect }
+    ProfileTileLayout {
+        marker_rect,
+        title_rect,
+        bind_rect,
+        clear_rect,
+    }
 }
 
-fn paint_profile_tile_shell(
-    ui: &egui::Ui,
-    tile_rect: egui::Rect,
-    fill: Color32,
-    stroke: Stroke,
-) {
-    ui.painter().rect_filled(tile_rect, Rounding::same(5.0), fill);
-    ui.painter().rect_stroke(tile_rect, Rounding::same(5.0), stroke);
+fn paint_profile_tile_shell(ui: &egui::Ui, tile_rect: egui::Rect, fill: Color32, stroke: Stroke) {
+    ui.painter()
+        .rect_filled(tile_rect, Rounding::same(5.0), fill);
+    ui.painter()
+        .rect_stroke(tile_rect, Rounding::same(5.0), stroke);
 }
 
 fn paint_profile_title(ui: &egui::Ui, title_rect: egui::Rect, display_name: &str, color: Color32) {
-    ui.painter()
-        .with_clip_rect(title_rect)
-        .text(
-            egui::pos2(title_rect.left(), title_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            display_name,
-            FontId::proportional(11.5),
-            color,
-        );
+    ui.painter().with_clip_rect(title_rect).text(
+        egui::pos2(title_rect.left(), title_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        display_name,
+        FontId::proportional(11.5),
+        color,
+    );
 }
 
 fn render_profile_tile(
@@ -3420,9 +5117,14 @@ fn render_profile_tile(
         if menu_ui
             .add_sized(
                 Vec2::new(menu_ui.available_width(), 26.0),
-                egui::Button::new(RichText::new("RENAME PROFILE").size(10.0).strong().color(ACCENT_BRIGHT))
-                    .fill(SURFACE_RAISED)
-                    .stroke(Stroke::new(1.0, BORDER)),
+                egui::Button::new(
+                    RichText::new("RENAME PROFILE")
+                        .size(10.0)
+                        .strong()
+                        .color(ACCENT_BRIGHT),
+                )
+                .fill(SURFACE_RAISED)
+                .stroke(Stroke::new(1.0, BORDER)),
             )
             .clicked()
         {
@@ -3457,7 +5159,11 @@ fn render_profile_tile(
         ui,
         layout.title_rect,
         display_name,
-        if selected { TEXT } else { Color32::from_rgb(210, 222, 241) },
+        if selected {
+            TEXT
+        } else {
+            Color32::from_rgb(210, 222, 241)
+        },
     );
 
     let bind_label = if capturing { "PRESS KEY" } else { binding };
@@ -3511,9 +5217,14 @@ fn render_profile_tile_legacy(
         if menu_ui
             .add_sized(
                 Vec2::new(menu_ui.available_width(), 26.0),
-                egui::Button::new(RichText::new("RENAME PROFILE").size(10.0).strong().color(ACCENT_BRIGHT))
-                    .fill(SURFACE_RAISED)
-                    .stroke(Stroke::new(1.0, BORDER)),
+                egui::Button::new(
+                    RichText::new("RENAME PROFILE")
+                        .size(10.0)
+                        .strong()
+                        .color(ACCENT_BRIGHT),
+                )
+                .fill(SURFACE_RAISED)
+                .stroke(Stroke::new(1.0, BORDER)),
             )
             .clicked()
         {
@@ -3552,54 +5263,75 @@ fn render_profile_tile_legacy(
                 Vec2::new(inner_width, PROFILE_TITLE_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |row_ui| {
-                render_profile_marker(row_ui, selected);
-                let title_width = row_ui.available_width().max(0.0);
-                row_ui.allocate_ui_with_layout(
-                    Vec2::new(title_width, PROFILE_TITLE_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |title_ui| {
-                        title_ui.add(
-                            egui::Label::new(
-                                RichText::new(display_name)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(if selected { TEXT } else { Color32::from_rgb(210, 222, 241) }),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-            });
+                    render_profile_marker(row_ui, selected);
+                    let title_width = row_ui.available_width().max(0.0);
+                    row_ui.allocate_ui_with_layout(
+                        Vec2::new(title_width, PROFILE_TITLE_HEIGHT),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |title_ui| {
+                            title_ui.add(
+                                egui::Label::new(
+                                    RichText::new(display_name).size(11.5).strong().color(
+                                        if selected {
+                                            TEXT
+                                        } else {
+                                            Color32::from_rgb(210, 222, 241)
+                                        },
+                                    ),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                },
+            );
             content_ui.add_space(PROFILE_TITLE_TO_BIND_GAP);
             content_ui.allocate_ui_with_layout(
                 Vec2::new(inner_width, PROFILE_BIND_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |row_ui| {
-                row_ui.spacing_mut().item_spacing.x = PROFILE_BIND_GAP;
-                let bind_label = if capturing { "PRESS KEY" } else { binding };
-                let bind_width = profile_bind_width(inner_width, has_clear_action);
-                if render_bind_button(row_ui, bind_label, Vec2::new(bind_width, PROFILE_BIND_HEIGHT), capturing).clicked() {
-                    events.begin_bind_capture = true;
-                }
-                if has_clear_action
-                    && row_ui
-                        .add_sized(
-                            Vec2::new(PROFILE_BIND_CLEAR_WIDTH, PROFILE_BIND_HEIGHT),
-                            egui::Button::new(RichText::new("×").size(13.0).color(Color32::from_rgb(255, 150, 160)))
+                    row_ui.spacing_mut().item_spacing.x = PROFILE_BIND_GAP;
+                    let bind_label = if capturing { "PRESS KEY" } else { binding };
+                    let bind_width = profile_bind_width(inner_width, has_clear_action);
+                    if render_bind_button(
+                        row_ui,
+                        bind_label,
+                        Vec2::new(bind_width, PROFILE_BIND_HEIGHT),
+                        capturing,
+                    )
+                    .clicked()
+                    {
+                        events.begin_bind_capture = true;
+                    }
+                    if has_clear_action
+                        && row_ui
+                            .add_sized(
+                                Vec2::new(PROFILE_BIND_CLEAR_WIDTH, PROFILE_BIND_HEIGHT),
+                                egui::Button::new(
+                                    RichText::new("×")
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(255, 150, 160)),
+                                )
                                 .fill(SURFACE)
                                 .stroke(Stroke::new(1.0, BORDER)),
-                        )
-                        .on_hover_text("Clear bind")
-                        .clicked()
-                {
-                    events.clear_bind = true;
-                }
-            });
+                            )
+                            .on_hover_text("Clear bind")
+                            .clicked()
+                    {
+                        events.clear_bind = true;
+                    }
+                },
+            );
         });
     events
 }
 
-fn render_profile_drag_preview(ui: &mut egui::Ui, tile_width: f32, display_name: &str, binding: &str) {
+fn render_profile_drag_preview(
+    ui: &mut egui::Ui,
+    tile_width: f32,
+    display_name: &str,
+    binding: &str,
+) {
     let (tile_rect, _) = ui.allocate_exact_size(
         Vec2::new(tile_width, PROFILE_TILE_HEIGHT),
         egui::Sense::hover(),
