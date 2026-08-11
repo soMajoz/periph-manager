@@ -15,10 +15,15 @@ use crate::profile_firmware::ProfileFirmware;
 use crate::game_context::{GameId, InputMode, ProtocolContext};
 use crate::controller_events::{
     bind_capture_cancel_command, bind_capture_start_command, event_ack_command,
-    parse_event_line, subscribe_command, ControllerEvent, EventCursor, EventSequenceTracker,
-    SequenceObservation,
+    gamepad_capture_start_command, parse_event_line, subscribe_command, ControllerEvent,
+    EventCursor, EventSequenceTracker, SequenceObservation, OP_GAMEPAD_MAPPING_MUTATE,
+    OP_GAMEPAD_MAPPING_QUERY,
 };
 use crate::console_log::{ConsoleKind, ConsoleLog, ConsoleSource};
+use crate::gamepad_mapping::{
+    decode_mapping_response, decode_mutation_ack, GamepadMappingModel,
+    GamepadMappingSnapshot, GamepadMutation, MappingConfirmation, TargetId,
+};
 
 const PM1_CHUNK_RAW_BYTES: usize = 180;
 const PM1_MAX_COMMAND_BYTES: usize = 512;
@@ -49,6 +54,7 @@ fn is_hidden_retryable_command(request: &str) -> bool {
         || command.starts_with("RV ")
         || command.starts_with("ZD ")
         || command == "ZF"
+        || command == OP_GAMEPAD_MAPPING_QUERY
 }
 
 pub fn format_context_command(context: ProtocolContext) -> String {
@@ -195,6 +201,7 @@ pub struct BusInterface {
     events_enabled: bool,
     authoritative_game: Option<GameId>,
     authoritative_input_mode: Option<InputMode>,
+    gamepad_mapping: GamepadMappingModel,
 }
 
 #[derive(Clone)]
@@ -225,6 +232,7 @@ impl BusInterface {
             events_enabled: false,
             authoritative_game: None,
             authoritative_input_mode: None,
+            gamepad_mapping: GamepadMappingModel::default(),
         }
     }
 
@@ -371,6 +379,7 @@ impl BusInterface {
         self.events_enabled = false;
         self.authoritative_game = None;
         self.authoritative_input_mode = None;
+        self.gamepad_mapping.replace_session();
     }
 
     /// Releases persistent operating system handles to eliminate open-handle traces in kernel monitoring tables
@@ -514,6 +523,7 @@ impl BusInterface {
         self.device_path.clear();
         self.event_error = Some(error);
         self.events_enabled = false;
+        self.gamepad_mapping.replace_session();
     }
 
     pub fn device_capabilities(&mut self) -> Result<DeviceCapabilities, String> {
@@ -683,6 +693,80 @@ impl BusInterface {
         }
     }
 
+    pub fn gamepad_mapping_snapshot(&mut self) -> Result<GamepadMappingSnapshot, String> {
+        let response = self.request_line_matching(OP_GAMEPAD_MAPPING_QUERY, |line| {
+            line.starts_with("PM1 ZJ ") || line.starts_with("PM1 ERROR")
+        })?;
+        if response.starts_with("PM1 ERROR") {
+            return Err(format!("Controller rejected gamepad mapping query: {response}"));
+        }
+        let snapshot = decode_mapping_response(&response)?;
+        self.gamepad_mapping.accept_snapshot(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    pub fn confirmed_gamepad_mapping(&self) -> Option<&GamepadMappingSnapshot> {
+        self.gamepad_mapping.confirmed()
+    }
+
+    pub fn gamepad_mapping_confirmation(&self) -> &MappingConfirmation {
+        self.gamepad_mapping.confirmation()
+    }
+
+    pub fn gamepad_mapping_refresh_required(&self) -> bool {
+        self.gamepad_mapping.needs_refresh()
+    }
+
+    pub fn mutate_gamepad_mapping(&mut self, mutation: GamepadMutation) -> Result<u32, String> {
+        let expected_next = self.gamepad_mapping.begin_mutation(mutation.expected_revision)?;
+        let response = match self.request_line_matching(&mutation.command(), |line| {
+            line.split_whitespace().nth(1) == Some(OP_GAMEPAD_MAPPING_MUTATE)
+                || line.starts_with("PM1 ERROR")
+        }) {
+            Ok(response) => response,
+            Err(error) => {
+                self.gamepad_mapping.transient_timeout();
+                return Err(error);
+            }
+        };
+        if response.starts_with("PM1 ERROR") {
+            self.gamepad_mapping.reject_pending(response.clone());
+            return Err(format!("Controller rejected gamepad mapping mutation: {response}"));
+        }
+        let acknowledged = match decode_mutation_ack(&response) {
+            Ok(revision) => revision,
+            Err(error) => {
+                self.gamepad_mapping.reject_pending(error.clone());
+                return Err(error);
+            }
+        };
+        if acknowledged != expected_next {
+            let error = format!(
+                "Controller acknowledged gamepad mapping revision {acknowledged}, expected {expected_next}."
+            );
+            self.gamepad_mapping.reject_pending(error.clone());
+            return Err(error);
+        }
+        self.wait_for_gamepad_mapping_revision(acknowledged, CONTEXT_EVENT_CONFIRM_TIMEOUT)?;
+        Ok(acknowledged)
+    }
+
+    pub fn begin_gamepad_capture(&mut self, token: u32, target: TargetId) -> Result<(), String> {
+        if token == 0 {
+            return Err("Gamepad capture token must be nonzero.".to_string());
+        }
+        let expected = format!("PM1 ZD {token} {}", target.get());
+        let response = self.request_line_matching(
+            &gamepad_capture_start_command(token, target),
+            |line| line == expected || line.starts_with("PM1 ERROR"),
+        )?;
+        if response == expected {
+            Ok(())
+        } else {
+            Err(format!("Controller rejected gamepad capture: {response}"))
+        }
+    }
+
     pub fn cancel_bind_capture(&mut self) -> Result<(), String> {
         let response = self.request_line_matching(&bind_capture_cancel_command(), |line| {
             line == "PM1 ZF" || line.starts_with("PM1 ERROR")
@@ -691,6 +775,62 @@ impl BusInterface {
             Ok(())
         } else {
             Err(format!("Controller rejected binding capture cancel: {response}"))
+        }
+    }
+
+    fn wait_for_gamepad_mapping_revision(
+        &mut self,
+        revision: u32,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.gamepad_mapping.confirmed()
+                .is_some_and(|snapshot| snapshot.revision == revision)
+            {
+                return Ok(());
+            }
+            if let Some(snapshot) = self.gamepad_mapping.confirmed() {
+                if snapshot.revision != revision
+                    && matches!(self.gamepad_mapping.confirmation(), MappingConfirmation::Rejected { .. })
+                {
+                    return Err(format!(
+                        "Gamepad mapping revision {revision} was superseded by {}.",
+                        snapshot.revision
+                    ));
+                }
+            }
+            if self.event_resync_required {
+                self.subscribe_events(None)?;
+                let snapshot = self.gamepad_mapping_snapshot()?;
+                if snapshot.revision == revision {
+                    return Ok(());
+                }
+                let error = format!(
+                    "Gamepad mapping revision {revision} was superseded by {} during recovery.",
+                    snapshot.revision
+                );
+                self.gamepad_mapping.reject_pending(error.clone());
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.gamepad_mapping.transient_timeout();
+                return Err("Controller did not confirm the gamepad mapping in time.".to_string());
+            }
+            match self.receive_transport_line(remaining) {
+                Ok(line) if line.starts_with("PM1 EVENT ") => self.accept_event_line(&line),
+                Ok(line) if line.starts_with("PM1 ERROR") => {
+                    self.gamepad_mapping.reject_pending(line.clone());
+                    return Err(format!("Controller rejected gamepad mapping confirmation: {line}"));
+                }
+                Ok(_) => {}
+                Err(error) if error == "Controller did not answer in time." => {
+                    self.gamepad_mapping.transient_timeout();
+                    return Err("Controller did not confirm the gamepad mapping in time.".to_string());
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -1064,7 +1204,10 @@ impl BusInterface {
         match parse_event_line(line) {
             Ok(event) => {
                 let cursor = event.cursor();
-                let control_event = matches!(&event, ControllerEvent::BindCapture(_));
+                let control_event = matches!(
+                    &event,
+                    ControllerEvent::BindCapture(_) | ControllerEvent::GamepadCapture(_)
+                );
                 let observation = self.event_sequence.observe(cursor);
                 // Once a gap or a reboot has been observed, no subsequent
                 // unsolicited frame is authoritative until the opaque event
@@ -1090,6 +1233,7 @@ impl BusInterface {
                         self.event_queue.clear();
                         self.authoritative_game = None;
                         self.authoritative_input_mode = None;
+                        self.gamepad_mapping.mark_event_gap();
                         if control_event {
                             // A tokenized capture result is self-contained and
                             // cannot be reconstructed by a state snapshot.
@@ -1129,6 +1273,9 @@ impl BusInterface {
                             if input_mode.is_some() {
                                 self.authoritative_input_mode = *input_mode;
                             }
+                        }
+                        ControllerEvent::GamepadMapping(mapping) => {
+                            self.gamepad_mapping.accept_snapshot(mapping.snapshot.clone());
                         }
                         _ => {}
                         }
@@ -1373,6 +1520,7 @@ pub type SharedBus = Arc<Mutex<BusInterface>>;
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
     use crate::game_context::{GameId, InputMode, ProtocolContext};
     use super::{
         check_capacity, clamp_transfer_progress, parse_pm1_caps, parse_pmfw_data_header,
@@ -1411,6 +1559,47 @@ mod tests {
             .filter(|entry| entry.text.contains("event sequence gap"))
             .count();
         assert_eq!(gap_logs, 1, "a resync epoch should emit one diagnostic");
+    }
+
+    #[test]
+    fn mapping_gap_retains_confirmation_and_target_capture_survives_recovery() {
+        fn mapping_event(sequence: u32, revision: u32) -> String {
+            let mut payload = vec![1];
+            payload.extend_from_slice(&revision.to_le_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&256_u16.to_le_bytes());
+            payload.extend_from_slice(&2048_u16.to_le_bytes());
+            payload.extend_from_slice(&256_u16.to_le_bytes());
+            payload.extend_from_slice(&32767_u16.to_le_bytes());
+            payload.extend_from_slice(&[0, 0]);
+            format!(
+                "PM1 EVENT boot=7 seq={sequence} type=ZL a={revision} b={} d={}",
+                crc32fast::hash(&payload),
+                base64::engine::general_purpose::STANDARD.encode(payload),
+            )
+        }
+
+        let mut bus = super::BusInterface::create_instance();
+        bus.accept_event_line(&mapping_event(10, 7));
+        assert_eq!(bus.confirmed_gamepad_mapping().unwrap().revision, 7);
+        assert!(!bus.gamepad_mapping_refresh_required());
+        let _ = bus.drain_events();
+
+        bus.accept_event_line(&mapping_event(12, 8));
+        assert!(bus.event_resync_required());
+        assert_eq!(bus.confirmed_gamepad_mapping().unwrap().revision, 7);
+        assert!(bus.gamepad_mapping_refresh_required());
+
+        bus.accept_event_line("PM1 EVENT boot=7 seq=13 type=ZG a=77 b=260 c=6 d=");
+        assert!(matches!(
+            bus.drain_events().as_slice(),
+            [crate::controller_events::ControllerEvent::GamepadCapture(capture)]
+                if capture.token == 77 && capture.target.get() == 6 && capture.source.get() == 260
+        ));
+
+        bus.detach();
+        assert!(bus.confirmed_gamepad_mapping().is_none());
+        assert!(bus.gamepad_mapping_refresh_required());
     }
 
     #[test]

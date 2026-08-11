@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::game_context::{GameId, InputMode, ProtocolContext};
+use crate::gamepad_mapping::{GamepadMappingSnapshot, SourceId, TargetId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventCursor {
@@ -74,12 +75,28 @@ pub struct BindCaptureEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadMappingEvent {
+    pub cursor: EventCursor,
+    pub snapshot: GamepadMappingSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadCaptureEvent {
+    pub cursor: EventCursor,
+    pub token: u32,
+    pub source: SourceId,
+    pub target: TargetId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControllerEvent {
     Runtime(RuntimeEvent),
     ApexRuntime(ApexRuntimeEvent),
     Parameter(ParameterEvent),
     Host(HostEvent),
     BindCapture(BindCaptureEvent),
+    GamepadMapping(GamepadMappingEvent),
+    GamepadCapture(GamepadCaptureEvent),
     Metadata {
         cursor: EventCursor,
         changed: String,
@@ -98,6 +115,8 @@ impl ControllerEvent {
             Self::Parameter(event) => event.cursor,
             Self::Host(event) => event.cursor,
             Self::BindCapture(event) => event.cursor,
+            Self::GamepadMapping(event) => event.cursor,
+            Self::GamepadCapture(event) => event.cursor,
             Self::Metadata { cursor, .. } | Self::Raw { cursor, .. } => *cursor,
         }
     }
@@ -108,7 +127,11 @@ impl ControllerEvent {
             Self::ApexRuntime(event) => Some(event.context),
             Self::Parameter(event) => event.context,
             Self::Metadata { context, game, .. } => context.or_else(|| game.map(game_to_context)),
-            Self::Host(_) | Self::BindCapture(_) | Self::Raw { .. } => None,
+            Self::Host(_)
+            | Self::BindCapture(_)
+            | Self::GamepadMapping(_)
+            | Self::GamepadCapture(_)
+            | Self::Raw { .. } => None,
         }
     }
 }
@@ -196,6 +219,21 @@ pub fn parse_event_line(line: &str) -> Result<ControllerEvent, String> {
             dma_heap_bytes: parse_optional_u32_value(values.get("heap_dma"), "heap_dma")?,
             external_heap_bytes: parse_optional_u32_value(values.get("heap_ext"), "heap_ext")?,
         })),
+        OP_GAMEPAD_MAPPING_EVENT => Ok(ControllerEvent::GamepadMapping(GamepadMappingEvent {
+            cursor,
+            snapshot: GamepadMappingSnapshot::decode_envelope(
+                parse_u32_value(values.get("a"), "a")?,
+                parse_u32_value(values.get("b"), "b")?,
+                values.get("d").copied().unwrap_or_default(),
+            )?,
+        })),
+        "ZG" if values.get("d").copied().unwrap_or_default().is_empty() =>
+            Ok(ControllerEvent::GamepadCapture(GamepadCaptureEvent {
+                cursor,
+                token: parse_u32_value(values.get("a"), "a")?,
+                source: SourceId::new(parse_u16_value(values.get("b"), "b")?)?,
+                target: TargetId::new(parse_u8_value(values.get("c"), "c")?)?,
+            })),
         "ZG" => Ok(ControllerEvent::BindCapture(BindCaptureEvent {
             cursor,
             token: parse_u32_value(values.get("a"), "a")?,
@@ -224,6 +262,9 @@ pub const OP_EVENT_SUBSCRIBE: &str = "QS";
 pub const OP_EVENT_ACK: &str = "QX";
 pub const OP_BIND_CAPTURE_START: &str = "ZD";
 pub const OP_BIND_CAPTURE_CANCEL: &str = "ZF";
+pub const OP_GAMEPAD_MAPPING_QUERY: &str = "ZJ";
+pub const OP_GAMEPAD_MAPPING_MUTATE: &str = "ZK";
+pub const OP_GAMEPAD_MAPPING_EVENT: &str = "ZL";
 
 pub fn subscribe_command(_cursor: Option<EventCursor>) -> String {
     OP_EVENT_SUBSCRIBE.to_string()
@@ -235,6 +276,10 @@ pub fn event_ack_command(cursor: EventCursor) -> String {
 
 pub fn bind_capture_start_command(token: u32) -> String {
     format!("{OP_BIND_CAPTURE_START} {token}")
+}
+
+pub fn gamepad_capture_start_command(token: u32, target: TargetId) -> String {
+    format!("{OP_BIND_CAPTURE_START} {token} {}", target.get())
 }
 
 pub fn bind_capture_cancel_command() -> String {
@@ -332,6 +377,11 @@ fn parse_u8_value(value: Option<&&str>, key: &str) -> Result<u8, String> {
 fn parse_u32_value(value: Option<&&str>, key: &str) -> Result<u32, String> {
     value.ok_or_else(|| format!("Missing {key} in controller event"))?
         .parse::<u32>().map_err(|_| format!("Invalid {key} in controller event"))
+}
+
+fn parse_u16_value(value: Option<&&str>, key: &str) -> Result<u16, String> {
+    value.ok_or_else(|| format!("Missing {key} in controller event"))?
+        .parse::<u16>().map_err(|_| format!("Invalid {key} in controller event"))
 }
 
 fn parse_optional_u32_value(value: Option<&&str>, key: &str) -> Result<u32, String> {
@@ -475,6 +525,10 @@ mod tests {
         assert_eq!(subscribe_command(Some(cursor)), "QS");
         assert_eq!(event_ack_command(cursor), "QX 9 22");
         assert_eq!(bind_capture_start_command(41), "ZD 41");
+        assert_eq!(
+            gamepad_capture_start_command(41, TargetId::new(6).unwrap()),
+            "ZD 41 6",
+        );
         assert_eq!(bind_capture_cancel_command(), "ZF");
     }
 

@@ -10,6 +10,7 @@ mod device_state;
 mod device_sync;
 mod event_dispatcher;
 mod game_context;
+mod gamepad_mapping;
 mod kinematic;
 mod macro_vault;
 mod port_bus;
@@ -4254,6 +4255,28 @@ impl PeriphDashboard {
             }
             ControllerEvent::BindCapture(capture) => {
                 EventDispatcher::accept_bind_capture(capture.token, capture.label);
+            }
+            ControllerEvent::GamepadMapping(mapping) => {
+                self.console_log.push(
+                    ConsoleSource::Sync,
+                    ConsoleKind::Info,
+                    format!(
+                        "device mapping confirmed: revision {}",
+                        mapping.snapshot.revision
+                    ),
+                );
+            }
+            ControllerEvent::GamepadCapture(capture) => {
+                self.console_log.push(
+                    ConsoleSource::Sync,
+                    ConsoleKind::Info,
+                    format!(
+                        "device mapping candidate: token {} target {} source {}",
+                        capture.token,
+                        capture.target.get(),
+                        capture.source.get(),
+                    ),
+                );
             }
             ControllerEvent::Metadata {
                 changed,

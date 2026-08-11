@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use periph_manager::controller_events::{parse_event_line, ControllerEvent};
 use periph_manager::game_context::{GameId, InputMode};
 
@@ -55,7 +57,8 @@ fn expanded_host_event_keeps_legacy_values_readable() {
 
 #[test]
 fn host_heap_fields_reject_negative_and_overflowing_values() {
-    let prefix = "PM1 EVENT boot=3 seq=9 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=42";
+    let prefix =
+        "PM1 EVENT boot=3 seq=9 type=host ready=1 active=1 addr=2 iface=1 buttons=8 events=42";
     assert!(parse_event_line(&format!(
         "{prefix} heap_int=-1 heap_int_largest=1 heap_dma=1 heap_ext=1"
     ))
@@ -68,10 +71,8 @@ fn host_heap_fields_reject_negative_and_overflowing_values() {
 
 #[test]
 fn firmware_host_status_exposes_overload_and_lifecycle_diagnostics() {
-    let source = std::fs::read_to_string(
-        "firmware/esp32s3_controller/main/state_protocol.cpp",
-    )
-    .unwrap();
+    let source =
+        std::fs::read_to_string("firmware/esp32s3_controller/main/state_protocol.cpp").unwrap();
     for token in [
         "attaches=%",
         "detaches=%",
@@ -104,5 +105,42 @@ fn firmware_host_status_exposes_overload_and_lifecycle_diagnostics() {
         "heap_ext=%",
     ] {
         assert!(source.contains(token), "missing diagnostic token {token}");
+    }
+}
+
+#[test]
+fn mapping_and_target_aware_capture_events_decode_opaque_numeric_fields() {
+    let mut payload = vec![1];
+    payload.extend_from_slice(&17_u32.to_le_bytes());
+    payload.push(1);
+    payload.push(1);
+    payload.extend_from_slice(&0x0004_u16.to_le_bytes());
+    payload.extend_from_slice(&256_u16.to_le_bytes());
+    payload.extend_from_slice(&2048_u16.to_le_bytes());
+    payload.extend_from_slice(&256_u16.to_le_bytes());
+    payload.extend_from_slice(&32767_u16.to_le_bytes());
+    payload.extend_from_slice(&[0, 0]);
+    let line = format!(
+        "PM1 EVENT boot=4 seq=8 type=ZL a=17 b={} d={}",
+        crc32fast::hash(&payload),
+        STANDARD.encode(&payload),
+    );
+
+    match parse_event_line(&line).unwrap() {
+        ControllerEvent::GamepadMapping(event) => {
+            assert_eq!(event.snapshot.revision, 17);
+            assert_eq!(event.snapshot.entries[0].target.get(), 1);
+            assert_eq!(event.snapshot.entries[0].source.get(), 4);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    match parse_event_line("PM1 EVENT boot=4 seq=9 type=ZG a=77 b=260 c=6 d=").unwrap() {
+        ControllerEvent::GamepadCapture(event) => {
+            assert_eq!(event.token, 77);
+            assert_eq!(event.source.get(), 260);
+            assert_eq!(event.target.get(), 6);
+        }
+        other => panic!("unexpected event: {other:?}"),
     }
 }

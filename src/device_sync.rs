@@ -659,8 +659,15 @@ impl DeviceSyncController {
             return Vec::new();
         };
         if interface.event_resync_required() {
-            if let Err(error) = interface.subscribe_events(None) {
-                self.runtime_error = Some(error);
+            match interface.subscribe_events(None) {
+                Ok(()) => {
+                    // The replay includes ZL, but ZJ is the explicit mapping
+                    // synchronization boundary after a sequence gap.
+                    if let Err(error) = interface.gamepad_mapping_snapshot() {
+                        self.runtime_error = Some(error);
+                    }
+                }
+                Err(error) => self.runtime_error = Some(error),
             }
         }
         interface.drain_events()
@@ -684,10 +691,22 @@ impl DeviceSyncController {
         let revision = self.revisions.begin_upload();
         let progress = self.progress.clone();
         let operation_cancel = self.operation_cancel.clone();
+        let console_log = self.console_log.clone();
         std::thread::spawn(move || {
             let result = {
                 let mut interface = bus.lock();
                 let cancelled = || operation_cancel.load(Ordering::Acquire);
+                if !cancelled() {
+                    if let Err(error) = interface.gamepad_mapping_snapshot() {
+                        if let Some(log) = &console_log {
+                            log.push(
+                                ConsoleSource::Sync,
+                                ConsoleKind::Warn,
+                                format!("gamepad mapping refresh deferred: {error}"),
+                            );
+                        }
+                    }
+                }
                 let sync_res = if cancelled() {
                     DeviceSyncResult::Failed { revision: None, error: "Controller operation cancelled.".to_string() }
                 } else {
