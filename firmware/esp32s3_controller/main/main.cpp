@@ -2814,19 +2814,27 @@ static void start_hid_interface(hid_host_device_handle_t handle)
     hid_host_dev_info_t info = {};
     const bool have_device_info =
         hid_host_get_device_info(handle, &info) == ESP_OK;
+    const bool bloody_naraka =
+        have_device_info && info.VID == BLOODY_NARAKA_VID &&
+        info.PID == BLOODY_NARAKA_PID;
     const bool bloody_boot_interface =
         protocol == HID_PROTOCOL_KEYBOARD &&
         params.sub_class == HID_SUBCLASS_BOOT_INTERFACE &&
         params.iface_num == BLOODY_NARAKA_LED_INTERFACE &&
-        have_device_info && info.VID == BLOODY_NARAKA_VID &&
-        info.PID == BLOODY_NARAKA_PID;
+        bloody_naraka;
     const bool nkro_keyboard =
         protocol == HID_PROTOCOL_NONE &&
         params.iface_num == BLOODY_NARAKA_NKRO_INTERFACE &&
-        have_device_info && info.VID == BLOODY_NARAKA_VID &&
-        info.PID == BLOODY_NARAKA_PID;
+        bloody_naraka;
+    // Naraka exposes a consumer/macro mouse interface before the real Corsair
+    // mouse is enumerated. It must not claim the sole physical-motion slot;
+    // otherwise Sabre Pro is ignored and moving it never reaches the RP2040.
+    const bool bloody_auxiliary_mouse =
+        protocol == HID_PROTOCOL_MOUSE && bloody_naraka;
 
-    hid_lifecycle_role_t role = role_for_protocol(protocol);
+    hid_lifecycle_role_t role = bloody_auxiliary_mouse
+                                    ? HID_LIFECYCLE_ROLE_COUNT
+                                    : role_for_protocol(protocol);
     if (role == HID_LIFECYCLE_ROLE_COUNT && nkro_keyboard) {
         role = HID_LIFECYCLE_KEYBOARD;
     }
@@ -3005,8 +3013,22 @@ static void sample_usb_line_state_before_host_install()
         (gpio_get_level(GPIO_NUM_19) ? 1u : 0u) |
         (gpio_get_level(GPIO_NUM_20) ? 2u : 0u));
     usb_preinit_line_state.store(state, std::memory_order_release);
-    gpio_reset_pin(GPIO_NUM_19);
-    gpio_reset_pin(GPIO_NUM_20);
+    // gpio_reset_pin() enables a pull-up on these output-capable pins. Leaving
+    // those digital pull-ups active until usb_phy_new() takes ownership can
+    // present SE1 (both data lines high) to the DWC root port and lose the
+    // initial attach edge of an already-powered hub. Release both pads without
+    // either pull so the internal USB PHY sees the hub's D+ pull-up unchanged.
+    const gpio_config_t release_config = {
+        .pin_bit_mask = (1ULL << GPIO_NUM_19) | (1ULL << GPIO_NUM_20),
+        .mode = GPIO_MODE_DISABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&release_config) != ESP_OK) {
+        usb_preinit_line_state.store(static_cast<uint8_t>(state | 0x40u),
+                                     std::memory_order_release);
+    }
 }
 
 static void usb_host_task(void *arg)
@@ -3183,11 +3205,11 @@ HostBridgeStatus host_bridge_status()
 
 extern "C" void app_main(void)
 {
-    // UART0 is the framed PM1 control channel.  Disable ESP-IDF console
-    // output before mounting storage or starting tasks; otherwise boot-time
-    // log lines can arrive after a host has opened COM11 and splice into the
-    // first SUBSCRIBE/L/F response.
-    esp_log_level_set("*", ESP_LOG_NONE);
+    // UART0 is the framed PM1 control channel. Application logging is disabled
+    // at compile time by sdkconfig.defaults, before this task exists. Avoid
+    // constructing ESP-IDF's dynamic per-tag log mutex here: storage startup
+    // can otherwise leave that runtime-only mutex invalid and reboot before
+    // the USB host is installed.
 
     // Mount the same LittleFS/NVS schema as the legacy Arduino firmware.
     // A mount error never triggers an erase, so an existing state is safe.

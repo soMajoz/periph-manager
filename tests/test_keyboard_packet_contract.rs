@@ -73,11 +73,29 @@ fn self_powered_hub_connect_event_waits_for_the_hid_client_without_delayed_root_
         .find("xTaskNotifyGive(usb_host_task_handle)")
         .unwrap();
     assert!(source.contains(".root_port_unpowered = false"));
+    let line_probe = source
+        .split("static void sample_usb_line_state_before_host_install()")
+        .nth(1)
+        .unwrap()
+        .split("static void usb_host_task")
+        .next()
+        .unwrap();
+    assert!(line_probe.contains(".mode = GPIO_MODE_DISABLE"));
+    assert!(line_probe.contains(".pull_up_en = GPIO_PULLUP_DISABLE"));
+    assert!(!line_probe.contains("gpio_reset_pin(GPIO_NUM"));
     assert!(host_task.contains("ulTaskNotifyTake(pdTRUE, portMAX_DELAY)"));
     assert!(
         install < release_event_pump,
         "USB event pump was released before the HID client was registered"
     );
+}
+
+#[test]
+fn bloody_auxiliary_mouse_cannot_claim_the_real_mouse_slot() {
+    let source = std::fs::read_to_string("firmware/esp32s3_controller/main/main.cpp").unwrap();
+    assert!(source.contains("const bool bloody_auxiliary_mouse"));
+    assert!(source.contains("protocol == HID_PROTOCOL_MOUSE && bloody_naraka"));
+    assert!(source.contains("hid_lifecycle_role_t role = bloody_auxiliary_mouse"));
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 Date: 2026-08-11 21:47:39 +03:00
 
-Base revision: `069530ad08cd56734db98dbeb49cf18484c60e2a` plus the Task 13 test/report diff
+Base revision: `41f2b81` plus the Task 14 hardware-recovery diff
 
 Host: Windows, native MSVC 19.44 for portable tests, ESP-IDF 5.5.5, Pico SDK, Android Gradle
 
@@ -15,7 +15,7 @@ Host: Windows, native MSVC 19.44 for portable tests, ESP-IDF 5.5.5, Pico SDK, An
 | Rust all targets | PASS | 349 passed, 0 failed, 26 ignored hardware-only invocations |
 | Desktop release build | PASS | optimized release binary produced |
 | RP2040 clean build | PASS | 106 build steps, UF2 produced |
-| ESP32-S3 fullclean build | PASS | ESP-IDF 5.5.5, 1041 build steps, app partition 32% free |
+| ESP32-S3 fullclean build | PASS | ESP-IDF 5.5.5, production logging disabled at compile time, app partition 40% free |
 | Android clean unit tests | PASS | 65 passed, 0 failed, 0 skipped |
 | Android lintDebug | PASS | no lint failure |
 | Android assembleDebug | PASS | debug APK produced |
@@ -42,7 +42,7 @@ final all-neutral report.
 |---|---:|---|
 | `target/release/periph_manager.exe` | 6,667,776 | `46bfb60393a5a4f0594cede6b3acaa76168b4aa4fbf68922496d8197be7af278` |
 | `firmware/rp2040_mouse_bridge/build/rp2040_mouse_bridge.uf2` | 83,456 | `e1137f53a360ef149cae284093024bdc96892a0d12d3cd55f2a0c009718b0c3e` |
-| `firmware/esp32s3_controller/build/esp32s3_controller.bin` | 716,288 | `a4a7f8f5b863f0aab18bc6effa068cd3e86d7be1d8e3f3ab547bff29ae0be34f` |
+| `firmware/esp32s3_controller/build/esp32s3_controller.bin` | 627,536 | `579949a159f57858e44c0951cb21d16433ecdebad7c21ab4eeb61df0c946c118` |
 | `android/app/build/outputs/apk/debug/app-debug.apk` | 1,497,219 | `7d19e50c64429648d8af36bee9628e9d44e4423a0c5e9444f8143b1aeef8d2f4` |
 
 ## Hygiene proof
@@ -65,8 +65,31 @@ controller assets beside it.
 
 ## Hardware acceptance
 
-Not run in this automated gate. Task 14 must append measured PASS/FAIL rows for
-COM11/RP BOOTSEL flashing, Windows descriptor stability, every physical bind,
-desktop USB/direct control, Android BLE control, restoration/failure cases,
-Apex jitter, XInput OUT, and the physical one-hour soak. No final release claim
-is made until those rows pass.
+Hardware acceptance is in progress. The following measurements were taken on
+the production ESP32-S3/RP2040 pair with the powered four-port hub, Corsair
+Sabre Pro, and Bloody Naraka (`09DA:79C6`) attached.
+
+| Hardware gate | Result | Measured evidence |
+|---|---:|---|
+| COM11 identity and ESP flash | PASS | CH343 `VID_1A86&PID_55D3`, ESP32-S3 MAC `68:ee:8f:50:01:98`; every flashed segment verified by esptool |
+| RP2040 BOOTSEL flash | PASS | source/destination UF2 SHA-256 `e1137f53a360ef149cae284093024bdc96892a0d12d3cd55f2a0c009718b0c3e` |
+| Permanent Windows composite | PASS | one production parent serial `1578325AA64B`; MI_00 mouse, MI_01 PM1, MI_02 keyboard, MI_03 Xbox 360 all `OK` |
+| ESP application cold boot | PASS | one reset, no panic/assert/stack overflow; `ready=1`, reset reason 1 |
+| Powered hub cold enumeration | PASS | pre-PHY line state `D+=1,D-=0`; hub addr 1, no recovery retry, no enumeration failure |
+| Physical HID selection | PASS | Bloody addr 2 boot+NKRO keyboard sources; its auxiliary mouse ignored; Sabre Pro `1B1C:1B79` addr 3 interface 0 selected with five buttons |
+| ESP-to-RP dedicated HID link | PASS | `hid_tx_ready=1`, `hid_link_ready=1`; no queue drops or transfer errors |
+| Hidden PM1 diagnostics | PASS | complete 1000+ byte `USBH STATUS` reassembled through RP2040 HID Feature channel after the cold boot |
+| Physical mouse movement path | PASS | 539 Sabre Pro reports after the final cold boot, queue high-water 1, zero drops/transfer errors |
+| Physical keyboard/lock LEDs | PASS | 70 Bloody reports (28 boot + 42 NKRO) and 10/10 LED updates, zero drops/transfer errors |
+| Exhaustive bindings, XInput OUT, Apex jitter, desktop direct/USB, Android BLE | PENDING | not claimed by this recovery run |
+| One-hour 1000 Hz physical soak | PENDING | not run; no final release claim yet |
+
+Two independent startup defects were reproduced and fixed during this gate.
+First, runtime log-level mutation created ESP-IDF's dynamic tag mutex before
+storage restore and the controller rebooted in `state_protocol_init`; logging
+is now disabled at compile time. Second, the pre-PHY D+/D- diagnostic called
+`gpio_reset_pin()`, which enables pull-ups on both output-capable pins. That
+left an invalid line state before the DWC PHY could observe the already-powered
+hub. The probe now releases both pads with input/output and pulls disabled.
+The main task stack was also raised from 3584 to 8192 bytes because the measured
+controller-owned LittleFS hot-parameter restore overflowed the old stack.

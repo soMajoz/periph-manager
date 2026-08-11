@@ -325,7 +325,40 @@ fn controller_serializes_event_lines_around_command_responses() {
 fn direct_pm1_uart_is_not_contaminated_by_esp_log_frames() {
     let main = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/main.cpp"))
         .expect("ESP32 main source");
-    assert!(main.contains("esp_log_level_set(\"*\", ESP_LOG_NONE)"));
+    let defaults = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/sdkconfig.defaults",
+    ))
+    .expect("ESP32 sdkconfig defaults");
+    let generated = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/sdkconfig",
+    ))
+    .expect("ESP32 generated sdkconfig");
+    assert!(!main.contains("esp_log_level_set("));
+    for required in [
+        "CONFIG_LOG_DEFAULT_LEVEL_NONE=y",
+        "CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y",
+        "CONFIG_LOG_TAG_LEVEL_IMPL_NONE=y",
+    ] {
+        assert!(defaults.contains(required));
+        assert!(generated.contains(required));
+    }
+    assert!(defaults.contains("CONFIG_LOG_DYNAMIC_LEVEL_CONTROL=n"));
+    assert!(generated.contains("# CONFIG_LOG_DYNAMIC_LEVEL_CONTROL is not set"));
+}
+
+#[test]
+fn controller_main_stack_covers_controller_owned_storage_restore() {
+    let defaults = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/sdkconfig.defaults",
+    ))
+    .expect("ESP32 sdkconfig defaults");
+    let generated = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/sdkconfig",
+    ))
+    .expect("ESP32 generated sdkconfig");
+    for config in [&defaults, &generated] {
+        assert!(config.contains("CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192"));
+    }
 }
 
 #[test]
