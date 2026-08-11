@@ -41,9 +41,11 @@ data class ControllerArchive(
     val apexSettings: Map<String, Any?>?,
     val macroVault: ControllerVault,
     val presets: Map<String, ControllerPreset>,
+    val gamepadMapping: ByteArray? = null,
 ) {
     companion object {
-        const val CURRENT_VERSION = 2
+        const val CURRENT_VERSION = 3
+        const val MAX_GAMEPAD_MAPPING_BYTES = 208
     }
 }
 
@@ -72,12 +74,13 @@ object ControllerArchiveEditor {
     }
 }
 
-/** Strict v1/v2 codec for the archive stored by ESP32-S3. */
+/** Strict v1/v2/v3 codec for the archive stored by ESP32-S3. */
 object ControllerArchiveCodec {
     fun decode(bytes: ByteArray): ControllerArchive = try {
         val root = JSONObject(String(bytes, StandardCharsets.UTF_8))
         when (val version = root.requiredInt("format_version")) {
             1 -> decodeLegacy(root)
+            2 -> decodeCurrent(root, false)
             ControllerArchive.CURRENT_VERSION -> decodeCurrent(root)
             else -> throw IllegalArgumentException("Unsupported controller archive version $version")
         }
@@ -93,6 +96,12 @@ object ControllerArchiveCodec {
         }
         validatePayload(archive.context, archive.controlState, archive.apexSettings)
         validateVault(archive.macroVault)
+        val mapping = requireNotNull(archive.gamepadMapping) {
+            "Controller archive v3 requires gamepad_mapping_b64"
+        }
+        require(mapping.isNotEmpty() && mapping.size <= ControllerArchive.MAX_GAMEPAD_MAPPING_BYTES) {
+            "Controller archive contains an invalid gamepad mapping"
+        }
         val root = JSONObject()
             .put("format_version", ControllerArchive.CURRENT_VERSION)
             .put("created_at_utc", archive.createdAtUtc)
@@ -101,6 +110,7 @@ object ControllerArchiveCodec {
             .put("apex_settings", archive.apexSettings?.let(::mapToJson) ?: JSONObject.NULL)
             .put("macro_vault", vaultToJson(archive.macroVault))
             .put("presets", presetsToJson(archive.presets))
+            .put("gamepad_mapping_b64", mapping.encodeBase64())
         return root.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
@@ -116,7 +126,7 @@ object ControllerArchiveCodec {
         )
     }
 
-    private fun decodeCurrent(root: JSONObject): ControllerArchive {
+    private fun decodeCurrent(root: JSONObject, mappingRequired: Boolean = true): ControllerArchive {
         val context = when (root.requiredString("context")) {
             "Primary" -> ControllerContext.RUST
             "Secondary" -> ControllerContext.APEX
@@ -125,6 +135,15 @@ object ControllerArchiveCodec {
         val control = root.nullableObject("control_state")?.toValueMap()
         val apex = root.nullableObject("apex_settings")?.toValueMap()
         validatePayload(context, control, apex)
+        val mapping = if (mappingRequired) {
+            root.requiredString("gamepad_mapping_b64").decodeBase64().also {
+                require(it.isNotEmpty() && it.size <= ControllerArchive.MAX_GAMEPAD_MAPPING_BYTES) {
+                    "Controller archive contains an invalid gamepad mapping"
+                }
+            }
+        } else {
+            null
+        }
         return ControllerArchive(
             createdAtUtc = root.requiredString("created_at_utc"),
             context = context,
@@ -132,6 +151,7 @@ object ControllerArchiveCodec {
             apexSettings = apex,
             macroVault = decodeVault(root.requiredObject("macro_vault")),
             presets = decodePresets(root.optionalObject("presets")),
+            gamepadMapping = mapping,
         )
     }
 

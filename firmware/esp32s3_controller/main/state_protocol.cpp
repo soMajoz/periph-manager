@@ -7,6 +7,7 @@
 #include "apex_runtime.hpp"
 #include "apex_parameters.h"
 #include "protocol_transaction_owner.h"
+#include "gamepad_store.hpp"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -27,6 +28,7 @@ extern "C" {
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "cJSON.h"
 }
 
 namespace {
@@ -68,10 +70,14 @@ constexpr char OP_EVENT_UNSUBSCRIBE[] = "QW";
 constexpr char OP_EVENT_ACK[] = "QX";
 constexpr char OP_BIND_CAPTURE_START[] = "ZD";
 constexpr char OP_BIND_CAPTURE_CANCEL[] = "ZF";
+constexpr char OP_GAMEPAD_SNAPSHOT[] = "ZJ";
+constexpr char OP_GAMEPAD_MUTATE[] = "ZK";
 constexpr char OP_CONTEXT_SELECT[] = "RT";
 constexpr char OP_INPUT_MODE_SELECT[] = "RV";
 constexpr char OP_KINEMATIC_BENCH[] = "WK";
 constexpr char EVENT_BIND_CAPTURE[] = "ZG";
+constexpr char EVENT_GAMEPAD_MAPPING[] = "ZL";
+constexpr uint32_t CAPTURE_TIMEOUT_MS = 15000;
 
 const char *const PARAM_KEYS[] = {
     "sensitivity", "ads_sensitivity", "fov", "crouch_enabled", "crouch_bind",
@@ -142,6 +148,22 @@ struct BindCaptureState {
     uint32_t token = 0;
 };
 
+struct GamepadCaptureState {
+    bool active = false;
+    StateProtocolRoute route = StateProtocolRoute::DirectUart;
+    uint32_t token = 0;
+    uint8_t target = 0;
+    uint32_t deadline_ms = 0;
+};
+
+struct PendingGamepadCaptureEvent {
+    bool valid = false;
+    StateProtocolRoute route = StateProtocolRoute::DirectUart;
+    uint32_t token = 0;
+    uint16_t source = 0;
+    uint8_t target = 0;
+};
+
 struct PendingBindEvent {
     bool valid = false;
     uint32_t token = 0;
@@ -154,6 +176,8 @@ EventSubscriber event_subscribers[STATE_PROTOCOL_ROUTE_COUNT] = {};
 ProtocolOutputCallback event_outputs[STATE_PROTOCOL_ROUTE_COUNT] = {};
 BindCaptureState bind_captures[STATE_PROTOCOL_ROUTE_COUNT] = {};
 PendingBindEvent pending_bind_events[STATE_PROTOCOL_ROUTE_COUNT] = {};
+GamepadCaptureState gamepad_capture = {};
+PendingGamepadCaptureEvent pending_gamepad_capture_event = {};
 EventRecord event_ring[EVENT_RING_DEPTH] = {};
 size_t event_ring_head = 0;
 size_t event_ring_count = 0;
@@ -164,6 +188,7 @@ bool runtime_event_dirty = false;
 bool parameter_event_dirty = false;
 bool metadata_event_dirty = false;
 bool host_event_dirty = false;
+bool mapping_event_dirty = false;
 char pending_metadata_changed[32] = {};
 char pending_parameter_key[PARAM_KEY_MAX_LEN + 1] = {};
 char pending_parameter_value[PARAM_VALUE_MAX_LEN + 1] = {};
@@ -178,6 +203,14 @@ char active_game[8] = "RUST";
 bool input_mode_joystick = false;
 state_protocol_input_mode_apply_fn input_mode_apply_callback = nullptr;
 void *input_mode_apply_context = nullptr;
+state_protocol_gamepad_mapping_apply_fn mapping_apply_callback = nullptr;
+void *mapping_apply_context = nullptr;
+pm_gamepad_mapping_t confirmed_gamepad_mapping = {};
+
+cJSON *load_and_validate_archive(const char *path,
+                                 pm_gamepad_mapping_t &mapping,
+                                 uint32_t &version);
+bool inject_confirmed_mapping(cJSON *root);
 char last_runtime_game[8] = {};
 bool last_runtime_input_mode_joystick = false;
 ApexRuntimeSnapshot last_apex_snapshot = {};
@@ -289,6 +322,42 @@ void encode_event_field(const char *value, char *output, size_t output_size)
         return;
     }
     output[written] = '\0';
+}
+
+uint32_t mapping_crc32(const uint8_t *bytes, size_t length)
+{
+    uint32_t crc = UINT32_MAX;
+    for (size_t index = 0; index < length; ++index) {
+        crc ^= bytes[index];
+        for (uint8_t bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^
+                  (UINT32_C(0xedb88320) &
+                   static_cast<uint32_t>(-static_cast<int32_t>(crc & 1U)));
+        }
+    }
+    return ~crc;
+}
+
+bool encode_gamepad_mapping(const pm_gamepad_mapping_t &mapping,
+                            char *encoded, size_t encoded_capacity,
+                            uint32_t &crc)
+{
+    uint8_t bytes[PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE] = {};
+    const size_t length = pm_gamepad_mapping_encode(
+        &mapping, bytes, sizeof(bytes));
+    if (length == 0 || encoded == nullptr || encoded_capacity == 0) {
+        return false;
+    }
+    size_t encoded_length = 0;
+    if (mbedtls_base64_encode(
+            reinterpret_cast<unsigned char *>(encoded),
+            encoded_capacity - 1, &encoded_length, bytes, length) != 0 ||
+        encoded_length >= encoded_capacity) {
+        return false;
+    }
+    encoded[encoded_length] = '\0';
+    crc = mapping_crc32(bytes, length);
+    return true;
 }
 
 EventSubscriber &subscriber_for(StateProtocolRoute route) {
@@ -490,6 +559,42 @@ void emit_bind_capture_event(const PendingBindEvent &event)
         " type=%s a=%" PRIu32 " b=%u c=%u d=%s\n",
         event_boot_id, event_sequence + 1, EVENT_BIND_CAPTURE, event.token, event.usage,
         event.route, label_b64);
+    if (written > 0 && static_cast<size_t>(written) < sizeof(line)) {
+        append_event_line(line, static_cast<size_t>(written));
+    }
+}
+
+void emit_gamepad_capture_event(const PendingGamepadCaptureEvent &event)
+{
+    char line[EVENT_LINE_MAX] = {};
+    const int written = snprintf(
+        line, sizeof(line),
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32
+        " type=%s a=%" PRIu32 " b=%u c=%u d=\n",
+        event_boot_id, event_sequence + 1, EVENT_BIND_CAPTURE,
+        event.token, static_cast<unsigned>(event.source),
+        static_cast<unsigned>(event.target));
+    if (written > 0 && static_cast<size_t>(written) < sizeof(line)) {
+        append_event_line(line, static_cast<size_t>(written));
+    }
+}
+
+void emit_gamepad_mapping_event()
+{
+    pm_gamepad_mapping_t mapping = {};
+    portENTER_CRITICAL(&event_mux);
+    mapping = confirmed_gamepad_mapping;
+    portEXIT_CRITICAL(&event_mux);
+    char encoded[284] = {};
+    uint32_t crc = 0;
+    if (!encode_gamepad_mapping(mapping, encoded, sizeof(encoded), crc)) return;
+    char line[EVENT_LINE_MAX] = {};
+    const int written = snprintf(
+        line, sizeof(line),
+        "PM1 EVENT boot=%" PRIu32 " seq=%" PRIu32
+        " type=%s a=%" PRIu32 " b=%" PRIu32 " d=%s\n",
+        event_boot_id, event_sequence + 1, EVENT_GAMEPAD_MAPPING,
+        mapping.revision, crc, encoded);
     if (written > 0 && static_cast<size_t>(written) < sizeof(line)) {
         append_event_line(line, static_cast<size_t>(written));
     }
@@ -1243,15 +1348,61 @@ void finalize_upload()
         send_error("CRC", "archive validation failed");
         return;
     }
+    pm_gamepad_mapping_t restored_mapping = {};
+    uint32_t archive_version = 0;
+    cJSON *validated_archive = load_and_validate_archive(
+        path_for_slot(upload_slot), restored_mapping, archive_version);
+    if (validated_archive == nullptr) {
+        reset_upload(true);
+        send_error("ARGUMENT", "archive JSON validation failed");
+        return;
+    }
+    cJSON_Delete(validated_archive);
+    pm_gamepad_mapping_t previous_mapping = {};
+    portENTER_CRITICAL(&event_mux);
+    previous_mapping = confirmed_gamepad_mapping;
+    portEXIT_CRITICAL(&event_mux);
+    if (mapping_apply_callback == nullptr ||
+        !mapping_apply_callback(&restored_mapping, mapping_apply_context)) {
+        reset_upload(true);
+        send_error("STATE", "archive mapping apply failed");
+        return;
+    }
+    uint8_t mapping_slot = GAMEPAD_STORE_NO_SLOT;
+    uint8_t previous_mapping_slot = GAMEPAD_STORE_NO_SLOT;
+    if (!gamepad_store_stage(&restored_mapping, &mapping_slot,
+                             &previous_mapping_slot)) {
+        (void)mapping_apply_callback(&previous_mapping, mapping_apply_context);
+        reset_upload(true);
+        send_error("WRITE", "cannot stage archive mapping");
+        return;
+    }
     const char *slot_value = upload_slot == 'b' ? "b" : "a";
     if (nvs_set_u32(preferences, length_key_for_slot(upload_slot), upload_expected_length) != ESP_OK ||
         nvs_set_u32(preferences, crc_key_for_slot(upload_slot), upload_expected_crc) != ESP_OK ||
-        nvs_set_u8(preferences, version_key_for_slot(upload_slot), 1) != ESP_OK ||
+        nvs_set_u8(preferences, version_key_for_slot(upload_slot),
+                   static_cast<uint8_t>(archive_version)) != ESP_OK ||
         nvs_set_str(preferences, active_archive_key(), slot_value) != ESP_OK || nvs_commit(preferences) != ESP_OK) {
+        (void)mapping_slot;
+        gamepad_store_rollback_stage(previous_mapping_slot);
+        (void)mapping_apply_callback(&previous_mapping, mapping_apply_context);
         reset_upload(true);
         send_error("WRITE", "cannot commit archive metadata");
         return;
     }
+    portENTER_CRITICAL(&event_mux);
+    confirmed_gamepad_mapping = restored_mapping;
+    mapping_event_dirty = true;
+    gamepad_capture = {};
+    pending_gamepad_capture_event = {};
+    for (size_t route = 0; route < STATE_PROTOCOL_ROUTE_COUNT; ++route) {
+        bind_captures[route] = {};
+        pending_bind_events[route] = {};
+    }
+    portEXIT_CRITICAL(&event_mux);
+    // Replace any pre-restore coalesced mutation. The redundant background
+    // commit is intentional: it cannot revive the stale pre-restore mapping.
+    gamepad_store_schedule(&restored_mapping);
     const uint32_t length = upload_expected_length;
     const uint32_t crc = upload_expected_crc;
     reset_upload(false);
@@ -1399,6 +1550,23 @@ void clear_legacy_controller_state()
         send_error("WRITE", "cannot commit controller reset");
         return;
     }
+    pm_gamepad_mapping_t default_mapping = {};
+    pm_gamepad_mapping_defaults(&default_mapping);
+    if (mapping_apply_callback != nullptr) {
+        (void)mapping_apply_callback(&default_mapping,
+                                     mapping_apply_context);
+    }
+    portENTER_CRITICAL(&event_mux);
+    confirmed_gamepad_mapping = default_mapping;
+    mapping_event_dirty = true;
+    gamepad_capture = {};
+    pending_gamepad_capture_event = {};
+    for (size_t route = 0; route < STATE_PROTOCOL_ROUTE_COUNT; ++route) {
+        bind_captures[route] = {};
+        pending_bind_events[route] = {};
+    }
+    portEXIT_CRITICAL(&event_mux);
+    gamepad_store_schedule(&default_mapping);
     remove(SLOT_A_PATH);
     remove(SLOT_B_PATH);
     remove_hot_parameter_files();
@@ -1548,34 +1716,55 @@ void send_active_archive()
         protocol_print("PM1 EMPTY\n");
         return;
     }
-    FILE *source = fopen(path_for_slot(slot), "rb");
-    if (source == nullptr) {
-        send_error("READ", "active archive cannot open");
+    (void)length;
+    (void)crc;
+    pm_gamepad_mapping_t archived_mapping = {};
+    uint32_t archive_version = 0;
+    cJSON *root = load_and_validate_archive(
+        path_for_slot(slot), archived_mapping, archive_version);
+    if (root == nullptr || !inject_confirmed_mapping(root)) {
+        cJSON_Delete(root);
+        send_error("READ", "active archive validation failed");
         return;
     }
-    protocol_print("PM1 DATA %u %u\n", static_cast<unsigned>(length), static_cast<unsigned>(crc));
-    uint8_t raw[PM1_MAX_DECODED_CHUNK];
-    size_t count = 0;
-    while ((count = fread(raw, 1, sizeof(raw), source)) != 0) {
+    char *serialized = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (serialized == nullptr) {
+        send_error("READ", "active archive serialization failed");
+        return;
+    }
+    const size_t serialized_length = strlen(serialized);
+    if (serialized_length == 0 || serialized_length > UINT32_MAX) {
+        cJSON_free(serialized);
+        send_error("READ", "active archive length invalid");
+        return;
+    }
+    const uint32_t serialized_crc = mapping_crc32(
+        reinterpret_cast<const uint8_t *>(serialized), serialized_length);
+    protocol_print("PM1 DATA %u %u\n",
+                   static_cast<unsigned>(serialized_length),
+                   static_cast<unsigned>(serialized_crc));
+    for (size_t offset = 0; offset < serialized_length;) {
         if (command_route_cancelled()) {
-            fclose(source);
+            cJSON_free(serialized);
             return;
         }
+        const size_t count = serialized_length - offset > PM1_MAX_DECODED_CHUNK
+            ? PM1_MAX_DECODED_CHUNK : serialized_length - offset;
         unsigned char encoded[((PM1_MAX_DECODED_CHUNK + 2) / 3) * 4 + 1] = {};
         size_t encoded_length = 0;
-        if (mbedtls_base64_encode(encoded, sizeof(encoded), &encoded_length, raw, count) != 0) {
-            fclose(source);
+        if (mbedtls_base64_encode(
+                encoded, sizeof(encoded), &encoded_length,
+                reinterpret_cast<const unsigned char *>(serialized + offset),
+                count) != 0) {
+            cJSON_free(serialized);
             send_error("BASE64", "cannot encode archive");
             return;
         }
         protocol_print("D %.*s\n", static_cast<int>(encoded_length), encoded);
+        offset += count;
     }
-    const bool read_ok = !ferror(source);
-    fclose(source);
-    if (!read_ok) {
-        send_error("READ", "archive read failed");
-        return;
-    }
+    cJSON_free(serialized);
     protocol_print("PM1 END\n");
 }
 
@@ -1611,6 +1800,216 @@ bool decode_neutral_parameter_key(const char *wire_key, uint8_t &context, uint16
     if (mapped == nullptr) return false;
     strncpy(legacy_key, mapped, legacy_key_size - 1);
     legacy_key[legacy_key_size - 1] = '\0';
+    return true;
+}
+
+bool base64_payload_decodes(const char *payload, bool allow_empty)
+{
+    if (payload == nullptr) return false;
+    const size_t length = strlen(payload);
+    if (length == 0) return allow_empty;
+    if (!base64_payload_valid(payload)) return false;
+    uint8_t decoded[1] = {};
+    size_t decoded_length = 0;
+    const int result = mbedtls_base64_decode(
+        decoded, sizeof(decoded), &decoded_length,
+        reinterpret_cast<const unsigned char *>(payload), length);
+    return result == 0 || result == MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL;
+}
+
+bool decode_mapping_base64(const char *encoded,
+                           pm_gamepad_mapping_t &mapping)
+{
+    if (encoded == nullptr || !base64_payload_valid(encoded)) return false;
+    uint8_t bytes[PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE + 1] = {};
+    size_t decoded_length = 0;
+    if (mbedtls_base64_decode(
+            bytes, sizeof(bytes), &decoded_length,
+            reinterpret_cast<const unsigned char *>(encoded),
+            strlen(encoded)) != 0 ||
+        decoded_length == 0 ||
+        decoded_length > PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE) {
+        return false;
+    }
+    return pm_gamepad_mapping_decode(bytes, decoded_length, &mapping);
+}
+
+bool json_string(const cJSON *object, const char *key)
+{
+    return cJSON_IsString(cJSON_GetObjectItemCaseSensitive(object, key));
+}
+
+bool validate_archive_vault(const cJSON *root)
+{
+    const cJSON *vault = cJSON_GetObjectItemCaseSensitive(root, "macro_vault");
+    if (!cJSON_IsObject(vault)) return false;
+    const cJSON *index = cJSON_GetObjectItemCaseSensitive(vault, "index_pvault");
+    if (index == nullptr || (!cJSON_IsNull(index) &&
+        (!cJSON_IsString(index) ||
+         !base64_payload_decodes(cJSON_GetStringValue(index), true)))) {
+        return false;
+    }
+    const cJSON *files = cJSON_GetObjectItemCaseSensitive(vault, "pack_files");
+    if (!cJSON_IsArray(files)) return false;
+    const cJSON *file = nullptr;
+    cJSON_ArrayForEach(file, files) {
+        if (!cJSON_IsObject(file) || !json_string(file, "path") ||
+            !json_string(file, "contents")) {
+            return false;
+        }
+        const char *path = cJSON_GetStringValue(
+            cJSON_GetObjectItemCaseSensitive(file, "path"));
+        const char *contents = cJSON_GetStringValue(
+            cJSON_GetObjectItemCaseSensitive(file, "contents"));
+        if (path == nullptr || strncmp(path, "packs/", 6) != 0 ||
+            strstr(path, "..") != nullptr || strchr(path, '\\') != nullptr ||
+            !base64_payload_decodes(contents, true)) {
+            return false;
+        }
+    }
+    const cJSON *presets = cJSON_GetObjectItemCaseSensitive(root, "presets");
+    if (presets == nullptr) return true;
+    if (!cJSON_IsObject(presets)) return false;
+    const cJSON *preset = nullptr;
+    cJSON_ArrayForEach(preset, presets) {
+        if (!cJSON_IsObject(preset)) return false;
+    }
+    return true;
+}
+
+bool validate_archive_json(cJSON *root, pm_gamepad_mapping_t &mapping,
+                           uint32_t &version)
+{
+    if (!cJSON_IsObject(root) || !json_string(root, "created_at_utc") ||
+        !validate_archive_vault(root)) {
+        return false;
+    }
+    const cJSON *format = cJSON_GetObjectItemCaseSensitive(
+        root, "format_version");
+    if (!cJSON_IsNumber(format) || format->valuedouble != format->valueint ||
+        format->valueint < 1 || format->valueint > 3) {
+        return false;
+    }
+    version = static_cast<uint32_t>(format->valueint);
+    if (version == 1) {
+        if (!cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(
+                root, "control_state"))) {
+            return false;
+        }
+        pm_gamepad_mapping_defaults(&mapping);
+        return true;
+    }
+    const cJSON *context = cJSON_GetObjectItemCaseSensitive(root, "context");
+    const cJSON *control = cJSON_GetObjectItemCaseSensitive(root, "control_state");
+    const cJSON *apex = cJSON_GetObjectItemCaseSensitive(root, "apex_settings");
+    if (!cJSON_IsString(context)) return false;
+    const char *context_value = cJSON_GetStringValue(context);
+    const bool primary = strcmp(context_value, "Primary") == 0;
+    const bool secondary = strcmp(context_value, "Secondary") == 0;
+    if ((!primary && !secondary) ||
+        (primary && (!cJSON_IsObject(control) || !cJSON_IsNull(apex))) ||
+        (secondary && (!cJSON_IsNull(control) || !cJSON_IsObject(apex)))) {
+        return false;
+    }
+    if (version == 2) {
+        pm_gamepad_mapping_defaults(&mapping);
+        return true;
+    }
+    const cJSON *encoded = cJSON_GetObjectItemCaseSensitive(
+        root, "gamepad_mapping_b64");
+    return cJSON_IsString(encoded) &&
+           decode_mapping_base64(cJSON_GetStringValue(encoded), mapping);
+}
+
+cJSON *load_and_validate_archive(const char *path,
+                                 pm_gamepad_mapping_t &mapping,
+                                 uint32_t &version)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr || fseek(file, 0, SEEK_END) != 0) {
+        if (file != nullptr) fclose(file);
+        return nullptr;
+    }
+    const long measured = ftell(file);
+    if (measured <= 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return nullptr;
+    }
+    const size_t length = static_cast<size_t>(measured);
+    char *json = static_cast<char *>(malloc(length + 1));
+    if (json == nullptr) {
+        fclose(file);
+        return nullptr;
+    }
+    const bool read = fread(json, 1, length, file) == length;
+    fclose(file);
+    if (!read) {
+        free(json);
+        return nullptr;
+    }
+    json[length] = '\0';
+    cJSON *root = cJSON_ParseWithLength(json, length + 1);
+    free(json);
+    if (root == nullptr || !validate_archive_json(root, mapping, version)) {
+        cJSON_Delete(root);
+        return nullptr;
+    }
+    return root;
+}
+
+bool inject_confirmed_mapping(cJSON *root)
+{
+    pm_gamepad_mapping_t mapping = {};
+    portENTER_CRITICAL(&event_mux);
+    mapping = confirmed_gamepad_mapping;
+    portEXIT_CRITICAL(&event_mux);
+    char encoded[284] = {};
+    uint32_t ignored_crc = 0;
+    if (!encode_gamepad_mapping(mapping, encoded, sizeof(encoded),
+                                ignored_crc)) {
+        return false;
+    }
+    const cJSON *previous_version = cJSON_GetObjectItemCaseSensitive(
+        root, "format_version");
+    const bool legacy = cJSON_IsNumber(previous_version) &&
+                        previous_version->valueint == 1;
+    if (legacy) {
+        cJSON *context = cJSON_CreateString("Primary");
+        cJSON *apex = cJSON_CreateNull();
+        if (context == nullptr || apex == nullptr) {
+            cJSON_Delete(context);
+            cJSON_Delete(apex);
+            return false;
+        }
+        if (cJSON_HasObjectItem(root, "context")) {
+            cJSON_ReplaceItemInObjectCaseSensitive(root, "context", context);
+        } else {
+            cJSON_AddItemToObject(root, "context", context);
+        }
+        if (cJSON_HasObjectItem(root, "apex_settings")) {
+            cJSON_ReplaceItemInObjectCaseSensitive(root, "apex_settings", apex);
+        } else {
+            cJSON_AddItemToObject(root, "apex_settings", apex);
+        }
+    }
+    cJSON *version = cJSON_CreateNumber(3);
+    cJSON *snapshot = cJSON_CreateString(encoded);
+    if (version == nullptr || snapshot == nullptr) {
+        cJSON_Delete(version);
+        cJSON_Delete(snapshot);
+        return false;
+    }
+    if (cJSON_HasObjectItem(root, "format_version")) {
+        cJSON_ReplaceItemInObjectCaseSensitive(root, "format_version", version);
+    } else {
+        cJSON_AddItemToObject(root, "format_version", version);
+    }
+    if (cJSON_HasObjectItem(root, "gamepad_mapping_b64")) {
+        cJSON_ReplaceItemInObjectCaseSensitive(
+            root, "gamepad_mapping_b64", snapshot);
+    } else {
+        cJSON_AddItemToObject(root, "gamepad_mapping_b64", snapshot);
+    }
     return true;
 }
 
@@ -1957,16 +2356,129 @@ bool apply_context_value(const char *key, char *value)
     return false;
 }
 
+bool gamepad_capture_expired(uint32_t now)
+{
+    return gamepad_capture.active &&
+           static_cast<int32_t>(now - gamepad_capture.deadline_ms) >= 0;
+}
+
+void send_gamepad_snapshot()
+{
+    pm_gamepad_mapping_t mapping = {};
+    portENTER_CRITICAL(&event_mux);
+    mapping = confirmed_gamepad_mapping;
+    portEXIT_CRITICAL(&event_mux);
+    char encoded[284] = {};
+    uint32_t crc = 0;
+    if (!encode_gamepad_mapping(mapping, encoded, sizeof(encoded), crc)) {
+        send_error("STATE", "cannot encode mapping");
+        return;
+    }
+    protocol_print("PM1 ZJ %" PRIu32 " %" PRIu32 " %s\n",
+                   mapping.revision, crc, encoded);
+}
+
+void mutate_gamepad_mapping(char *payload)
+{
+    if (upload_state != UploadState::Idle ||
+        firmware_upload_state != UploadState::Idle) {
+        send_error("BUSY", "destructive transaction active");
+        return;
+    }
+    uint32_t expected_revision = 0;
+    uint32_t operation = 0;
+    uint32_t target = 0;
+    uint32_t source = 0;
+    if (!parse_uint32(payload, expected_revision) ||
+        !parse_uint32(payload, operation) ||
+        !parse_uint32(payload, target) ||
+        !parse_uint32(payload, source)) {
+        send_error("ARGUMENT", "invalid ZK fields");
+        return;
+    }
+    skip_spaces(payload);
+    if (*payload != '\0' || operation > UINT8_MAX || target > UINT8_MAX ||
+        source > UINT16_MAX) {
+        send_error("ARGUMENT", "invalid ZK fields");
+        return;
+    }
+    pm_gamepad_mapping_t current = {};
+    portENTER_CRITICAL(&event_mux);
+    current = confirmed_gamepad_mapping;
+    portEXIT_CRITICAL(&event_mux);
+    pm_gamepad_mapping_t next = {};
+    pm_gamepad_validation_t validation = {};
+    if (!pm_gamepad_mapping_mutate(
+            &current, expected_revision, static_cast<uint8_t>(operation),
+            static_cast<uint8_t>(target), static_cast<uint16_t>(source),
+            &next, &validation)) {
+        send_error(validation.error == PM_GAMEPAD_VALIDATION_STALE_REVISION
+                       ? "STALE" : "ARGUMENT",
+                   "mapping mutation rejected");
+        return;
+    }
+    if (mapping_apply_callback == nullptr ||
+        !mapping_apply_callback(&next, mapping_apply_context)) {
+        send_error("STATE", "mapping apply failed");
+        return;
+    }
+    // Runtime first, then the authoritative RAM snapshot, then low-priority
+    // persistence. Physical HID never waits for NVS.
+    portENTER_CRITICAL(&event_mux);
+    confirmed_gamepad_mapping = next;
+    mapping_event_dirty = true;
+    portEXIT_CRITICAL(&event_mux);
+    gamepad_store_schedule(&next);
+    protocol_print("PM1 ZK %" PRIu32 "\n", next.revision);
+}
+
 void arm_bind_capture(char *payload)
 {
     skip_spaces(payload);
-    const size_t route = route_index(current_route);
     char *end = nullptr;
     const unsigned long token = strtoul(payload, &end, 10);
-    if (end == payload || *end != '\0' || token == 0 || token > UINT32_MAX) {
+    if (end == payload || token == 0 || token > UINT32_MAX) {
         send_error("ARGUMENT", "ZD requires nonzero token");
         return;
     }
+    payload = end;
+    skip_spaces(payload);
+    if (*payload != '\0') {
+        end = nullptr;
+        const unsigned long target = strtoul(payload, &end, 10);
+        if (end == payload || *end != '\0' || target == 0 ||
+            target > PM_GAMEPAD_TARGET_COUNT) {
+            send_error("ARGUMENT", "invalid ZD target");
+            return;
+        }
+        bool busy = false;
+        const uint32_t now = esp_log_timestamp();
+        portENTER_CRITICAL(&event_mux);
+        if (gamepad_capture_expired(now)) gamepad_capture = {};
+        if (gamepad_capture.active || pending_gamepad_capture_event.valid) {
+            busy = true;
+        } else {
+            gamepad_capture.active = true;
+            gamepad_capture.route = current_route;
+            gamepad_capture.token = static_cast<uint32_t>(token);
+            gamepad_capture.target = static_cast<uint8_t>(target);
+            gamepad_capture.deadline_ms = now + CAPTURE_TIMEOUT_MS;
+            pending_gamepad_capture_event = {};
+        }
+        portEXIT_CRITICAL(&event_mux);
+        if (busy) {
+            send_error("BUSY", "capture owned by another route");
+            return;
+        }
+        protocol_print("PM1 ZD %" PRIu32 " %u\n",
+                       static_cast<uint32_t>(token),
+                       static_cast<unsigned>(target));
+        return;
+    }
+
+    // Legacy per-route capture remains available while clients migrate Apex
+    // and Rust string binding fields to target-aware numeric capture.
+    const size_t route = route_index(current_route);
     portENTER_CRITICAL(&event_mux);
     bind_captures[route].armed = true;
     bind_captures[route].token = static_cast<uint32_t>(token);
@@ -1977,6 +2489,40 @@ void arm_bind_capture(char *payload)
 
 void cancel_bind_capture()
 {
+    bool denied = false;
+    bool cancelled_gamepad = false;
+    const uint32_t now = esp_log_timestamp();
+    portENTER_CRITICAL(&event_mux);
+    if (gamepad_capture_expired(now)) gamepad_capture = {};
+    GamepadCaptureState &capture = gamepad_capture;
+    if (capture.active) {
+        if (capture.route == current_route) {
+            capture = {};
+            pending_gamepad_capture_event = {};
+            cancelled_gamepad = true;
+        } else {
+            denied = true;
+        }
+    }
+    if (pending_gamepad_capture_event.valid &&
+        pending_gamepad_capture_event.route == current_route) {
+        pending_gamepad_capture_event = {};
+        cancelled_gamepad = true;
+    }
+    if (cancelled_gamepad) {
+        const size_t route = route_index(current_route);
+        bind_captures[route] = {};
+        pending_bind_events[route] = {};
+    }
+    portEXIT_CRITICAL(&event_mux);
+    if (denied) {
+        send_error("BUSY", "capture belongs to another route");
+        return;
+    }
+    if (cancelled_gamepad) {
+        protocol_print("PM1 ZF\n");
+        return;
+    }
     const size_t route = route_index(current_route);
     portENTER_CRITICAL(&event_mux);
     bind_captures[route] = {};
@@ -2036,6 +2582,10 @@ void process_command(char *command)
         subscriber.in_flight = 0;
     } else if (strncmp(command, OP_EVENT_ACK, 2) == 0 && command[2] == ' ') {
         acknowledge_event(&command[3]);
+    } else if (strcmp(command, OP_GAMEPAD_SNAPSHOT) == 0) {
+        send_gamepad_snapshot();
+    } else if (strncmp(command, OP_GAMEPAD_MUTATE, 2) == 0 && command[2] == ' ') {
+        mutate_gamepad_mapping(&command[3]);
     } else if (strncmp(command, OP_BIND_CAPTURE_START, 2) == 0 && command[2] == ' ') {
         arm_bind_capture(&command[3]);
     } else if (strcmp(command, OP_BIND_CAPTURE_CANCEL) == 0) {
@@ -2135,6 +2685,11 @@ bool state_protocol_init()
         ESP_LOGE(TAG, "NVS unavailable");
         return false;
     }
+    if (!gamepad_store_init(static_cast<uint32_t>(preferences),
+                            &confirmed_gamepad_mapping)) {
+        ESP_LOGE(TAG, "gamepad mapping store unavailable");
+        return false;
+    }
     const esp_vfs_littlefs_conf_t config = {
         .base_path = MOUNT_POINT,
         .partition_label = PARTITION_LABEL,
@@ -2193,6 +2748,9 @@ void state_protocol_flush_runtime_persistence()
     // Hot field writes are coalesced by key and committed from the low-priority
     // mouse task.  PM1 command handling only updates the RAM cache.
     flush_pending_hot_parameter_commits();
+    if (!gamepad_store_flush()) {
+        ESP_LOGW(TAG, "cannot persist coalesced gamepad mapping");
+    }
     bool macro_valid = false;
     bool macro_value = true;
     bool profile_valid = false;
@@ -2248,6 +2806,22 @@ void state_protocol_set_input_mode_apply_callback(
     input_mode_apply_context = context;
 }
 
+void state_protocol_set_gamepad_mapping_apply_callback(
+    state_protocol_gamepad_mapping_apply_fn callback, void *context)
+{
+    mapping_apply_callback = callback;
+    mapping_apply_context = context;
+}
+
+bool state_protocol_copy_gamepad_mapping(pm_gamepad_mapping_t *mapping)
+{
+    if (mapping == nullptr) return false;
+    portENTER_CRITICAL(&event_mux);
+    *mapping = confirmed_gamepad_mapping;
+    portEXIT_CRITICAL(&event_mux);
+    return true;
+}
+
 void state_protocol_mark_runtime_changed()
 {
     portENTER_CRITICAL(&event_mux);
@@ -2276,6 +2850,13 @@ void state_protocol_reset_route(StateProtocolRoute route)
     subscriber.needs_snapshot = false;
     bind_captures[route_slot] = {};
     pending_bind_events[route_slot] = {};
+    if (gamepad_capture.active && gamepad_capture.route == route) {
+        gamepad_capture = {};
+    }
+    if (pending_gamepad_capture_event.valid &&
+        pending_gamepad_capture_event.route == route) {
+        pending_gamepad_capture_event = {};
+    }
     portEXIT_CRITICAL(&event_mux);
     if (upload_state != UploadState::Idle &&
         pm_transaction_owned_by(&upload_owner, route_id(route))) {
@@ -2293,6 +2874,13 @@ void state_protocol_cancel_route(StateProtocolRoute route)
     const size_t route_slot = route_index(route);
     bind_captures[route_slot] = {};
     pending_bind_events[route_slot] = {};
+    if (gamepad_capture.active && gamepad_capture.route == route) {
+        gamepad_capture = {};
+    }
+    if (pending_gamepad_capture_event.valid &&
+        pending_gamepad_capture_event.route == route) {
+        pending_gamepad_capture_event = {};
+    }
     portEXIT_CRITICAL(&event_mux);
     route_generations[route_index(route)].fetch_add(1, std::memory_order_acq_rel);
 }
@@ -2344,6 +2932,23 @@ void state_protocol_capture_physical_binding(uint8_t usage, const char *label)
     portEXIT_CRITICAL(&event_mux);
 }
 
+void state_protocol_capture_physical_source(uint16_t source)
+{
+    if (source == 0 || source == PM_GAMEPAD_SOURCE_MOUSE_XY) return;
+    const uint32_t now = esp_log_timestamp();
+    portENTER_CRITICAL(&event_mux);
+    if (gamepad_capture_expired(now)) gamepad_capture = {};
+    if (gamepad_capture.active) {
+        pending_gamepad_capture_event.valid = true;
+        pending_gamepad_capture_event.route = gamepad_capture.route;
+        pending_gamepad_capture_event.token = gamepad_capture.token;
+        pending_gamepad_capture_event.source = source;
+        pending_gamepad_capture_event.target = gamepad_capture.target;
+        gamepad_capture = {};
+    }
+    portEXIT_CRITICAL(&event_mux);
+}
+
 void state_protocol_flush_events()
 {
     // A multi-line command (L/G/F or an initial subscription snapshot) owns
@@ -2359,8 +2964,10 @@ void state_protocol_flush_events()
     bool parameter_dirty = false;
     bool metadata_dirty = false;
     bool host_dirty = false;
+    bool mapping_dirty = false;
     bool snapshot_needed = false;
     PendingBindEvent bind_events[STATE_PROTOCOL_ROUTE_COUNT] = {};
+    PendingGamepadCaptureEvent gamepad_capture_event = {};
     char key[sizeof(pending_parameter_key)] = {};
     char value[sizeof(pending_parameter_value)] = {};
     char metadata[sizeof(pending_metadata_changed)] = {};
@@ -2378,6 +2985,11 @@ void state_protocol_flush_events()
     if (metadata_dirty) strncpy(metadata, pending_metadata_changed, sizeof(metadata) - 1);
     host_dirty = host_event_dirty;
     host_event_dirty = false;
+    mapping_dirty = mapping_event_dirty;
+    mapping_event_dirty = false;
+    if (gamepad_capture_expired(esp_log_timestamp())) gamepad_capture = {};
+    gamepad_capture_event = pending_gamepad_capture_event;
+    pending_gamepad_capture_event = {};
     for (size_t route = 0; route < STATE_PROTOCOL_ROUTE_COUNT; ++route) {
         bind_events[route] = pending_bind_events[route];
         pending_bind_events[route] = {};
@@ -2393,8 +3005,16 @@ void state_protocol_flush_events()
     for (const auto &bind_event : bind_events) {
         if (bind_event.valid) emit_bind_capture_event(bind_event);
     }
+    if (gamepad_capture_event.valid) {
+        emit_gamepad_capture_event(gamepad_capture_event);
+    }
     if (runtime_dirty) emit_runtime_event(false);
-    if (snapshot_needed) emit_runtime_event(true);
+    if (snapshot_needed) {
+        emit_runtime_event(true);
+        emit_gamepad_mapping_event();
+    } else if (mapping_dirty) {
+        emit_gamepad_mapping_event();
+    }
     for (size_t index = 0; index < STATE_PROTOCOL_ROUTE_COUNT; ++index) {
         pump_subscriber(static_cast<StateProtocolRoute>(index));
     }

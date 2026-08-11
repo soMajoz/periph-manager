@@ -67,6 +67,8 @@ fn legacy_archive_is_migrated_to_primary_context_only() {
         "macro_vault": {"index_pvault": null, "pack_files": []}
     });
     let archive = DeviceArchiveV2::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(archive.format_version, 3);
     assert_eq!(archive.context, ProtocolContext::Primary);
     assert!(archive.apex_settings.is_none());
+    assert!(archive.gamepad_mapping_b64.is_none());
 }

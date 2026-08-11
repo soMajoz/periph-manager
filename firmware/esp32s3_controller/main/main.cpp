@@ -966,6 +966,17 @@ static bool apply_gamepad_input_mode(bool joystick, void *)
     return applied;
 }
 
+static bool apply_gamepad_mapping(const pm_gamepad_mapping_t *mapping, void *)
+{
+    if (mapping == nullptr) return false;
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    const bool applied = gamepad_runtime_set_mapping(&gamepad_runtime, mapping);
+    const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    if (applied && pending) notify_gamepad_tx();
+    return applied;
+}
+
 static void gamepad_tx_task(void *)
 {
     while (true) {
@@ -1580,7 +1591,27 @@ static void persist_profile_runtime_edges()
 
 static void process_physical_mouse_runtime(MouseEvent &event)
 {
+    const uint8_t previous_buttons =
+        current_physical_buttons.load(std::memory_order_relaxed);
     current_physical_buttons.store(event.buttons, std::memory_order_relaxed);
+    const uint8_t pressed_buttons = static_cast<uint8_t>(
+        event.buttons & static_cast<uint8_t>(~previous_buttons));
+    for (uint8_t bit = 0; bit < 8; ++bit) {
+        if ((pressed_buttons & static_cast<uint8_t>(1U << bit)) != 0) {
+            state_protocol_capture_physical_source(
+                static_cast<uint16_t>(PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1 + bit));
+        }
+    }
+    if (event.wheel > 0) {
+        state_protocol_capture_physical_source(PM_GAMEPAD_SOURCE_WHEEL_UP);
+    } else if (event.wheel < 0) {
+        state_protocol_capture_physical_source(PM_GAMEPAD_SOURCE_WHEEL_DOWN);
+    }
+    if (event.pan < 0) {
+        state_protocol_capture_physical_source(PM_GAMEPAD_SOURCE_WHEEL_LEFT);
+    } else if (event.pan > 0) {
+        state_protocol_capture_physical_source(PM_GAMEPAD_SOURCE_WHEEL_RIGHT);
+    }
     const bool apex_active = state_protocol_active_game() != nullptr &&
                              state_protocol_active_game()[0] == 'A';
     if (apex_active) {
@@ -1636,6 +1667,9 @@ static bool keyboard_report_contains_usage(
 
 static void process_physical_key_edge(uint8_t usage, bool pressed)
 {
+    if (pressed) {
+        state_protocol_capture_physical_source(usage);
+    }
     const char *label = pm_hid_keyboard_usage_label(usage);
     if (label == nullptr) return;
     if (state_protocol_active_game() != nullptr &&
@@ -3217,9 +3251,15 @@ extern "C" void app_main(void)
                  desktop_uart_mutex != nullptr && hid_uart_mutex != nullptr);
     gamepad_runtime_init(&gamepad_runtime,
                          state_protocol_input_mode_is_joystick());
+    pm_gamepad_mapping_t stored_mapping = {};
+    configASSERT(state_protocol_copy_gamepad_mapping(&stored_mapping));
+    configASSERT(gamepad_runtime_set_mapping(&gamepad_runtime,
+                                              &stored_mapping));
     state_protocol_start(enqueue_legacy_motion);
     state_protocol_set_input_mode_apply_callback(
         apply_gamepad_input_mode, nullptr);
+    state_protocol_set_gamepad_mapping_apply_callback(
+        apply_gamepad_mapping, nullptr);
     state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
     state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
     configASSERT(ble_transport_init(enqueue_ble_pm_command,

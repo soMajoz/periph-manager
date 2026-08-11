@@ -31,7 +31,8 @@ class ControllerArchiveTest {
 
         val archive = ControllerArchiveCodec.decode(bytes)
 
-        assertEquals(2, archive.formatVersion)
+        assertEquals(3, archive.formatVersion)
+        assertNull(archive.gamepadMapping)
         assertEquals(ControllerContext.RUST, archive.context)
         assertEquals("AK-47", archive.controlState?.get("selected_weapon"))
         assertNull(archive.apexSettings)
@@ -56,6 +57,7 @@ class ControllerArchiveTest {
                 packFiles = listOf(ControllerVaultFile("packs/a/b.pmethod", byteArrayOf(5, 6))),
             ),
             presets = sortedMapOf("P" to preset("P")),
+            gamepadMapping = byteArrayOf(1, 2, 3, 4),
         )
 
         val decoded = ControllerArchiveCodec.decode(ControllerArchiveCodec.encode(archive))
@@ -68,6 +70,14 @@ class ControllerArchiveTest {
         assertContentEquals(index, decoded.macroVault.indexPvault)
         assertContentEquals(byteArrayOf(5, 6), decoded.macroVault.packFiles.single().contents)
         assertEquals(preset("P"), decoded.presets["P"])
+        assertContentEquals(byteArrayOf(1, 2, 3, 4), decoded.gamepadMapping)
+    }
+
+    @Test
+    fun versionTwoMigratesWithoutInventingControllerMapping() {
+        val archive = ControllerArchiveCodec.decode(v2("Primary", "{}", "null").toByteArray())
+        assertEquals(3, archive.formatVersion)
+        assertNull(archive.gamepadMapping)
     }
 
     @Test

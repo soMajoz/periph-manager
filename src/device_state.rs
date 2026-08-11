@@ -13,6 +13,8 @@ use crate::presets::{MacroPreset, PresetStore};
 
 pub const DEVICE_ARCHIVE_VERSION: u32 = 1;
 pub const DEVICE_ARCHIVE_VERSION_V2: u32 = 2;
+pub const DEVICE_ARCHIVE_VERSION_V3: u32 = 3;
+pub const GAMEPAD_MAPPING_MAX_BYTES: usize = 208;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultFile {
@@ -62,11 +64,15 @@ pub struct DeviceArchive {
     pub macro_vault: VaultArchive,
     #[serde(default)]
     pub presets: BTreeMap<String, MacroPreset>,
+    #[serde(default, with = "optional_base64_bytes",
+            skip_serializing_if = "Option::is_none")]
+    pub gamepad_mapping_b64: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct RestoredState {
     pub control_state: SavedControlState,
+    pub gamepad_mapping_b64: Option<Vec<u8>>,
 }
 
 impl DeviceArchive {
@@ -86,14 +92,33 @@ impl DeviceArchive {
             control_state,
             macro_vault,
             presets,
+            gamepad_mapping_b64: None,
         }).map_err(|error| format!("Cannot serialize device archive: {error}"))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let archive: Self = serde_json::from_slice(bytes).map_err(|error| format!("Invalid device archive: {error}"))?;
-        if archive.format_version != DEVICE_ARCHIVE_VERSION {
-            return Err(format!("Unsupported device archive format {}.", archive.format_version));
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|error| format!("Invalid device archive: {error}"))?;
+        let version = value.get("format_version")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "Device archive has no format version".to_string())? as u32;
+        if version != DEVICE_ARCHIVE_VERSION {
+            let envelope = DeviceArchiveV2::decode(bytes)?;
+            if envelope.context != ProtocolContext::Primary {
+                return Err("Desktop control state requires a Primary archive".to_string());
+            }
+            return Ok(Self {
+                format_version: DEVICE_ARCHIVE_VERSION_V3,
+                created_at_utc: envelope.created_at_utc,
+                control_state: envelope.control_state
+                    .ok_or_else(|| "Primary archive has no control state".to_string())?,
+                macro_vault: envelope.macro_vault,
+                presets: envelope.presets,
+                gamepad_mapping_b64: envelope.gamepad_mapping_b64,
+            });
         }
+        let archive: Self = serde_json::from_value(value)
+            .map_err(|error| format!("Invalid device archive: {error}"))?;
         archive.macro_vault.validate()?;
         Ok(archive)
     }
@@ -102,7 +127,10 @@ impl DeviceArchive {
         let archive = Self::decode(bytes)?;
         MacroVault::replace_archive(&archive.macro_vault)?;
         PresetStore::replace(archive.presets.clone());
-        Ok(RestoredState { control_state: archive.control_state })
+        Ok(RestoredState {
+            control_state: archive.control_state,
+            gamepad_mapping_b64: archive.gamepad_mapping_b64,
+        })
     }
 }
 
@@ -124,6 +152,8 @@ pub struct DeviceArchiveV2 {
     pub macro_vault: VaultArchive,
     #[serde(default)]
     pub presets: BTreeMap<String, MacroPreset>,
+    #[serde(default, with = "optional_base64_bytes")]
+    pub gamepad_mapping_b64: Option<Vec<u8>>,
 }
 
 impl DeviceArchiveV2 {
@@ -139,20 +169,32 @@ impl DeviceArchiveV2 {
                 .map_err(|error| format!("Invalid device archive: {error}"))?;
             legacy.macro_vault.validate()?;
             return Ok(Self {
-                format_version: DEVICE_ARCHIVE_VERSION_V2,
+                format_version: DEVICE_ARCHIVE_VERSION_V3,
                 created_at_utc: legacy.created_at_utc,
                 context: ProtocolContext::Primary,
                 control_state: Some(legacy.control_state),
                 apex_settings: None,
                 macro_vault: legacy.macro_vault,
                 presets: legacy.presets,
+                gamepad_mapping_b64: None,
             });
         }
-        if version != DEVICE_ARCHIVE_VERSION_V2 {
+        if version != DEVICE_ARCHIVE_VERSION_V2 &&
+            version != DEVICE_ARCHIVE_VERSION_V3 {
             return Err(format!("Unsupported device archive format {version}."));
         }
-        let archive: Self = serde_json::from_value(value)
+        let mut archive: Self = serde_json::from_value(value)
             .map_err(|error| format!("Invalid device archive: {error}"))?;
+        archive.format_version = DEVICE_ARCHIVE_VERSION_V3;
+        if version == DEVICE_ARCHIVE_VERSION_V2 {
+            archive.gamepad_mapping_b64 = None;
+        } else {
+            let mapping = archive.gamepad_mapping_b64.as_ref()
+                .ok_or_else(|| "Version 3 archive has no gamepad mapping".to_string())?;
+            if mapping.is_empty() || mapping.len() > GAMEPAD_MAPPING_MAX_BYTES {
+                return Err("Version 3 archive has an invalid gamepad mapping".to_string());
+            }
+        }
         archive.macro_vault.validate()?;
         match archive.context {
             ProtocolContext::Primary if archive.control_state.is_some() && archive.apex_settings.is_none() => Ok(archive),
@@ -162,29 +204,41 @@ impl DeviceArchiveV2 {
         }
     }
 
-    pub fn from_apex(settings: ApexSettings, vault: VaultArchive, presets: BTreeMap<String, MacroPreset>) -> Result<Vec<u8>, String> {
+    pub fn from_apex(settings: ApexSettings, vault: VaultArchive,
+                     presets: BTreeMap<String, MacroPreset>,
+                     gamepad_mapping: Vec<u8>) -> Result<Vec<u8>, String> {
         vault.validate()?;
+        if gamepad_mapping.is_empty() || gamepad_mapping.len() > GAMEPAD_MAPPING_MAX_BYTES {
+            return Err("Invalid gamepad mapping snapshot".to_string());
+        }
         serde_json::to_vec(&Self {
-            format_version: DEVICE_ARCHIVE_VERSION_V2,
+            format_version: DEVICE_ARCHIVE_VERSION_V3,
             created_at_utc: Utc::now().to_rfc3339(),
             context: ProtocolContext::Secondary,
             control_state: None,
             apex_settings: Some(settings),
             macro_vault: vault,
             presets,
+            gamepad_mapping_b64: Some(gamepad_mapping),
         }).map_err(|error| format!("Cannot serialize Apex device archive: {error}"))
     }
 
-    pub fn from_rust(state: SavedControlState, vault: VaultArchive, presets: BTreeMap<String, MacroPreset>) -> Result<Vec<u8>, String> {
+    pub fn from_rust(state: SavedControlState, vault: VaultArchive,
+                     presets: BTreeMap<String, MacroPreset>,
+                     gamepad_mapping: Vec<u8>) -> Result<Vec<u8>, String> {
         vault.validate()?;
+        if gamepad_mapping.is_empty() || gamepad_mapping.len() > GAMEPAD_MAPPING_MAX_BYTES {
+            return Err("Invalid gamepad mapping snapshot".to_string());
+        }
         serde_json::to_vec(&Self {
-            format_version: DEVICE_ARCHIVE_VERSION_V2,
+            format_version: DEVICE_ARCHIVE_VERSION_V3,
             created_at_utc: Utc::now().to_rfc3339(),
             context: ProtocolContext::Primary,
             control_state: Some(state),
             apex_settings: None,
             macro_vault: vault,
             presets,
+            gamepad_mapping_b64: Some(gamepad_mapping),
         }).map_err(|error| format!("Cannot serialize Rust device archive: {error}"))
     }
 }

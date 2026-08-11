@@ -381,3 +381,22 @@ else()
     target_compile_options(test_gamepad_runtime PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME gamepad_runtime COMMAND test_gamepad_runtime)
+
+add_executable(test_gamepad_store
+    pm_gamepad_state.c
+    pm_gamepad_mapping.c
+    ../esp32s3_controller/main/gamepad_store.cpp
+    tests/test_gamepad_store.cpp
+)
+target_include_directories(test_gamepad_store PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp32s3_controller/main
+)
+target_compile_features(test_gamepad_store PRIVATE cxx_std_11)
+if(MSVC)
+    target_compile_definitions(test_gamepad_store PRIVATE _Static_assert=static_assert)
+    target_compile_options(test_gamepad_store PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_gamepad_store PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME gamepad_store COMMAND test_gamepad_store)

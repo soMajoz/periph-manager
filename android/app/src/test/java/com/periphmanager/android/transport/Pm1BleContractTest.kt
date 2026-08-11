@@ -185,9 +185,9 @@ class Pm1BleContractTest {
     @Test
     fun repositoryLoadsAndDecodesTheControllerArchiveDuringSynchronization() {
         val archiveBytes = """
-            {"format_version":2,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
+            {"format_version":3,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
              "control_state":{"selected_weapon":"AK-47"},"apex_settings":null,
-             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{}}
+             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{},"gamepad_mapping_b64":"AQIDBA=="}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
         Pm1MemoryRig(archiveBytes = archiveBytes).use { rig ->
             val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
@@ -212,9 +212,9 @@ class Pm1BleContractTest {
     @Test
     fun repositoryPersistsAppliesAndDeletesControllerOwnedPresets() {
         val archiveBytes = """
-            {"format_version":2,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
+            {"format_version":3,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
              "control_state":{"selected_weapon":"AK-47"},"apex_settings":null,
-             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{}}
+             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{},"gamepad_mapping_b64":"AQIDBA=="}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
         Pm1MemoryRig(archiveBytes = archiveBytes).use { rig ->
             val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
@@ -243,9 +243,9 @@ class Pm1BleContractTest {
     @Test
     fun repositoryImportsExportsAndDeletesControllerOwnedMethodPacks() {
         val archiveBytes = """
-            {"format_version":2,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
+            {"format_version":3,"created_at_utc":"2026-08-10T12:00:00Z","context":"Primary",
              "control_state":{"selected_weapon":"AK-47"},"apex_settings":null,
-             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{}}
+             "macro_vault":{"index_pvault":null,"pack_files":[]},"presets":{},"gamepad_mapping_b64":"AQIDBA=="}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
         val methodBytes = """
             {"macros":{"tap":{"steps":[[1,-2],[3,4]],"delay_ms":7}}}

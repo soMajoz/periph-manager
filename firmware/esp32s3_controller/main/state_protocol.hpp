@@ -3,6 +3,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+extern "C" {
+#include "pm_gamepad_mapping.h"
+}
+
 struct HostBridgeStatus {
     bool ready;
     bool mouse_active;
@@ -84,6 +88,8 @@ using LegacyMotionCallback = bool (*)(int32_t x, int32_t y);
 using ProtocolOutputCallback = void (*)(const uint8_t *bytes, size_t length);
 using state_protocol_input_mode_apply_fn = bool (*)(bool joystick,
                                                     void *context);
+using state_protocol_gamepad_mapping_apply_fn = bool (*)(
+    const pm_gamepad_mapping_t *mapping, void *context);
 
 enum class StateProtocolRoute : uint8_t {
     Rp2040,
@@ -103,6 +109,9 @@ bool state_protocol_init();
 void state_protocol_start(LegacyMotionCallback legacy_motion_callback);
 void state_protocol_set_input_mode_apply_callback(
     state_protocol_input_mode_apply_fn callback, void *context);
+void state_protocol_set_gamepad_mapping_apply_callback(
+    state_protocol_gamepad_mapping_apply_fn callback, void *context);
+bool state_protocol_copy_gamepad_mapping(pm_gamepad_mapping_t *mapping);
 void state_protocol_process_line(const uint8_t *bytes, size_t length,
                                  StateProtocolRoute route,
                                  ProtocolOutputCallback output_callback);
@@ -124,6 +133,7 @@ void state_protocol_mark_host_changed();
 // Offers a physical key-down edge to an armed controller-side binding
 // capture. The event is copied and emitted later by the background task.
 void state_protocol_capture_physical_binding(uint8_t usage, const char *label);
+void state_protocol_capture_physical_source(uint16_t source);
 void state_protocol_flush_events();
 // Profile files and their hot parameters can take seconds to parse on
 // LittleFS. Context commands only schedule the reload; a low-priority
