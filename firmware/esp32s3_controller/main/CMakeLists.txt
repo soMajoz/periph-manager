@@ -2,6 +2,7 @@ set(COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/../../common")
 
 idf_component_register(
     SRCS "main.cpp" "state_protocol.cpp" "profile_runtime.cpp" "apex_runtime.cpp"
+         "gamepad_runtime.cpp"
          "ble_owner_store.cpp" "ble_transport.cpp"
          "${COMMON_DIR}/apex_parameters.c"
          "${COMMON_DIR}/hid_keyboard_state.c"
@@ -20,6 +21,9 @@ idf_component_register(
          "${COMMON_DIR}/ble_command_metrics.c"
          "${COMMON_DIR}/ble_notification_state.c"
          "${COMMON_DIR}/ble_start_diagnostics.c"
+         "${COMMON_DIR}/pm_gamepad_state.c"
+         "${COMMON_DIR}/pm_gamepad_link.c"
+         "${COMMON_DIR}/pm_gamepad_mapping.c"
     INCLUDE_DIRS "." "${COMMON_DIR}"
     PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer bt
 )

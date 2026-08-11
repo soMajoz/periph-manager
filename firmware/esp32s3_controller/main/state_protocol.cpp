@@ -176,6 +176,8 @@ bool last_runtime_keyboard_ads = false;
 char last_runtime_profile[64] = {};
 char active_game[8] = "RUST";
 bool input_mode_joystick = false;
+state_protocol_input_mode_apply_fn input_mode_apply_callback = nullptr;
+void *input_mode_apply_context = nullptr;
 char last_runtime_game[8] = {};
 bool last_runtime_input_mode_joystick = false;
 ApexRuntimeSnapshot last_apex_snapshot = {};
@@ -191,6 +193,8 @@ bool pending_macro_enabled_valid = false;
 bool pending_macro_enabled = true;
 bool pending_active_profile_valid = false;
 char pending_active_profile[64] = {};
+bool pending_input_mode_valid = false;
+bool pending_input_mode_joystick = false;
 struct PendingHotCommit {
     bool valid = false;
     char key[PARAM_KEY_MAX_LEN + 1] = {};
@@ -1808,7 +1812,7 @@ void send_host_status()
                    " mouse_reports=%" PRIu32 " mouse_q_drop=%" PRIu32
                    " keyboard_q_drop=%" PRIu32 " mouse_q_high=%" PRIu32 " keyboard_q_high=%" PRIu32
                    " unsupported_reports=%" PRIu32 " unsupported_ifaces=%" PRIu32 " max_age_us=%" PRIu32
-                   " boot_recovery=%u boot_retries=%u boot_recovery_fail=%" PRIu32
+                   " boot_recovery=%u boot_retries=%u boot_recovery_fail=%" PRIu32 " usb_preinit=%u"
                    " hid_tx_ready=%u hid_link_ready=%u hid_probe_attempts=%" PRIu32
                    " kbd_led=%u kbd_led_out=%u kbd_led_rx=%" PRIu32 " kbd_led_ok=%" PRIu32 " kbd_led_fail=%" PRIu32
                    " heap_int=%" PRIu32 " heap_int_largest=%" PRIu32
@@ -1840,6 +1844,7 @@ void send_host_status()
                    status.unsupported_report_count, status.unsupported_interface_count,
                    status.maximum_report_age_us, status.startup_recovery_phase,
                    status.startup_recovery_attempt_count, status.startup_recovery_failure_count,
+                   status.usb_preinit_line_state,
                    status.dedicated_hid_tx_to_rp_ready ? 1u : 0u,
                    status.dedicated_hid_link_ready ? 1u : 0u,
                    status.dedicated_hid_probe_attempt_count,
@@ -1933,11 +1938,16 @@ bool apply_context_value(const char *key, char *value)
             protocol_print("PM1 PARAM_OK input_mode %s\n", joystick ? "JOYSTICK" : "MOUSE");
             return true;
         }
-        if (nvs_set_str(preferences, "input_mode", joystick ? "JOYSTICK" : "MOUSE") != ESP_OK || nvs_commit(preferences) != ESP_OK) {
-            send_error("WRITE", "cannot store input mode");
+        if (input_mode_apply_callback == nullptr ||
+            !input_mode_apply_callback(joystick, input_mode_apply_context)) {
+            send_error("STATE", "cannot apply input mode");
             return false;
         }
         input_mode_joystick = joystick;
+        portENTER_CRITICAL(&runtime_persist_mux);
+        pending_input_mode_joystick = joystick;
+        pending_input_mode_valid = true;
+        portEXIT_CRITICAL(&runtime_persist_mux);
         state_protocol_mark_metadata_changed("input");
         state_protocol_mark_runtime_changed();
         protocol_print("PM1 PARAM_OK input_mode %s\n", joystick ? "JOYSTICK" : "MOUSE");
@@ -2187,6 +2197,8 @@ void state_protocol_flush_runtime_persistence()
     bool macro_value = true;
     bool profile_valid = false;
     char profile[sizeof(pending_active_profile)] = {};
+    bool input_valid = false;
+    bool input_joystick = false;
     portENTER_CRITICAL(&runtime_persist_mux);
     macro_valid = pending_macro_enabled_valid;
     macro_value = pending_macro_enabled;
@@ -2197,9 +2209,13 @@ void state_protocol_flush_runtime_persistence()
         profile[sizeof(profile) - 1] = '\0';
     }
     pending_active_profile_valid = false;
+    input_valid = pending_input_mode_valid;
+    input_joystick = pending_input_mode_joystick;
+    pending_input_mode_valid = false;
     portEXIT_CRITICAL(&runtime_persist_mux);
 
-    if ((!macro_valid && !profile_valid) || !storage_ready || preferences == 0) {
+    if ((!macro_valid && !profile_valid && !input_valid) ||
+        !storage_ready || preferences == 0) {
         return;
     }
     bool failed = false;
@@ -2210,6 +2226,11 @@ void state_protocol_flush_runtime_persistence()
     if (profile_valid) {
         failed = hot_parameter_set_string("active_weapon", profile) != ESP_OK || failed;
     }
+    if (input_valid) {
+        failed = nvs_set_str(preferences, "input_mode",
+                             input_joystick ? "JOYSTICK" : "MOUSE") != ESP_OK ||
+                 nvs_commit(preferences) != ESP_OK || failed;
+    }
     if (failed) {
         ESP_LOGW(TAG, "cannot persist coalesced runtime state");
     }
@@ -2218,6 +2239,13 @@ void state_protocol_flush_runtime_persistence()
 void state_protocol_start(LegacyMotionCallback callback)
 {
     legacy_motion = callback;
+}
+
+void state_protocol_set_input_mode_apply_callback(
+    state_protocol_input_mode_apply_fn callback, void *context)
+{
+    input_mode_apply_callback = callback;
+    input_mode_apply_context = context;
 }
 
 void state_protocol_mark_runtime_changed()

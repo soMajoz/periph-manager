@@ -38,6 +38,7 @@ struct HostBridgeStatus {
     uint8_t startup_recovery_phase;
     uint8_t startup_recovery_attempt_count;
     uint32_t startup_recovery_failure_count;
+    uint8_t usb_preinit_line_state;
     bool dedicated_hid_tx_to_rp_ready;
     bool dedicated_hid_link_ready;
     uint32_t dedicated_hid_probe_attempt_count;
@@ -81,6 +82,8 @@ struct HostBridgeStatus {
 
 using LegacyMotionCallback = bool (*)(int32_t x, int32_t y);
 using ProtocolOutputCallback = void (*)(const uint8_t *bytes, size_t length);
+using state_protocol_input_mode_apply_fn = bool (*)(bool joystick,
+                                                    void *context);
 
 enum class StateProtocolRoute : uint8_t {
     Rp2040,
@@ -98,6 +101,8 @@ bool state_protocol_init();
 // Commands can arrive through direct ESP32 UART/COM or the RP2040 link.
 // Replies always return through the origin.
 void state_protocol_start(LegacyMotionCallback legacy_motion_callback);
+void state_protocol_set_input_mode_apply_callback(
+    state_protocol_input_mode_apply_fn callback, void *context);
 void state_protocol_process_line(const uint8_t *bytes, size_t length,
                                  StateProtocolRoute route,
                                  ProtocolOutputCallback output_callback);

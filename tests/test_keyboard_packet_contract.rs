@@ -59,14 +59,25 @@ fn gaming_mouse_keyboard_interface_cannot_block_the_real_keyboard() {
 }
 
 #[test]
-fn self_powered_hub_is_enabled_only_after_the_hid_client_is_ready() {
+fn self_powered_hub_connect_event_waits_for_the_hid_client_without_delayed_root_power() {
     let source = std::fs::read_to_string("firmware/esp32s3_controller/main/main.cpp").unwrap();
-    let install = source.find("ESP_ERROR_CHECK(hid_host_install(&hid_config))").unwrap();
-    let power_on = source
-        .find("ESP_ERROR_CHECK(usb_host_lib_set_root_port_power(true))")
+    let host_task = source
+        .split("static void usb_host_task(void *arg)")
+        .nth(1)
+        .unwrap()
+        .split("HostBridgeStatus host_bridge_status()")
+        .next()
         .unwrap();
-    assert!(source.contains(".root_port_unpowered = true"));
-    assert!(install < power_on, "root port was enabled before the HID client");
+    let install = source.find("ESP_ERROR_CHECK(hid_host_install(&hid_config))").unwrap();
+    let release_event_pump = source
+        .find("xTaskNotifyGive(usb_host_task_handle)")
+        .unwrap();
+    assert!(source.contains(".root_port_unpowered = false"));
+    assert!(host_task.contains("ulTaskNotifyTake(pdTRUE, portMAX_DELAY)"));
+    assert!(
+        install < release_event_pump,
+        "USB event pump was released before the HID client was registered"
+    );
 }
 
 #[test]
@@ -196,8 +207,14 @@ fn physical_keyboard_bindings_execute_and_capture_inside_the_esp_after_forwardin
         .next()
         .unwrap();
     let forward = queue_block.find("publish_pending_keyboard_state()").unwrap();
+    let gamepad = queue_block
+        .find("gamepad_runtime_on_keyboard_report(physical_merged)")
+        .unwrap();
     let runtime = queue_block.find("process_physical_keyboard_runtime(physical_merged)").unwrap();
-    assert!(forward < runtime, "physical HID forwarding must remain the first action");
+    assert!(
+        forward < gamepad && gamepad < runtime,
+        "physical forwarding and fixed-state publication must precede scripts/capture"
+    );
     assert!(bridge.contains("profile_runtime_on_keyboard_binding(label, pressed)"));
     assert!(bridge.contains("apex_runtime_on_physical_keyboard_binding(label, pressed,"));
     assert!(bridge.contains("state_protocol_capture_physical_binding(usage, label)"));

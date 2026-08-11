@@ -3,6 +3,7 @@
 // the original UART1 remains isolated for PM1/control traffic.
 
 #include "state_protocol.hpp"
+#include "gamepad_runtime.hpp"
 #include "profile_runtime.hpp"
 #include "apex_runtime.hpp"
 #include "hid_keyboard_bindings.h"
@@ -26,6 +27,7 @@ extern "C" {
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -71,7 +73,6 @@ static constexpr uint8_t MOUSE_EVENT_HEARTBEAT = 0x05;
 static constexpr uint8_t KEYBOARD_PACKET_START = 0xB5;
 static constexpr uint8_t KEYBOARD_PACKET_PAYLOAD_LENGTH = 8;
 static constexpr uint8_t MOUSE_FLAG_REPORT_PROTOCOL = 1u << 1;
-static constexpr uint8_t MOUSE_FLAG_JOYSTICK = 1u << 3;
 static constexpr size_t MOUSE_EVENT_QUEUE_LENGTH = 64;
 static constexpr size_t KEYBOARD_EVENT_QUEUE_LENGTH = 64;
 static constexpr UBaseType_t RELEASE_BACKLOG_LIMIT = 8;
@@ -227,6 +228,10 @@ static QueueHandle_t rp_event_responses = nullptr;
 static QueueHandle_t rp_response_acks = nullptr;
 static SemaphoreHandle_t rp_uart_mutex = nullptr;
 static SemaphoreHandle_t desktop_uart_mutex = nullptr;
+static SemaphoreHandle_t hid_uart_mutex = nullptr;
+static TaskHandle_t gamepad_tx_task_handle = nullptr;
+static gamepad_runtime_t gamepad_runtime = {};
+static portMUX_TYPE gamepad_runtime_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool rp_response_reset_requested = false;
 static volatile bool rp_reset_ack_requested = false;
 static PmCommand rp_command_assembly = {};
@@ -270,6 +275,9 @@ static std::atomic<uint8_t> usb_startup_recovery_phase{
     USB_STARTUP_RECOVERY_WAITING_FOR_TARGETS};
 static std::atomic<uint8_t> usb_startup_recovery_attempt_count{0};
 static std::atomic<uint32_t> usb_startup_recovery_failure_count{0};
+// Bit 0 = D- (GPIO19), bit 1 = D+ (GPIO20), bit 7 = GPIO sampling failure.
+// Captured immediately before the USB PHY takes ownership of the pins.
+static std::atomic<uint8_t> usb_preinit_line_state{0x80};
 static std::atomic<bool> dedicated_hid_tx_to_rp_ready{false};
 static std::atomic<bool> dedicated_hid_link_ready{false};
 static std::atomic<uint32_t> dedicated_hid_probe_attempt_count{0};
@@ -672,18 +680,43 @@ static void send_control_frame_with_sequence(uint8_t type, const uint8_t *payloa
     write_rp_uart(packet, 5 + payload_length);
 }
 
-static void write_hid_uart(const uint8_t *bytes, size_t length)
+static bool write_hid_uart(const uint8_t *bytes, size_t length)
 {
     if (bytes == nullptr || length == 0) {
-        return;
+        return false;
     }
     if (HID_UART_USE_LEGACY_FALLBACK) {
         write_rp_uart(bytes, length);
-        return;
+        return true;
     }
-    // UART2 has its own TX ring. Hardware flow control is configured during
-    // startup; this function remains single-writer and does not share PM1.
-    uart_write_bytes(HID_UART, reinterpret_cast<const char *>(bytes), length);
+    // Every A5/B5/D5 frame is copied atomically into UART2's TX ring. Physical
+    // reports retain scheduler priority; this mutex only prevents byte-level
+    // interleaving with the lower-priority gamepad task.
+    if (hid_uart_mutex != nullptr) {
+        xSemaphoreTake(hid_uart_mutex, portMAX_DELAY);
+    }
+    const int written = uart_write_bytes(
+        HID_UART, reinterpret_cast<const char *>(bytes), length);
+    if (hid_uart_mutex != nullptr) {
+        xSemaphoreGive(hid_uart_mutex);
+    }
+    return written == static_cast<int>(length);
+}
+
+static bool gamepad_legacy_passthrough_enabled()
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    const bool enabled =
+        gamepad_runtime_legacy_passthrough_enabled(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    return enabled;
+}
+
+static void notify_gamepad_tx()
+{
+    if (gamepad_tx_task_handle != nullptr) {
+        xTaskNotifyGive(gamepad_tx_task_handle);
+    }
 }
 
 static void accept_keyboard_led_state(uint8_t led_mask)
@@ -740,7 +773,7 @@ static void service_dedicated_hid_uart()
         return;
     }
 
-    uart_write_bytes(HID_UART, reinterpret_cast<const char *>(&HID_UART_PROBE), 1);
+    (void)write_hid_uart(&HID_UART_PROBE, 1);
     dedicated_hid_probe_attempt_count.fetch_add(1, std::memory_order_relaxed);
     awaiting_response = true;
     response_deadline = now + pdMS_TO_TICKS(100);
@@ -748,16 +781,23 @@ static void service_dedicated_hid_uart()
 
 static uint8_t crc8(const uint8_t *data, size_t length);
 
-static void send_keyboard_packet(const uint8_t report[8])
+static bool send_keyboard_packet_unchecked(const uint8_t report[8])
 {
-    if (report == nullptr) return;
+    if (report == nullptr) return false;
     uint8_t packet[12] = {};
     packet[0] = KEYBOARD_PACKET_START;
     packet[1] = KEYBOARD_PACKET_PAYLOAD_LENGTH;
     packet[2] = keyboard_packet_sequence++;
     memcpy(&packet[3], report, 8);
     packet[11] = crc8(&packet[1], 10);
-    write_hid_uart(packet, sizeof(packet));
+    return write_hid_uart(packet, sizeof(packet));
+}
+
+static void send_keyboard_packet(const uint8_t report[8])
+{
+    if (gamepad_legacy_passthrough_enabled()) {
+        (void)send_keyboard_packet_unchecked(report);
+    }
 }
 
 static bool enqueue_mouse_event(const MouseEvent &event, bool supersede_backlog = false)
@@ -840,14 +880,9 @@ static int8_t clamp_int8(int32_t value, uint8_t *flags)
     return static_cast<int8_t>(value);
 }
 
-static void send_mouse_packet(const MouseEvent &event)
+static bool send_mouse_packet_unchecked(const MouseEvent &event)
 {
     uint8_t flags = event.flags;
-    if (state_protocol_input_mode_is_joystick()) {
-        flags |= MOUSE_FLAG_JOYSTICK;
-    } else {
-        flags &= static_cast<uint8_t>(~MOUSE_FLAG_JOYSTICK);
-    }
     const int16_t x = clamp_int16(event.x, &flags);
     const int16_t y = clamp_int16(event.y, &flags);
     const int8_t wheel = clamp_int8(event.wheel, &flags);
@@ -868,7 +903,96 @@ static void send_mouse_packet(const MouseEvent &event)
         0,
     };
     packet[12] = crc8(&packet[1], 11);
-    write_hid_uart(packet, sizeof(packet));
+    return write_hid_uart(packet, sizeof(packet));
+}
+
+static void send_mouse_packet(const MouseEvent &event)
+{
+    if (gamepad_legacy_passthrough_enabled()) {
+        (void)send_mouse_packet_unchecked(event);
+    }
+}
+
+static void gamepad_runtime_on_keyboard_report(
+    const pm_hid_keyboard_report_t &report)
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    (void)gamepad_runtime_on_keyboard(&gamepad_runtime, &report, false);
+    const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    if (pending) notify_gamepad_tx();
+}
+
+static void gamepad_runtime_on_mouse_event(const MouseEvent &event)
+{
+    const bool disconnect = event.type == MOUSE_EVENT_DISCONNECTED;
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    (void)gamepad_runtime_on_mouse(
+        &gamepad_runtime, event.buttons, event.x, event.y,
+        event.wheel, event.pan, disconnect);
+    const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    if (pending) notify_gamepad_tx();
+}
+
+static bool apply_gamepad_input_mode(bool joystick, void *)
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    const bool applied = gamepad_runtime_set_mode(&gamepad_runtime, joystick);
+    const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    if (applied && pending) notify_gamepad_tx();
+    return applied;
+}
+
+static void gamepad_tx_task(void *)
+{
+    while (true) {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        while (true) {
+            // A5/B5 physical snapshots and their release states always drain
+            // first. D5 uses only the idle space left by that path.
+            if ((mouse_events != nullptr &&
+                 uxQueueMessagesWaiting(mouse_events) != 0U) ||
+                (keyboard_events != nullptr &&
+                 uxQueueMessagesWaiting(keyboard_events) != 0U)) {
+                vTaskDelay(1);
+                notify_gamepad_tx();
+                break;
+            }
+
+            gamepad_runtime_tx_frame_t frame = {};
+            portENTER_CRITICAL(&gamepad_runtime_mux);
+            const bool available =
+                gamepad_runtime_take_tx_frame(&gamepad_runtime, &frame);
+            portEXIT_CRITICAL(&gamepad_runtime_mux);
+            if (!available) break;
+
+            bool written = false;
+            if (frame.kind == GAMEPAD_RUNTIME_TX_MOUSE) {
+                written = send_mouse_packet_unchecked({
+                    MOUSE_EVENT_REPORT, frame.mouse_buttons,
+                    0, 0, 0, 0, MOUSE_FLAG_REPORT_PROTOCOL,
+                    esp_timer_get_time(), false});
+            } else if (frame.kind == GAMEPAD_RUNTIME_TX_KEYBOARD) {
+                written = send_keyboard_packet_unchecked(frame.keyboard.bytes);
+            } else if (frame.kind == GAMEPAD_RUNTIME_TX_GAMEPAD) {
+                written = write_hid_uart(frame.gamepad_frame,
+                                         sizeof(frame.gamepad_frame));
+            }
+
+            portENTER_CRITICAL(&gamepad_runtime_mux);
+            (void)gamepad_runtime_complete_tx_frame(
+                &gamepad_runtime, frame.token, written);
+            const bool pending =
+                gamepad_runtime_has_pending_tx(&gamepad_runtime);
+            portEXIT_CRITICAL(&gamepad_runtime_mux);
+            if (!written) {
+                vTaskDelay(1);
+            }
+            if (pending) notify_gamepad_tx();
+        }
+    }
 }
 
 static bool enqueue_keyboard_event(const KeyboardEvent &event, bool supersede_backlog = false)
@@ -1575,12 +1699,23 @@ static void mouse_uart_task(void *)
             // The physical report is forwarded first. Runtime binding work and
             // capture bookkeeping never delay the keyboard packet to RP2040.
             publish_pending_keyboard_state();
+            gamepad_runtime_on_keyboard_report(physical_merged);
             process_physical_keyboard_runtime(physical_merged);
         }
 
         MouseEvent event = {};
         while (xQueueReceive(mouse_events, &event, 0) == pdPASS) {
             record_report_age(event.received_us);
+            const MouseEvent physical_snapshot = event;
+            const bool joystick_mode =
+                state_protocol_input_mode_is_joystick();
+            if (joystick_mode &&
+                ((event.type == MOUSE_EVENT_REPORT && event.physical) ||
+                 event.type == MOUSE_EVENT_DISCONNECTED)) {
+                // In Joystick mode the canonical state is published before
+                // script/capture observation. Legacy A5 output stays gated.
+                gamepad_runtime_on_mouse_event(physical_snapshot);
+            }
             if (event.type == MOUSE_EVENT_REPORT && event.physical) {
                 process_physical_mouse_runtime(event);
                 uint8_t output_buttons = current_physical_buttons.load(std::memory_order_relaxed);
@@ -1601,6 +1736,14 @@ static void mouse_uart_task(void *)
                 state_protocol_mark_runtime_changed();
             }
             send_mouse_packet(event);
+            if (!joystick_mode &&
+                ((physical_snapshot.type == MOUSE_EVENT_REPORT &&
+                  physical_snapshot.physical) ||
+                 physical_snapshot.type == MOUSE_EVENT_DISCONNECTED)) {
+                // Mouse mode keeps the physical legacy packet as the first
+                // externally visible action; fixed-RAM observation follows.
+                gamepad_runtime_on_mouse_event(physical_snapshot);
+            }
         }
 
         const int64_t now_us = esp_timer_get_time();
@@ -2765,15 +2908,39 @@ static void start_hid_interface(hid_host_device_handle_t handle)
     usb_host_last_event.store(MOUSE_EVENT_CONNECTED, std::memory_order_relaxed);
 }
 
+static void sample_usb_line_state_before_host_install()
+{
+    const gpio_config_t config = {
+        .pin_bit_mask = (1ULL << GPIO_NUM_19) | (1ULL << GPIO_NUM_20),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        // Mirror the host transceiver's idle termination while sampling: a
+        // full-speed hub must overpower the weak GPIO pull-down only on D+.
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&config) != ESP_OK) {
+        usb_preinit_line_state.store(0x80, std::memory_order_release);
+        return;
+    }
+    const uint8_t state = static_cast<uint8_t>(
+        (gpio_get_level(GPIO_NUM_19) ? 1u : 0u) |
+        (gpio_get_level(GPIO_NUM_20) ? 2u : 0u));
+    usb_preinit_line_state.store(state, std::memory_order_release);
+    gpio_reset_pin(GPIO_NUM_19);
+    gpio_reset_pin(GPIO_NUM_20);
+}
+
 static void usb_host_task(void *arg)
 {
     const usb_host_config_t config = {
         .skip_phy_setup = false,
-        // A self-powered hub and its devices can already be electrically
-        // attached when the ESP boots. Keep the root port logically off until
-        // the HID client is registered; otherwise enumeration can win the
-        // startup race and no HID client observes those existing devices.
-        .root_port_unpowered = true,
+        // A self-powered hub can keep its upstream pull-up asserted while the
+        // ESP reboots. Start the root port together with the Host controller so
+        // that this static attachment is sampled during controller startup.
+        // The event pump remains behind the notification barrier below until
+        // the HID client has registered, so enumeration cannot outrun it.
+        .root_port_unpowered = false,
         .intr_flags = ESP_INTR_FLAG_LEVEL1,
         .enum_filter_cb = nullptr,
         .fifo_settings_custom = {
@@ -2785,6 +2952,7 @@ static void usb_host_task(void *arg)
     };
     ESP_ERROR_CHECK(usb_host_install(&config));
     xTaskNotifyGive(static_cast<TaskHandle_t>(arg));
+    configASSERT(ulTaskNotifyTake(pdTRUE, portMAX_DELAY) != 0);
     while (true) {
         uint32_t flags = 0;
         esp_err_t result = usb_host_lib_handle_events(portMAX_DELAY, &flags);
@@ -2880,6 +3048,8 @@ HostBridgeStatus host_bridge_status()
             usb_startup_recovery_attempt_count.load(std::memory_order_relaxed),
         .startup_recovery_failure_count =
             usb_startup_recovery_failure_count.load(std::memory_order_relaxed),
+        .usb_preinit_line_state =
+            usb_preinit_line_state.load(std::memory_order_acquire),
         .dedicated_hid_tx_to_rp_ready =
             dedicated_hid_tx_to_rp_ready.load(std::memory_order_acquire),
         .dedicated_hid_link_ready =
@@ -2997,16 +3167,25 @@ extern "C" void app_main(void)
     rp_response_acks = xQueueCreate(2, sizeof(uint8_t));
     rp_uart_mutex = xSemaphoreCreateMutex();
     desktop_uart_mutex = xSemaphoreCreateMutex();
+    hid_uart_mutex = xSemaphoreCreateMutex();
     configASSERT(mouse_events != nullptr && keyboard_events != nullptr && hid_events != nullptr && pm_commands != nullptr &&
                  rp_responses != nullptr && rp_event_responses != nullptr && rp_response_acks != nullptr && rp_uart_mutex != nullptr &&
-                 desktop_uart_mutex != nullptr);
+                 desktop_uart_mutex != nullptr && hid_uart_mutex != nullptr);
+    gamepad_runtime_init(&gamepad_runtime,
+                         state_protocol_input_mode_is_joystick());
     state_protocol_start(enqueue_legacy_motion);
+    state_protocol_set_input_mode_apply_callback(
+        apply_gamepad_input_mode, nullptr);
     state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
     state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
     configASSERT(ble_transport_init(enqueue_ble_pm_command,
                                     reset_ble_pm_route));
     state_protocol_set_event_output(StateProtocolRoute::Ble,
                                     ble_transport_event_output);
+    configASSERT(xTaskCreatePinnedToCore(
+        gamepad_tx_task, "gamepad_tx", 4096, nullptr, 3,
+        &gamepad_tx_task_handle, 0) == pdPASS);
+    notify_gamepad_tx();
     // The mouse task also drains the event journal.  Event frames use bounded
     // Base64/formatting buffers and therefore need more stack than the old
     // motion-only loop; 3 KiB caused an immediate watchdog reboot after the
@@ -3025,9 +3204,11 @@ extern "C" void app_main(void)
         xTaskCreatePinnedToCore(direct_uart_protocol_task, "direct_uart_pm1", 4096, nullptr, 3, nullptr, 0);
     }
 
+    sample_usb_line_state_before_host_install();
     TaskHandle_t app_task = xTaskGetCurrentTaskHandle();
+    TaskHandle_t usb_host_task_handle = nullptr;
     BaseType_t host_task = xTaskCreatePinnedToCore(usb_host_task, "usb_host", 4096,
-                                                    app_task, 2, nullptr, 0);
+                                                    app_task, 2, &usb_host_task_handle, 0);
     configASSERT(host_task == pdPASS);
     configASSERT(ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1500)) != 0);
 
@@ -3040,10 +3221,10 @@ extern "C" void app_main(void)
         .callback_arg = nullptr,
     };
     ESP_ERROR_CHECK(hid_host_install(&hid_config));
-    // The HID client is now guaranteed to receive every NEW_DEV event. A
-    // logical root-port power transition also makes an already self-powered
-    // hub visible without requiring the user to toggle downstream switches.
-    ESP_ERROR_CHECK(usb_host_lib_set_root_port_power(true));
+    // Release the single USB event owner only after the HID client is ready.
+    // Any connect interrupt latched during usb_host_install() is still pending
+    // and is now enumerated with the consumer already registered.
+    xTaskNotifyGive(usb_host_task_handle);
     usb_startup_recovery_init(
         &usb_startup_recovery, static_cast<uint32_t>(xTaskGetTickCount()),
         static_cast<uint32_t>(pdMS_TO_TICKS(USB_STARTUP_ENUMERATION_TIMEOUT_MS)));

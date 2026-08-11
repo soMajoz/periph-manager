@@ -1,0 +1,261 @@
+#include "gamepad_runtime.hpp"
+
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+static gamepad_runtime_tx_frame_t take_output(gamepad_runtime_t *runtime) {
+    gamepad_runtime_tx_frame_t output = {};
+    assert(gamepad_runtime_take_tx_frame(runtime, &output));
+    return output;
+}
+
+static bool keyboard_neutral(const pm_hid_keyboard_report_t &report) {
+    static const pm_hid_keyboard_report_t neutral = {};
+    return memcmp(&report, &neutral, sizeof(report)) == 0;
+}
+
+static pm_gamepad_state_t decode_gamepad(
+    const gamepad_runtime_tx_frame_t &output, uint8_t *flags = nullptr) {
+    pm_gamepad_parser_t parser = {};
+    pm_gamepad_state_t state = {};
+    uint16_t sequence = 0U;
+    uint8_t decoded_flags = 0U;
+    pm_gamepad_parse_result_t result = PM_GAMEPAD_PARSE_INCOMPLETE;
+
+    assert(output.kind == GAMEPAD_RUNTIME_TX_GAMEPAD);
+    pm_gamepad_parser_init(&parser);
+    for (size_t index = 0U; index < PM_GAMEPAD_FRAME_SIZE; ++index) {
+        result = pm_gamepad_parser_consume(
+            &parser, output.gamepad_frame[index], &state,
+            &sequence, &decoded_flags);
+    }
+    assert(result == PM_GAMEPAD_PARSE_ACCEPTED);
+    if (flags != nullptr) {
+        *flags = decoded_flags;
+    }
+    return state;
+}
+
+static void complete(gamepad_runtime_t *runtime,
+                     const gamepad_runtime_tx_frame_t &output) {
+    assert(gamepad_runtime_complete_tx_frame(runtime, output.token, true));
+}
+
+static void drain_initial_mouse_neutral(gamepad_runtime_t *runtime) {
+    const gamepad_runtime_tx_frame_t output = take_output(runtime);
+    uint8_t flags = 0U;
+    const pm_gamepad_state_t state = decode_gamepad(output, &flags);
+    assert(pm_gamepad_is_neutral(&state));
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U);
+    complete(runtime, output);
+    gamepad_runtime_tx_frame_t none = {};
+    assert(!gamepad_runtime_take_tx_frame(runtime, &none));
+}
+
+static void drain_joystick_transition(gamepad_runtime_t *runtime) {
+    gamepad_runtime_tx_frame_t output = take_output(runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_MOUSE);
+    assert(output.mouse_buttons == 0U && output.safety_neutral);
+    complete(runtime, output);
+
+    output = take_output(runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_KEYBOARD);
+    assert(keyboard_neutral(output.keyboard));
+    assert(output.safety_neutral);
+    complete(runtime, output);
+
+    output = take_output(runtime);
+    uint8_t flags = 0U;
+    pm_gamepad_state_t state = decode_gamepad(output, &flags);
+    assert(pm_gamepad_is_neutral(&state));
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U);
+    complete(runtime, output);
+
+    output = take_output(runtime);
+    state = decode_gamepad(output, &flags);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) == 0U);
+    complete(runtime, output);
+}
+
+static void test_mouse_to_joystick_is_ordered_and_mapped(void) {
+    gamepad_runtime_t runtime = {};
+    pm_hid_keyboard_report_t keyboard = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+    uint8_t flags = 0U;
+
+    gamepad_runtime_init(&runtime, false);
+    assert(gamepad_runtime_legacy_passthrough_enabled(&runtime));
+    drain_initial_mouse_neutral(&runtime);
+
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
+    assert(gamepad_runtime_on_keyboard(&runtime, &keyboard, false));
+    assert(gamepad_runtime_on_mouse(&runtime, 0x01U, 0, 0, 0, 0, false));
+    assert(gamepad_runtime_set_mode(&runtime, true));
+    assert(!gamepad_runtime_legacy_passthrough_enabled(&runtime));
+
+    output = take_output(&runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_MOUSE);
+    assert(output.mouse_buttons == 0U && output.safety_neutral);
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_KEYBOARD);
+    assert(keyboard_neutral(output.keyboard));
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    state = decode_gamepad(output, &flags);
+    assert(pm_gamepad_is_neutral(&state));
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U);
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    state = decode_gamepad(output, &flags);
+    assert(state.left_y == 32767);
+    assert(state.right_trigger == 255U);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) == 0U);
+    complete(&runtime, output);
+}
+
+static void test_joystick_to_mouse_restores_latest_physical_snapshots(void) {
+    gamepad_runtime_t runtime = {};
+    pm_hid_keyboard_report_t keyboard = {};
+    gamepad_runtime_tx_frame_t output;
+    uint8_t flags = 0U;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_SPACE;
+    assert(!gamepad_runtime_on_keyboard(&runtime, &keyboard, false));
+    assert(!gamepad_runtime_on_mouse(&runtime, 0x03U, 12, -7, 0, 0, false));
+
+    /* Discard the newest regular joystick state before switching. */
+    output = take_output(&runtime);
+    (void)decode_gamepad(output, &flags);
+    complete(&runtime, output);
+
+    assert(gamepad_runtime_set_mode(&runtime, false));
+    assert(!gamepad_runtime_legacy_passthrough_enabled(&runtime));
+    output = take_output(&runtime);
+    const pm_gamepad_state_t neutral = decode_gamepad(output, &flags);
+    assert(pm_gamepad_is_neutral(&neutral));
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U);
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_MOUSE);
+    assert(output.mouse_buttons == 0U && output.safety_neutral);
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_KEYBOARD);
+    assert(keyboard_neutral(output.keyboard));
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_MOUSE);
+    assert(output.mouse_buttons == 0x03U && !output.safety_neutral);
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    assert(output.kind == GAMEPAD_RUNTIME_TX_KEYBOARD);
+    assert(output.keyboard.bytes[2] == PM_GAMEPAD_SOURCE_KEY_SPACE);
+    assert(!output.safety_neutral);
+    complete(&runtime, output);
+    assert(gamepad_runtime_legacy_passthrough_enabled(&runtime));
+}
+
+static void test_failed_transition_preserves_the_entire_previous_state(void) {
+    gamepad_runtime_t runtime = {};
+    gamepad_runtime_t before;
+
+    gamepad_runtime_init(&runtime, false);
+    drain_initial_mouse_neutral(&runtime);
+    runtime.mapping.radial_max = 0U;
+    before = runtime;
+    assert(!gamepad_runtime_set_mode(&runtime, true));
+    assert(memcmp(&runtime, &before, sizeof(runtime)) == 0);
+}
+
+static void test_disconnect_clears_only_that_physical_device(void) {
+    gamepad_runtime_t runtime = {};
+    pm_hid_keyboard_report_t keyboard = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
+    (void)gamepad_runtime_on_keyboard(&runtime, &keyboard, false);
+    (void)gamepad_runtime_on_mouse(&runtime, 0x01U, 0, 0, 0, 0, false);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.left_y == 32767 && state.right_trigger == 255U);
+    complete(&runtime, output);
+
+    (void)gamepad_runtime_on_keyboard(&runtime, nullptr, true);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.left_y == 0 && state.right_trigger == 255U);
+    complete(&runtime, output);
+
+    (void)gamepad_runtime_on_mouse(&runtime, 0U, 0, 0, 0, 0, true);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(pm_gamepad_is_neutral(&state));
+    complete(&runtime, output);
+}
+
+static void test_mouse_vector_is_visible_then_released_and_retry_is_exact(void) {
+    gamepad_runtime_t runtime = {};
+    gamepad_runtime_tx_frame_t first;
+    gamepad_runtime_tx_frame_t retry;
+    gamepad_runtime_tx_frame_t release;
+    pm_gamepad_state_t state;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+    (void)gamepad_runtime_on_mouse(&runtime, 0U, 10, -5, 0, 0, false);
+    first = take_output(&runtime);
+    state = decode_gamepad(first);
+    assert(state.right_x != 0 && state.right_y != 0);
+    assert(gamepad_runtime_complete_tx_frame(&runtime, first.token, false));
+    retry = take_output(&runtime);
+    assert(memcmp(&first, &retry, sizeof(first)) == 0);
+    complete(&runtime, retry);
+
+    release = take_output(&runtime);
+    state = decode_gamepad(release);
+    assert(state.right_x == 0 && state.right_y == 0);
+    complete(&runtime, release);
+}
+
+static void test_button_release_precedes_a_newer_repress(void) {
+    gamepad_runtime_t runtime = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+    (void)gamepad_runtime_on_mouse(&runtime, 0x01U, 0, 0, 0, 0, false);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.right_trigger == 255U);
+    complete(&runtime, output);
+
+    (void)gamepad_runtime_on_mouse(&runtime, 0x00U, 0, 0, 0, 0, false);
+    (void)gamepad_runtime_on_mouse(&runtime, 0x01U, 0, 0, 0, 0, false);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.right_trigger == 0U);
+    complete(&runtime, output);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.right_trigger == 255U);
+    complete(&runtime, output);
+}
+
+int main() {
+    test_mouse_to_joystick_is_ordered_and_mapped();
+    test_joystick_to_mouse_restores_latest_physical_snapshots();
+    test_failed_transition_preserves_the_entire_previous_state();
+    test_disconnect_clears_only_that_physical_device();
+    test_mouse_vector_is_visible_then_released_and_retry_is_exact();
+    test_button_release_precedes_a_newer_repress();
+    return 0;
+}
