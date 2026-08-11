@@ -337,3 +337,17 @@ else()
     target_compile_options(test_xinput_output PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME xinput_output COMMAND test_xinput_output)
+
+add_executable(test_pm_gamepad_mapping
+    pm_gamepad_state.c
+    pm_gamepad_mapping.c
+    tests/test_pm_gamepad_mapping.c
+)
+target_include_directories(test_pm_gamepad_mapping PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_pm_gamepad_mapping PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_pm_gamepad_mapping PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_pm_gamepad_mapping PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME pm_gamepad_mapping COMMAND test_pm_gamepad_mapping)
