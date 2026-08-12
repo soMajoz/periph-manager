@@ -3,7 +3,6 @@
 #include <string.h>
 
 enum {
-    KEY_ESCAPE = 0x29,
     KEY_TAB = 0x2b,
 };
 
@@ -36,9 +35,6 @@ bool gamepad_ui_passthrough_on_key_edge(
     }
     if (usage == KEY_TAB) {
         return request(state, !desired_native(state));
-    }
-    if (usage == KEY_ESCAPE && desired_native(state)) {
-        return request(state, false);
     }
     return false;
 }

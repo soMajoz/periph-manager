@@ -44,7 +44,7 @@ class GamepadBinderStateTest {
         assertTrue(state.acceptCapture(GamepadCaptureEvent(1, 2, 4, GamepadSourceId(0x0101), GamepadTargetId(2))))
         val mutation = assertIs<GamepadBinderExternalAction.Mutate>(state.applyCandidate()).mutation
         assertEquals(7, mutation.expectedRevision)
-        assertEquals(GamepadMutationOperation.REPLACE_TARGET, mutation.operation)
+        assertEquals(GamepadMutationOperation.ADD, mutation.operation)
         assertEquals(7, state.confirmed?.revision)
         assertEquals(8, state.pendingRevision)
 
@@ -61,8 +61,8 @@ class GamepadBinderStateTest {
         state.select(GamepadTargetId(1))
         state.beginCapture()
         assertTrue(state.acceptCapture(GamepadCaptureEvent(1, 1, 1, GamepadSourceId(0x0004), GamepadTargetId(1))))
-        assertFalse(state.candidateIsDuplicate())
-        assertIs<GamepadBinderExternalAction.Mutate>(state.applyCandidate())
+        assertTrue(state.candidateIsDuplicate())
+        assertFails { state.applyCandidate() }
         state.rejectPending("test replacement rejection")
 
         assertIs<GamepadBinderExternalAction.Mutate>(state.remove(GamepadSourceId(0x0101)))

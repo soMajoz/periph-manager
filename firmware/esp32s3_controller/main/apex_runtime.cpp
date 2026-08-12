@@ -37,6 +37,7 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
+constexpr int64_t JITTER_GAMEPAD_DWELL_US = 6000;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -218,6 +219,32 @@ bool take_due_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
         ++state.jitter_cadence_index;
         state.next_jitter_us = now_us +
             static_cast<int64_t>(1u + state.jitter_cadence_index % 4u) * 1000;
+    }
+    return true;
+}
+
+bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
+{
+    if (x == nullptr || y == nullptr || !state.jitter_engaged ||
+        !jitter_gate_active() || now_us < state.next_jitter_us) {
+        return false;
+    }
+    const int16_t direction =
+        (state.jitter_cadence_index & 1U) == 0U ? -1 : 1;
+    if (state.jitter_step == 1U) {
+        state.jitter_amplitude = static_cast<int16_t>(3U +
+            state.jitter_cadence_index % 3U);
+        *x = static_cast<int16_t>(direction * state.jitter_amplitude);
+        *y = static_cast<int16_t>(-*x);
+        state.jitter_step = 2U;
+        state.next_jitter_us = now_us + JITTER_GAMEPAD_DWELL_US;
+    } else {
+        *x = static_cast<int16_t>(-direction * state.jitter_amplitude);
+        *y = static_cast<int16_t>(-*x);
+        state.jitter_step = 1U;
+        ++state.jitter_cadence_index;
+        state.next_jitter_us = now_us + JITTER_GAMEPAD_DWELL_US +
+            static_cast<int64_t>(1U + state.jitter_cadence_index % 4U) * 1000;
     }
     return true;
 }
@@ -803,7 +830,7 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
             int16_t delta_x = 0;
             int16_t delta_y = 0;
             const uint8_t previous_step = state.jitter_step;
-            if (take_due_jitter_delta(now_us, &delta_x, &delta_y)) {
+            if (take_due_gamepad_jitter_delta(now_us, &delta_x, &delta_y)) {
                 state.gamepad_mouse_x = delta_x;
                 state.gamepad_mouse_y = delta_y;
                 // A mouse return delta is instantaneous. A stick return is a
@@ -813,7 +840,7 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
                 if (previous_step == 2U) {
                     state.gamepad_jitter_neutral_pending = true;
                     state.gamepad_jitter_neutral_us =
-                        now_us + JITTER_MIN_DELAY_US;
+                        now_us + JITTER_GAMEPAD_DWELL_US;
                 }
                 changed = true;
             }

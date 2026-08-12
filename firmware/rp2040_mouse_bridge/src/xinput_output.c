@@ -50,6 +50,9 @@ bool xinput_output_accept(xinput_output_t *output,
         output->transient_pending = true;
         output->transient_active = true;
         output->transient_release_pending = true;
+        /* GP2040-CE retains a mouse-derived analog vector for 16 ms.  Keep
+         * the same bounded visibility window so low-magnitude movement is
+         * useful without imposing a discontinuous response floor. */
         output->transient_until_ms = now_ms + XINPUT_TRANSIENT_HOLD_MS;
         if (!output->latest_base_known) {
             output->latest_base = *state;

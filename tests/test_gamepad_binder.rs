@@ -48,7 +48,7 @@ fn open_select_capture_review_and_confirmation_are_controller_owned() {
     match action {
         GamepadBinderAction::Mutate(mutation) => {
             assert_eq!(mutation.expected_revision, 7);
-            assert_eq!(mutation.operation, GamepadMutationOperation::ReplaceTarget);
+            assert_eq!(mutation.operation, GamepadMutationOperation::Add);
             assert_eq!(mutation.target.unwrap().get(), 2);
             assert_eq!(mutation.source.unwrap().get(), 0x0101);
         }
@@ -83,11 +83,8 @@ fn duplicate_rejection_timeout_and_event_gap_preserve_confirmed_sources() {
         SourceId::new(0x0004).unwrap(),
         TargetId::new(1).unwrap(),
     ));
-    assert!(!state.candidate_is_duplicate());
-    assert!(matches!(
-        state.apply_candidate().unwrap(),
-        GamepadBinderAction::Mutate(_)
-    ));
+    assert!(state.candidate_is_duplicate());
+    assert!(state.apply_candidate().is_err());
     state.reject_pending("test replacement rejection");
     assert_eq!(state.confirmed(), Some(&initial));
 

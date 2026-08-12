@@ -38,7 +38,7 @@ static void tab_release_enters_and_leaves_native_ui_layer(void)
     assert(!gamepad_ui_passthrough_active(&layer));
 }
 
-static void escape_release_exits_but_never_enters_native_ui_layer(void)
+static void escape_never_changes_the_native_ui_layer(void)
 {
     gamepad_ui_passthrough_t layer;
     bool native = false;
@@ -56,10 +56,10 @@ static void escape_release_exits_but_never_enters_native_ui_layer(void)
 
     assert(!gamepad_ui_passthrough_on_key_edge(
         &layer, KEY_ESCAPE, true, true, true));
-    assert(gamepad_ui_passthrough_on_key_edge(
+    assert(!gamepad_ui_passthrough_on_key_edge(
         &layer, KEY_ESCAPE, false, true, true));
-    assert(gamepad_ui_passthrough_peek_request(&layer, &native));
-    assert(!native);
+    assert(!gamepad_ui_passthrough_peek_request(&layer, &native));
+    assert(gamepad_ui_passthrough_active(&layer));
 }
 
 static void layer_is_apex_joystick_only_and_context_exit_is_safe(void)
@@ -108,7 +108,7 @@ static void rapid_toggle_coalesces_to_the_latest_requested_layer(void)
 int main(void)
 {
     tab_release_enters_and_leaves_native_ui_layer();
-    escape_release_exits_but_never_enters_native_ui_layer();
+    escape_never_changes_the_native_ui_layer();
     layer_is_apex_joystick_only_and_context_exit_is_safe();
     rapid_toggle_coalesces_to_the_latest_requested_layer();
     return 0;

@@ -9,19 +9,19 @@ enum {
     PM_GAMEPAD_SNAPSHOT_HEADER_SIZE = 6,
     PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE = 3,
     PM_GAMEPAD_SNAPSHOT_TUNING_SIZE = 10,
-    /* This is an opinionated mouse-look preset, not a calibration screen.
-     * One-count 1000 Hz reports must already clear Apex's controller response
-     * floor, while ordinary hand motion must reach the full stick range. */
+    /* Apex needs more velocity than GP2040-CE's generic 5x default, but the
+     * speed must come from linear gain and a bounded USB hold rather than a
+     * large floor that turns every one-count sample into the same step. */
     PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 4096,
-    PM_GAMEPAD_DEFAULT_DEADZONE = 10000,
+    PM_GAMEPAD_DEFAULT_DEADZONE = 0,
     PM_GAMEPAD_DEFAULT_CURVE_Q8_8 = 256,
     PM_GAMEPAD_DEFAULT_RADIAL_MAX = 32767,
     PM_GAMEPAD_PREVIOUS_SENSITIVITY_Q8_8 = 256,
     PM_GAMEPAD_PREVIOUS_DEADZONE = 0,
     PM_GAMEPAD_INTERMEDIATE_SENSITIVITY_Q8_8 = 1024,
     PM_GAMEPAD_INTERMEDIATE_DEADZONE = 3000,
-    PM_GAMEPAD_LAST_TUNED_SENSITIVITY_Q8_8 = 4096,
-    PM_GAMEPAD_LAST_TUNED_DEADZONE = 0,
+    PM_GAMEPAD_LAST_AUTOMATIC_SENSITIVITY_Q8_8 = 4096,
+    PM_GAMEPAD_LAST_AUTOMATIC_DEADZONE = 10000,
 };
 
 static const pm_gamepad_mapping_entry_t DEFAULT_ENTRIES[] = {
@@ -46,7 +46,7 @@ static const pm_gamepad_mapping_entry_t DEFAULT_ENTRIES[] = {
     {PM_GAMEPAD_TARGET_DPAD_RIGHT, PM_GAMEPAD_SOURCE_KEY_ARROW_RIGHT},
     {PM_GAMEPAD_TARGET_BACK, PM_GAMEPAD_SOURCE_KEY_M},
     {PM_GAMEPAD_TARGET_START, PM_GAMEPAD_SOURCE_KEY_TAB},
-    {PM_GAMEPAD_TARGET_START, PM_GAMEPAD_SOURCE_KEY_ESCAPE},
+    {PM_GAMEPAD_TARGET_BACK, PM_GAMEPAD_SOURCE_KEY_ESCAPE},
 };
 
 _Static_assert(sizeof(DEFAULT_ENTRIES) / sizeof(DEFAULT_ENTRIES[0]) == 22U,
@@ -335,15 +335,15 @@ bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
         PM_GAMEPAD_INTERMEDIATE_SENSITIVITY_Q8_8;
     intermediate.deadzone = PM_GAMEPAD_INTERMEDIATE_DEADZONE;
 
-    /* The previous field test explicitly stored 16x/zero-floor after the
-     * binding map had already been customized. Preserve those bindings and
-     * migrate only that known tuning preset to the automatic response. */
-    if (mapping->sensitivity_q8_8 ==
-            PM_GAMEPAD_LAST_TUNED_SENSITIVITY_Q8_8 &&
-        mapping->deadzone == PM_GAMEPAD_LAST_TUNED_DEADZONE &&
+    /* Preserve customized bindings while replacing only the two exact
+     * response presets shipped during field testing. */
+    if ((mapping->sensitivity_q8_8 ==
+              PM_GAMEPAD_LAST_AUTOMATIC_SENSITIVITY_Q8_8 &&
+         mapping->deadzone == PM_GAMEPAD_LAST_AUTOMATIC_DEADZONE) &&
         mapping->curve_q8_8 == PM_GAMEPAD_DEFAULT_CURVE_Q8_8 &&
         mapping->radial_max == PM_GAMEPAD_DEFAULT_RADIAL_MAX &&
         mapping->flags == 0U && mapping->reserved == 0U) {
+        mapping->sensitivity_q8_8 = PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8;
         mapping->deadzone = PM_GAMEPAD_DEFAULT_DEADZONE;
         ++mapping->revision;
         return true;

@@ -241,6 +241,8 @@ class GamepadBinderRenderer(
         state.candidate?.let { candidate ->
             label(canvas, "Captured: ${sourceLabel(candidate.source)}", left, y + dp(15f), 10f, TEXT)
             y += dp(22f)
+            label(canvas, "Adds input; existing bindings stay", left, y + dp(12f), 9f, MUTED)
+            y += dp(18f)
             val half = (right - left - dp(6f)) / 2f
             button(
                 canvas,

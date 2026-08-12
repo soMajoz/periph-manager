@@ -27,7 +27,7 @@ typedef struct {
     bool latest_base_known;
 } xinput_output_t;
 
-enum { XINPUT_TRANSIENT_HOLD_MS = 8 };
+enum { XINPUT_TRANSIENT_HOLD_MS = 16 };
 
 #ifdef __cplusplus
 extern "C" {

@@ -99,8 +99,9 @@ class GamepadBinderState {
 
     fun candidateIsDuplicate(): Boolean {
         val current = candidate ?: return false
-        val sources = confirmed?.entries.orEmpty().filter { it.target == current.target }
-        return sources.size == 1 && sources.single().source == current.source
+        return confirmed?.entries.orEmpty().any {
+            it.target == current.target && it.source == current.source
+        }
     }
 
     fun applyCandidate(): GamepadBinderExternalAction {
@@ -109,7 +110,7 @@ class GamepadBinderState {
         val revision = beginMutation()
         candidate = null
         return GamepadBinderExternalAction.Mutate(
-            GamepadMutation.replaceTarget(revision, current.target, current.source),
+            GamepadMutation.add(revision, current.target, current.source),
         )
     }
 

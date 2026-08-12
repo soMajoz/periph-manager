@@ -109,11 +109,11 @@ static void test_transient_mouse_vector_precedes_newer_neutral_snapshot(void) {
     assert(report.right_x == movement.right_x);
     assert(report.right_y == movement.right_y);
     assert(report.buttons1 == held.buttons1);
-    assert(!xinput_output_take_at(&output, 17U, &report));
-    assert(xinput_output_take_at(&output, 18U, &report));
+    assert(!xinput_output_take_at(&output, 25U, &report));
+    assert(xinput_output_take_at(&output, 26U, &report));
     assert(report.right_x == 0 && report.right_y == 0);
     assert(report.buttons1 == held.buttons1);
-    assert(!xinput_output_take_at(&output, 19U, &report));
+    assert(!xinput_output_take_at(&output, 27U, &report));
 }
 
 static void test_transient_vectors_coalesce_to_latest_stick_state(void) {
@@ -164,8 +164,8 @@ static void test_continuous_transients_never_insert_zero_between_samples(void) {
         &output, 12U, 3U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
     assert(xinput_output_take_at(&output, 12U, &report));
     assert(report.right_x == -11000 && report.right_y == 7000);
-    assert(!xinput_output_take_at(&output, 19U, &report));
-    assert(xinput_output_take_at(&output, 20U, &report));
+    assert(!xinput_output_take_at(&output, 27U, &report));
+    assert(xinput_output_take_at(&output, 28U, &report));
     assert(report.right_x == 0 && report.right_y == 0);
 }
 

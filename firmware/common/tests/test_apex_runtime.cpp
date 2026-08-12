@@ -393,18 +393,20 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     // Joystick mode emits the exact same relative jitter deltas as Mouse
     // mode; mapping/orientation happens once in gamepad_runtime.
     expect_gamepad_output(0, -3, 3, 0);
-    expect_no_gamepad_output(999);
-    expect_gamepad_output(1000, 3, -3, 0);
-    expect_no_gamepad_output(1999);
-    expect_gamepad_output(2000, 0, 0, 0);
-    expect_no_gamepad_output(2999);
-    expect_gamepad_output(3000, -4, 4, 0);
+    expect_no_gamepad_output(5999);
+    expect_gamepad_output(6000, 3, -3, 0);
+    expect_no_gamepad_output(11999);
+    expect_gamepad_output(12000, 0, 0, 0);
+    expect_no_gamepad_output(13999);
+    // The next pair begins in the opposite direction. This cancels any
+    // sub-frame timing bias over two cycles instead of accumulating drift.
+    expect_gamepad_output(14000, 4, -4, 0);
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.
-    physical_mouse_joystick(1, 9, 7, 0, 2001);
-    expect_gamepad_output(2001, 0, 0, 0);
-    expect_no_gamepad_output(3000);
+    physical_mouse_joystick(1, 9, 7, 0, 14001);
+    expect_gamepad_output(14001, 0, 0, 0);
+    expect_no_gamepad_output(15000);
 }
 
 void test_joystick_keyboard_edges_expose_mapped_target_bits()

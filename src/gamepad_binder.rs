@@ -176,12 +176,10 @@ impl GamepadBinderState {
             return false;
         };
         self.confirmed.as_ref().is_some_and(|snapshot| {
-            let sources: Vec<_> = snapshot
-                .entries
-                .iter()
-                .filter(|entry| entry.target == candidate.target)
-                .collect();
-            sources.len() == 1 && sources[0].source == candidate.source
+            snapshot.entries.iter().any(|entry| {
+                entry.target == candidate.target &&
+                    entry.source == candidate.source
+            })
         })
     }
 
@@ -195,7 +193,7 @@ impl GamepadBinderState {
         let revision = self.begin_mutation()?;
         self.candidate = None;
         Ok(GamepadBinderAction::Mutate(
-            GamepadMutation::replace_target(revision, candidate.target, candidate.source),
+            GamepadMutation::add(revision, candidate.target, candidate.source),
         ))
     }
 
@@ -844,6 +842,7 @@ fn render_panel(
                 ui.separator();
                 if let Some(candidate) = state.candidate {
                     ui.label(format!("Captured: {}", source_label(candidate.source)));
+                    ui.label("This input will be added; existing bindings stay assigned.");
                     ui.horizontal(|ui| {
                         if ui.button("Apply").clicked() {
                             push_result(actions, state.apply_candidate(), state);
