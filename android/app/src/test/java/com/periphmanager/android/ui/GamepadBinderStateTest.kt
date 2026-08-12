@@ -20,7 +20,7 @@ class GamepadBinderStateTest {
         val state = GamepadBinderState()
         state.open(snapshot(12, 26 to 0x0301))
         assertEquals(null, state.useMouseLook())
-        assertEquals(26, state.selected?.value)
+        assertEquals(1, state.selected?.value)
 
         val withoutMouse = snapshot(13)
         state.open(withoutMouse)
@@ -28,6 +28,10 @@ class GamepadBinderStateTest {
         assertEquals(GamepadMutationOperation.REPLACE_TARGET, action.mutation.operation)
         assertEquals(26, action.mutation.target?.value)
         assertEquals(0x0301, action.mutation.source?.value)
+
+        state.rejectPending("test")
+        state.select(GamepadTargetId(26))
+        assertFails { state.beginCapture() }
     }
 
     @Test
@@ -84,13 +88,14 @@ class GamepadBinderStateTest {
         val state = GamepadBinderState()
         state.open(snapshot(20))
         state.startMapAll(geometry)
-        assertEquals(geometry.focusOrder, state.mapAllOrder)
-        assertEquals(geometry.focusOrder.first(), state.mapAllTarget?.value)
+        val discreteOrder = geometry.focusOrder.filterNot { it == 26 }
+        assertEquals(discreteOrder, state.mapAllOrder)
+        assertEquals(discreteOrder.first(), state.mapAllTarget?.value)
         state.mapAllSkip()
-        assertEquals(geometry.focusOrder[1], state.mapAllTarget?.value)
+        assertEquals(discreteOrder[1], state.mapAllTarget?.value)
         state.mapAllBack()
-        assertEquals(geometry.focusOrder.first(), state.mapAllTarget?.value)
-        repeat(geometry.focusOrder.size) { state.mapAllSkip() }
+        assertEquals(discreteOrder.first(), state.mapAllTarget?.value)
+        repeat(discreteOrder.size) { state.mapAllSkip() }
         assertTrue(state.mapAllFinished)
         state.cancelMapAll()
         assertFalse(state.mapAllFinished)

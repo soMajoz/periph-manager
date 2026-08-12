@@ -135,6 +135,12 @@ impl GamepadBinderState {
         let target = self
             .selected
             .ok_or_else(|| "Select a controller control first.".to_owned())?;
+        if target.get() == 26 {
+            return Err(
+                "Mouse X/Y is a continuous camera axis; use the dedicated camera assignment."
+                    .to_owned(),
+            );
+        }
         let token = self.allocate_token();
         self.capture_token = Some(token);
         self.capture_target = Some(target);
@@ -188,11 +194,9 @@ impl GamepadBinderState {
         }
         let revision = self.begin_mutation()?;
         self.candidate = None;
-        Ok(GamepadBinderAction::Mutate(GamepadMutation::replace_target(
-            revision,
-            candidate.target,
-            candidate.source,
-        )))
+        Ok(GamepadBinderAction::Mutate(
+            GamepadMutation::replace_target(revision, candidate.target, candidate.source),
+        ))
     }
 
     pub fn cancel_candidate(&mut self) {
@@ -229,7 +233,6 @@ impl GamepadBinderState {
     pub fn use_mouse_look(&mut self) -> Result<Option<GamepadBinderAction>, String> {
         let target = TargetId::new(26)?;
         let source = SourceId::new(0x0301)?;
-        self.select_target(target);
         if self.confirmed.as_ref().is_some_and(|snapshot| {
             let sources: Vec<_> = snapshot
                 .entries
@@ -241,9 +244,9 @@ impl GamepadBinderState {
             return Ok(None);
         }
         let revision = self.begin_mutation()?;
-        Ok(Some(GamepadBinderAction::Mutate(GamepadMutation::replace_target(
-            revision, target, source,
-        ))))
+        Ok(Some(GamepadBinderAction::Mutate(
+            GamepadMutation::replace_target(revision, target, source),
+        )))
     }
 
     pub fn adjust_mouse_sensitivity(
@@ -274,8 +277,7 @@ impl GamepadBinderState {
             .as_ref()
             .ok_or_else(|| "Controller mapping is not synchronized.".to_owned())?;
         let current = snapshot.deadzone;
-        let value = (i32::from(current) + delta)
-            .clamp(0, i32::from(snapshot.radial_max)) as u16;
+        let value = (i32::from(current) + delta).clamp(0, i32::from(snapshot.radial_max)) as u16;
         if value == current {
             return Ok(None);
         }
@@ -349,7 +351,12 @@ impl GamepadBinderState {
     }
 
     pub fn start_map_all(&mut self, geometry: &GamepadGeometry) {
-        self.map_all_order = geometry.focus_order.clone();
+        self.map_all_order = geometry
+            .focus_order
+            .iter()
+            .copied()
+            .filter(|target| *target != 26)
+            .collect();
         self.map_all_index = (!self.map_all_order.is_empty()).then_some(0);
         self.map_all_finished = self.map_all_order.is_empty();
         if let Some(target) = self.map_all_target() {
@@ -759,7 +766,9 @@ fn render_panel(
                                 .entries
                                 .iter()
                                 .filter(|entry| entry.target.get() == 26);
-                            sources.next().is_some_and(|entry| entry.source.get() == 0x0301)
+                            sources
+                                .next()
+                                .is_some_and(|entry| entry.source.get() == 0x0301)
                                 && sources.next().is_none()
                         });
                         let label = if configured {
@@ -784,8 +793,8 @@ fn render_panel(
                             ui.label(format!(
                                 "Camera response: {:.1}x · minimum {:.0}%",
                                 f32::from(snapshot.sensitivity_q8_8) / 256.0,
-                                f32::from(snapshot.deadzone) * 100.0 /
-                                    f32::from(snapshot.radial_max),
+                                f32::from(snapshot.deadzone) * 100.0
+                                    / f32::from(snapshot.radial_max),
                             ));
                             ui.horizontal(|ui| {
                                 for (label, sensitivity, delta) in [
@@ -848,6 +857,8 @@ fn render_panel(
                     if ui.button("Cancel capture").clicked() {
                         actions.push(state.cancel_capture());
                     }
+                } else if selected.get() == 26 {
+                    ui.label("Mouse X/Y is assigned through the camera control above.");
                 } else if ui
                     .add_enabled(
                         state.fresh && state.pending_revision.is_none(),

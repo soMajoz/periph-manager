@@ -74,6 +74,9 @@ class GamepadBinderState {
     fun beginCapture(): GamepadBinderExternalAction {
         ensureMutable()
         val target = checkNotNull(selected) { "Select a controller control first." }
+        require(target.value != 26) {
+            "Mouse X/Y is a continuous camera axis; use the dedicated camera assignment."
+        }
         captureTarget = target
         candidate = null
         lastError = null
@@ -134,7 +137,6 @@ class GamepadBinderState {
     fun useMouseLook(): GamepadBinderExternalAction? {
         val target = GamepadTargetId(26)
         val source = GamepadSourceId(0x0301)
-        select(target)
         val sources = confirmed?.entries.orEmpty().filter { it.target == target }
         if (sources.size == 1 && sources.single().source == source) {
             return null
@@ -209,7 +211,7 @@ class GamepadBinderState {
     }
 
     fun startMapAll(geometry: GamepadGeometry) {
-        mapAllOrder = geometry.focusOrder.toList()
+        mapAllOrder = geometry.focusOrder.filterNot { it == 26 }
         mapAllIndex = if (mapAllOrder.isEmpty()) null else 0
         mapAllFinished = mapAllOrder.isEmpty()
         mapAllTarget?.let(::select)

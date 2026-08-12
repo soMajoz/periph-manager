@@ -183,7 +183,7 @@ fn right_stick_mouse_look_is_an_explicit_idempotent_assignment() {
     state.open(Some(snapshot(12, &[(26, 0x0301)])));
 
     assert!(state.use_mouse_look().unwrap().is_none());
-    assert_eq!(state.selected_target().unwrap().get(), 26);
+    assert_eq!(state.selected_target().unwrap().get(), 1);
 
     let without_mouse = snapshot(13, &[]);
     state.open(Some(without_mouse));
@@ -195,6 +195,9 @@ fn right_stick_mouse_look_is_an_explicit_idempotent_assignment() {
         }
         other => panic!("expected explicit mouse-look mutation, got {other:?}"),
     }
+
+    state.select_target(TargetId::new(26).unwrap());
+    assert!(state.begin_capture().is_err());
 }
 
 #[test]

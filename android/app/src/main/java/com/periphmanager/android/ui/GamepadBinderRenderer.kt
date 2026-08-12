@@ -237,6 +237,7 @@ class GamepadBinderRenderer(
             }
         }
 
+        val continuousMouseAxis = selected?.value == 26
         state.candidate?.let { candidate ->
             label(canvas, "Captured: ${sourceLabel(candidate.source)}", left, y + dp(15f), 10f, TEXT)
             y += dp(22f)
@@ -261,6 +262,15 @@ class GamepadBinderRenderer(
                     RectF(left, y, right, y + dp(32f)),
                     "CANCEL CAPTURE",
                     GamepadBinderTap.CancelCapture,
+                )
+            } else if (continuousMouseAxis) {
+                label(
+                    canvas,
+                    "MOUSE X/Y USES THE CAMERA ASSIGNMENT ABOVE",
+                    left,
+                    y + dp(20f),
+                    9f,
+                    MUTED,
                 )
             } else {
                 button(
