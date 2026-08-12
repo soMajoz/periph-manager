@@ -38,10 +38,13 @@ constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
 constexpr int64_t JITTER_GAMEPAD_DWELL_US = 4000;
-/* One physical mouse count at the approved Apex ALC 500/500 profile and
- * native sensitivity 5 translates to about 1778 stick units for a 4 ms
- * controller frame. Keep generated jitter in that same angular scale. */
-constexpr int16_t JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT = 1800;
+/* A relative mouse delta is an instantaneous displacement, but an XInput
+ * stick value is angular velocity held for a complete controller frame and
+ * then processed by Apex response/aim-assist. A direct angular conversion
+ * therefore produces a visibly oversized shake in game. Keep the controller
+ * pattern in a conservative 1152..1920-unit band while preserving the same
+ * balanced outward/return cadence as the mouse path. */
+constexpr int16_t JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT = 384;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};

@@ -393,6 +393,40 @@ static void test_apex_jitter_uses_an_independent_generated_stick_layer(void) {
     complete(&runtime, output);
 }
 
+static void test_generated_forward_does_not_bias_physical_air_strafe(void) {
+    gamepad_runtime_t runtime = {};
+    pm_hid_keyboard_report_t keyboard = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+
+    // Reproduce the movement sequence overlap: the physical keyboard already
+    // holds W+A while Apex also owns a generated W phase.
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
+    keyboard.bytes[3] = PM_GAMEPAD_SOURCE_KEY_A;
+    (void)gamepad_runtime_on_keyboard(&runtime, &keyboard, false);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.left_x < 0 && state.left_y > 0);
+    complete(&runtime, output);
+
+    ApexGamepadOutput movement = {};
+    movement.target_bits = APEX_GAMEPAD_TARGET_W;
+    movement.pending = true;
+    assert(gamepad_runtime_set_apex_layer(&runtime, &movement));
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.left_x < 0 && state.left_y > 0);
+    // Generated W must not be added a second time and turn an intended 45
+    // degree air strafe into an almost-forward vector.
+    const int32_t diagonal_error =
+        state.left_y + static_cast<int32_t>(state.left_x);
+    assert(diagonal_error >= -1 && diagonal_error <= 1);
+    complete(&runtime, output);
+}
+
 static void test_translated_mouse_and_apex_jitter_are_composed_each_frame(void) {
     gamepad_runtime_t runtime = {};
     gamepad_runtime_tx_frame_t output;
@@ -440,6 +474,7 @@ int main() {
     test_button_release_precedes_a_newer_repress();
     test_inventory_layer_keeps_xinput_and_maps_mouse_controls();
     test_apex_jitter_uses_an_independent_generated_stick_layer();
+    test_generated_forward_does_not_bias_physical_air_strafe();
     test_translated_mouse_and_apex_jitter_are_composed_each_frame();
     return 0;
 }

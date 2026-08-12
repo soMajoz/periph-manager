@@ -26,6 +26,27 @@ bool physical_mouse_look_enabled(const pm_gamepad_mapping_t *mapping)
     return false;
 }
 
+void compose_left_stick_physical_priority(
+    const pm_gamepad_state_t *physical,
+    const pm_gamepad_state_t *generated,
+    uint16_t radial_max,
+    int16_t *out_x,
+    int16_t *out_y)
+{
+    /* Generated movement sequences supplement real input; they must never
+     * add the same direction twice. In particular physical W+A plus a
+     * generated W used to become a strongly forward-biased vector after the
+     * radial clamp. Select the physical value on every occupied axis and use
+     * generated movement only where the user is neutral. This also lets S
+     * cancel/override a generated W immediately. */
+    const int16_t selected_x = physical->left_x != 0
+        ? physical->left_x : generated->left_x;
+    const int16_t selected_y = physical->left_y != 0
+        ? physical->left_y : generated->left_y;
+    pm_gamepad_radial_compose(
+        selected_x, selected_y, 0, 0, radial_max, out_x, out_y);
+}
+
 void compose_from_physical(const gamepad_runtime_t *runtime,
                            const pm_gamepad_physical_t *input,
                            pm_gamepad_state_t *output)
@@ -72,9 +93,8 @@ void compose_from_physical(const gamepad_runtime_t *runtime,
         physical.left_trigger, runtime->generated.left_trigger);
     output->right_trigger = pm_gamepad_saturating_add_u8(
         physical.right_trigger, runtime->generated.right_trigger);
-    pm_gamepad_radial_compose(
-        physical.left_x, physical.left_y,
-        runtime->generated.left_x, runtime->generated.left_y,
+    compose_left_stick_physical_priority(
+        &physical, &runtime->generated,
         runtime->mapping.radial_max,
         &output->left_x, &output->left_y);
     pm_gamepad_radial_compose(
