@@ -64,7 +64,7 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     pm_gamepad_mapping_defaults(&mapping);
     assert(mapping.revision == 1U);
     assert(mapping.count == 22U);
-    assert(mapping.sensitivity_q8_8 == 8192U);
+    assert(mapping.sensitivity_q8_8 == 1280U);
     assert(mapping.deadzone == 0U);
     assert(mapping.curve_q8_8 == 256U);
     assert(mapping.radial_max == 32767U);
@@ -182,7 +182,7 @@ static void test_only_exact_legacy_defaults_are_upgraded(void) {
     previous.deadzone = 0U;
     assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
     assert(previous.revision == 20U);
-    assert(previous.sensitivity_q8_8 == 8192U);
+    assert(previous.sensitivity_q8_8 == 1280U);
     assert(previous.deadzone == 0U);
 
     pm_gamepad_mapping_defaults(&previous);
@@ -193,7 +193,7 @@ static void test_only_exact_legacy_defaults_are_upgraded(void) {
     assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
     assert(previous.revision == 23U);
     assert(previous.entries[0].source == PM_GAMEPAD_SOURCE_KEY_ARROW_UP);
-    assert(previous.sensitivity_q8_8 == 8192U);
+    assert(previous.sensitivity_q8_8 == 1280U);
     assert(previous.deadzone == 0U);
 
     pm_gamepad_mapping_defaults(&previous);
@@ -202,7 +202,7 @@ static void test_only_exact_legacy_defaults_are_upgraded(void) {
     previous.deadzone = 3000U;
     assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
     assert(previous.revision == 21U);
-    assert(previous.sensitivity_q8_8 == 8192U);
+    assert(previous.sensitivity_q8_8 == 1280U);
     assert(previous.deadzone == 0U);
 
     pm_gamepad_mapping_defaults(&previous);
@@ -211,9 +211,20 @@ static void test_only_exact_legacy_defaults_are_upgraded(void) {
     previous.deadzone = 0U;
     assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
     assert(previous.revision == 22U);
-    assert(previous.sensitivity_q8_8 == 8192U);
+    assert(previous.sensitivity_q8_8 == 1280U);
     assert(previous.deadzone == 0U);
     assert(!pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
+
+    pm_gamepad_mapping_defaults(&previous);
+    previous.revision = 23U;
+    previous.entries[0].source = PM_GAMEPAD_SOURCE_KEY_ARROW_UP;
+    previous.sensitivity_q8_8 = 8192U;
+    previous.flags = PM_GAMEPAD_TUNING_INVERT_X;
+    assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
+    assert(previous.revision == 24U);
+    assert(previous.entries[0].source == PM_GAMEPAD_SOURCE_KEY_ARROW_UP);
+    assert(previous.sensitivity_q8_8 == 1280U);
+    assert(previous.flags == PM_GAMEPAD_TUNING_INVERT_X);
 
     pm_gamepad_mapping_defaults(&previous);
     previous.revision = 71U;
@@ -223,7 +234,7 @@ static void test_only_exact_legacy_defaults_are_upgraded(void) {
     assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
     assert(previous.revision == 72U);
     assert(previous.entries[0].source == PM_GAMEPAD_SOURCE_KEY_ARROW_UP);
-    assert(previous.sensitivity_q8_8 == 8192U);
+    assert(previous.sensitivity_q8_8 == 1280U);
     assert(previous.deadzone == 0U);
 
     make_legacy_default(&customized);
@@ -322,7 +333,7 @@ static void test_remove_clear_and_reset_operations(void) {
         0U, 0U, &next, &validation));
     assert(next.revision == current.revision + 1U);
     assert(next.count == 22U);
-    assert(next.sensitivity_q8_8 == 8192U);
+    assert(next.sensitivity_q8_8 == 1280U);
     assert(next.deadzone == 0U);
     assert(contains_pair(&next, PM_GAMEPAD_TARGET_X,
                          PM_GAMEPAD_SOURCE_KEY_E));
@@ -462,11 +473,11 @@ static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
     physical.mouse_x = 1;
     physical.mouse_y = 0;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x == 8192);
+    assert(state.right_x == 1280);
     assert(state.right_y == 0);
     physical.mouse_x = 2;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x == 16384);
+    assert(state.right_x == 2560);
     assert(state.right_y == 0);
 }
 

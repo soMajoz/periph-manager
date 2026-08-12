@@ -9,8 +9,7 @@ enum {
     PM_GAMEPAD_CRC_OFFSET = 18,
     PM_GAMEPAD_CRC_INPUT_OFFSET = 1,
     PM_GAMEPAD_CRC_INPUT_LENGTH = 17,
-    PM_GAMEPAD_VALID_FLAGS = PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER |
-                             PM_GAMEPAD_FRAME_FLAG_TRANSIENT,
+    PM_GAMEPAD_VALID_FLAGS = PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER,
 };
 
 static void write_i16_le(uint8_t *destination, int16_t value) {
@@ -94,8 +93,6 @@ bool pm_gamepad_frame_encode(uint16_t sequence,
     if (state == NULL || frame == NULL ||
         (flags & (uint8_t)~PM_GAMEPAD_VALID_FLAGS) != 0U ||
         ((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U &&
-         (flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U) ||
-        ((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U &&
          !pm_gamepad_is_neutral(state))) {
         return false;
     }
@@ -167,8 +164,6 @@ pm_gamepad_parse_result_t pm_gamepad_parser_consume(
     if (expected_crc != actual_crc ||
         (parser->bytes[5] & (uint8_t)~PM_GAMEPAD_VALID_FLAGS) != 0U ||
         ((parser->bytes[5] & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U &&
-         (parser->bytes[5] & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U) ||
-        ((parser->bytes[5] & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U &&
          !pm_gamepad_is_neutral(&decoded_state)) ||
         (parser->sequence_known &&
          !sequence_is_newer(decoded_sequence, parser->last_sequence))) {
@@ -205,8 +200,7 @@ bool pm_gamepad_mailbox_publish(pm_gamepad_mailbox_t *mailbox,
         return false;
     }
     if ((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U) {
-        if ((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U ||
-            !pm_gamepad_is_neutral(state) || mailbox->barrier_pending) {
+        if (!pm_gamepad_is_neutral(state) || mailbox->barrier_pending) {
             return false;
         }
         mailbox->barrier = *state;

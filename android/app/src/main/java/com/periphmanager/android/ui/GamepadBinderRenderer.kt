@@ -29,7 +29,6 @@ sealed interface GamepadBinderTap {
     data object BeginCapture : GamepadBinderTap
     data object UseMouseLook : GamepadBinderTap
     data class AdjustSensitivity(val delta: Int) : GamepadBinderTap
-    data class AdjustDeadzone(val delta: Int) : GamepadBinderTap
     data object CancelCapture : GamepadBinderTap
     data object ApplyCandidate : GamepadBinderTap
     data object DiscardCandidate : GamepadBinderTap
@@ -173,9 +172,8 @@ class GamepadBinderRenderer(
                 if (snapshot != null) {
                     label(
                         canvas,
-                        "LOOK %.1fx · FLOOR %.0f%%".format(
+                        "ALC 0/1/0 · NATIVE %.1f".format(
                             snapshot.sensitivityQ8_8 / 256f,
-                            snapshot.deadzone * 100f / snapshot.radialMax,
                         ),
                         left,
                         y + dp(15f),
@@ -184,12 +182,10 @@ class GamepadBinderRenderer(
                     )
                     val controlsLeft = right - dp(168f)
                     val gap = dp(3f)
-                    val width = (right - controlsLeft - gap * 3f) / 4f
+                    val width = (right - controlsLeft - gap) / 2f
                     listOf(
                         "S−" to GamepadBinderTap.AdjustSensitivity(-128),
                         "S+" to GamepadBinderTap.AdjustSensitivity(128),
-                        "D−" to GamepadBinderTap.AdjustDeadzone(-500),
-                        "D+" to GamepadBinderTap.AdjustDeadzone(500),
                     ).forEachIndexed { index, item ->
                         val x = controlsLeft + index * (width + gap)
                         button(

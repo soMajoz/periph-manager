@@ -45,7 +45,6 @@ enum class GamepadMutationOperation(val wireId: Int) {
     CLEAR_TARGET(2),
     RESET_DEFAULTS(3),
     SET_SENSITIVITY(4),
-    SET_DEADZONE(5),
     REPLACE_TARGET(6),
 }
 
@@ -69,8 +68,6 @@ data class GamepadMutation(
                 require(target == null && source == null && value == null) { "Reset mutation has no target or source" }
             GamepadMutationOperation.SET_SENSITIVITY ->
                 require(target == null && source == null && value in 16..8192) { "Invalid camera sensitivity" }
-            GamepadMutationOperation.SET_DEADZONE ->
-                require(target == null && source == null && value in 0..Short.MAX_VALUE) { "Invalid camera floor" }
         }
     }
 
@@ -96,8 +93,6 @@ data class GamepadMutation(
         fun setSensitivity(expectedRevision: Long, value: Int) =
             GamepadMutation(expectedRevision, GamepadMutationOperation.SET_SENSITIVITY, value = value)
 
-        fun setDeadzone(expectedRevision: Long, value: Int) =
-            GamepadMutation(expectedRevision, GamepadMutationOperation.SET_DEADZONE, value = value)
     }
 }
 

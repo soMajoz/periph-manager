@@ -7,19 +7,23 @@
 
 namespace {
 
-int16_t accumulate_i16(int16_t current, int32_t delta)
-{
-    const int64_t value = static_cast<int64_t>(current) + delta;
-    if (value > INT16_MAX) return INT16_MAX;
-    if (value < INT16_MIN) return INT16_MIN;
-    return static_cast<int16_t>(value);
-}
-
 int8_t edge_sign(int32_t value)
 {
     if (value > 0) return 1;
     if (value < 0) return -1;
     return 0;
+}
+
+bool physical_mouse_look_enabled(const pm_gamepad_mapping_t *mapping)
+{
+    if (mapping == nullptr) return false;
+    for (uint8_t index = 0U; index < mapping->count; ++index) {
+        if (mapping->entries[index].target == PM_GAMEPAD_TARGET_RS_VECTOR &&
+            mapping->entries[index].source == PM_GAMEPAD_SOURCE_MOUSE_XY) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void compose_from_physical(const gamepad_runtime_t *runtime,
@@ -29,16 +33,12 @@ void compose_from_physical(const gamepad_runtime_t *runtime,
     pm_gamepad_state_t physical = {};
     pm_gamepad_mapping_apply(&runtime->mapping, input, &physical);
     if (runtime->inventory_layer_active) {
-        int16_t cursor_x = 0;
-        int16_t cursor_y = 0;
-        pm_gamepad_mapping_mouse_vector(
-            &runtime->mapping, input->mouse_x, input->mouse_y,
-            &cursor_x, &cursor_y);
         physical.right_x = 0;
         physical.right_y = 0;
-        if (cursor_x != 0 || cursor_y != 0) {
-            physical.left_x = cursor_x;
-            physical.left_y = cursor_y;
+        if (runtime->physical_look_x != 0 ||
+            runtime->physical_look_y != 0) {
+            physical.left_x = runtime->physical_look_x;
+            physical.left_y = runtime->physical_look_y;
         }
         physical.left_trigger = 0;
         physical.right_trigger = 0;
@@ -48,6 +48,9 @@ void compose_from_physical(const gamepad_runtime_t *runtime,
         if ((input->mouse_buttons & 0x02U) != 0U) {
             physical.buttons2 |= PM_GAMEPAD_B2_B;
         }
+    } else if (physical_mouse_look_enabled(&runtime->mapping)) {
+        physical.right_x = runtime->physical_look_x;
+        physical.right_y = runtime->physical_look_y;
     }
     output->buttons1 = static_cast<uint8_t>(
         physical.buttons1 | runtime->generated.buttons1);
@@ -168,35 +171,10 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
     pm_gamepad_state_t state = {};
     uint8_t flags = 0U;
 
-    const bool use_mouse_transient =
-        runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE &&
-        !runtime->mailbox.barrier_pending &&
-        runtime->mouse_transient_pending;
     const bool use_release =
-        !use_mouse_transient &&
         runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE &&
         !runtime->mailbox.barrier_pending && runtime->release_pending;
-    if (use_mouse_transient) {
-        /* A transient frame is an overlay, not a full controller snapshot.
-         * Physical buttons/keys and generated Apex state already live in the
-         * regular base mailbox. Keeping them out of this frame lets RP2040
-         * refresh jitter while retaining only the relative mouse vector. */
-        pm_gamepad_physical_t accumulated = {};
-        accumulated.mouse_x = runtime->pending_mouse_x;
-        accumulated.mouse_y = runtime->pending_mouse_y;
-        accumulated.wheel_vertical = runtime->pending_wheel_vertical;
-        accumulated.wheel_horizontal = runtime->pending_wheel_horizontal;
-        pm_gamepad_mapping_apply(&runtime->mapping, &accumulated, &state);
-        if (runtime->inventory_layer_active) {
-            state.left_x = state.right_x;
-            state.left_y = state.right_y;
-            state.right_x = 0;
-            state.right_y = 0;
-            state.left_trigger = 0;
-            state.right_trigger = 0;
-        }
-        flags = PM_GAMEPAD_FRAME_FLAG_TRANSIENT;
-    } else if (use_release) {
+    if (use_release) {
         state = runtime->release_state;
         runtime->inflight_uses_release = true;
     } else {
@@ -215,13 +193,6 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
     frame->kind = GAMEPAD_RUNTIME_TX_GAMEPAD;
     frame->safety_neutral =
         (flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U;
-    if (use_mouse_transient) {
-        runtime->pending_mouse_x = 0;
-        runtime->pending_mouse_y = 0;
-        runtime->pending_wheel_vertical = 0;
-        runtime->pending_wheel_horizontal = 0;
-        runtime->mouse_transient_pending = false;
-    }
     return true;
 }
 
@@ -231,6 +202,7 @@ void gamepad_runtime_init(gamepad_runtime_t *runtime, bool joystick)
 {
     if (runtime == nullptr) return;
     memset(runtime, 0, sizeof(*runtime));
+    apex_look_translator_init(&runtime->look_translator);
     pm_gamepad_mapping_defaults(&runtime->mapping);
     pm_gamepad_mailbox_init(&runtime->mailbox);
     const pm_gamepad_state_t neutral = {};
@@ -276,11 +248,10 @@ bool gamepad_runtime_set_mode(gamepad_runtime_t *runtime, bool joystick)
     candidate.physical.mouse_y = 0;
     candidate.physical.wheel_vertical = 0;
     candidate.physical.wheel_horizontal = 0;
-    candidate.pending_mouse_x = 0;
-    candidate.pending_mouse_y = 0;
-    candidate.pending_wheel_vertical = 0;
-    candidate.pending_wheel_horizontal = 0;
-    candidate.mouse_transient_pending = false;
+    apex_look_translator_init(&candidate.look_translator);
+    candidate.physical_look_x = 0;
+    candidate.physical_look_y = 0;
+    candidate.wheel_release_pending = false;
     candidate.inventory_layer_active = false;
     pm_gamepad_mailbox_init(&candidate.mailbox);
     if (!pm_gamepad_mailbox_publish(
@@ -345,35 +316,31 @@ bool gamepad_runtime_on_mouse(gamepad_runtime_t *runtime,
     if (runtime == nullptr) return false;
     runtime->physical.mouse_buttons = disconnect ? 0U : buttons;
     if (runtime->mode == GAMEPAD_RUNTIME_MODE_JOYSTICK && !disconnect) {
-        runtime->pending_mouse_x = accumulate_i16(
-            runtime->pending_mouse_x, x);
-        runtime->pending_mouse_y = accumulate_i16(
-            runtime->pending_mouse_y, y);
-        runtime->pending_wheel_vertical = edge_sign(
-            static_cast<int32_t>(runtime->pending_wheel_vertical) +
-            edge_sign(wheel));
-        runtime->pending_wheel_horizontal = edge_sign(
-            static_cast<int32_t>(runtime->pending_wheel_horizontal) +
-            edge_sign(pan));
-        runtime->mouse_transient_pending =
-            runtime->pending_mouse_x != 0 ||
-            runtime->pending_mouse_y != 0 ||
-            runtime->pending_wheel_vertical != 0 ||
-            runtime->pending_wheel_horizontal != 0;
+        if (runtime->inventory_layer_active ||
+            physical_mouse_look_enabled(&runtime->mapping)) {
+            apex_look_translator_add(&runtime->look_translator, x, y);
+        }
+        if (wheel != 0) {
+            runtime->physical.wheel_vertical = edge_sign(wheel);
+            runtime->wheel_release_pending = true;
+        }
+        if (pan != 0) {
+            runtime->physical.wheel_horizontal = edge_sign(pan);
+            runtime->wheel_release_pending = true;
+        }
     } else if (disconnect) {
-        runtime->pending_mouse_x = 0;
-        runtime->pending_mouse_y = 0;
-        runtime->pending_wheel_vertical = 0;
-        runtime->pending_wheel_horizontal = 0;
-        runtime->mouse_transient_pending = false;
+        apex_look_translator_init(&runtime->look_translator);
+        runtime->physical_look_x = 0;
+        runtime->physical_look_y = 0;
+        runtime->wheel_release_pending = false;
     }
-    /* Relative mouse axes live only in the accumulator above.  Keeping them
-     * out of the latest-state mailbox prevents a following zero report from
-     * erasing motion before D5 is transmitted. */
+    /* Relative mouse axes are accumulated by the 250 Hz translator. */
     runtime->physical.mouse_x = 0;
     runtime->physical.mouse_y = 0;
-    runtime->physical.wheel_vertical = 0;
-    runtime->physical.wheel_horizontal = 0;
+    if (disconnect) {
+        runtime->physical.wheel_vertical = 0;
+        runtime->physical.wheel_horizontal = 0;
+    }
     if (runtime->mode == GAMEPAD_RUNTIME_MODE_JOYSTICK) {
         (void)publish_effective(runtime);
     }
@@ -460,11 +427,10 @@ bool gamepad_runtime_set_inventory_layer(gamepad_runtime_t *runtime,
     if (runtime->inventory_layer_active == active) return true;
     runtime->inventory_layer_active = active;
     memset(&runtime->generated, 0, sizeof(runtime->generated));
-    runtime->pending_mouse_x = 0;
-    runtime->pending_mouse_y = 0;
-    runtime->pending_wheel_vertical = 0;
-    runtime->pending_wheel_horizontal = 0;
-    runtime->mouse_transient_pending = false;
+    apex_look_translator_init(&runtime->look_translator);
+    runtime->physical_look_x = 0;
+    runtime->physical_look_y = 0;
+    runtime->wheel_release_pending = false;
     return publish_effective(runtime);
 }
 
@@ -483,29 +449,52 @@ bool gamepad_runtime_has_pending_tx(const gamepad_runtime_t *runtime)
          runtime->transition != GAMEPAD_RUNTIME_TRANSITION_NONE ||
          runtime->mailbox.barrier_pending ||
          runtime->mailbox.latest_pending ||
-         runtime->mouse_transient_pending ||
          runtime->release_pending ||
          runtime->mailbox.inflight_slot != PM_GAMEPAD_MAILBOX_SLOT_NONE);
 }
 
 bool gamepad_runtime_service(gamepad_runtime_t *runtime, uint32_t now_ms)
 {
+    bool publish = false;
+    int16_t look_x = 0;
+    int16_t look_y = 0;
+
     if (runtime == nullptr ||
         runtime->mode != GAMEPAD_RUNTIME_MODE_JOYSTICK ||
         runtime->transition != GAMEPAD_RUNTIME_TRANSITION_NONE) {
         return false;
     }
+    if (apex_look_translator_service(
+            &runtime->look_translator, now_ms,
+            runtime->mapping.sensitivity_q8_8, &look_x, &look_y)) {
+        if ((runtime->mapping.flags & PM_GAMEPAD_TUNING_INVERT_X) != 0U) {
+            look_x = static_cast<int16_t>(-look_x);
+        }
+        if ((runtime->mapping.flags & PM_GAMEPAD_TUNING_INVERT_Y) != 0U) {
+            look_y = static_cast<int16_t>(-look_y);
+        }
+        publish = look_x != runtime->physical_look_x ||
+                  look_y != runtime->physical_look_y;
+        runtime->physical_look_x = look_x;
+        runtime->physical_look_y = look_y;
+        if (runtime->wheel_release_pending) {
+            runtime->physical.wheel_vertical = 0;
+            runtime->physical.wheel_horizontal = 0;
+            runtime->wheel_release_pending = false;
+            publish = true;
+        }
+    }
     if (!runtime->keepalive_clock_known) {
         runtime->last_keepalive_ms = now_ms;
         runtime->keepalive_clock_known = true;
-        return false;
+        return publish ? publish_effective(runtime) : false;
     }
-    if (static_cast<uint32_t>(now_ms - runtime->last_keepalive_ms) <
+    if (static_cast<uint32_t>(now_ms - runtime->last_keepalive_ms) >=
         GAMEPAD_RUNTIME_KEEPALIVE_MS) {
-        return false;
+        runtime->last_keepalive_ms = now_ms;
+        publish = true;
     }
-    runtime->last_keepalive_ms = now_ms;
-    return publish_effective(runtime);
+    return publish ? publish_effective(runtime) : false;
 }
 
 bool gamepad_runtime_take_tx_frame(gamepad_runtime_t *runtime,

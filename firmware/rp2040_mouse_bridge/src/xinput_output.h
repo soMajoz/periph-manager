@@ -9,26 +9,15 @@
 
 typedef struct {
     pm_gamepad_mailbox_t mailbox;
-    pm_gamepad_state_t transient;
-    pm_gamepad_state_t latest_base;
     pm_xinput_report_t last_report;
     uint32_t last_accepted_ms;
-    uint32_t transient_until_ms;
     uint16_t last_sequence;
     bool sequence_known;
     bool accepted_once;
     bool stale_neutral_queued;
     bool retry_pending;
     bool last_report_valid;
-    bool transient_pending;
-    bool transient_active;
-    bool transient_release_pending;
-    bool base_update_pending;
-    bool latest_base_known;
-    bool transient_left_stick;
 } xinput_output_t;
-
-enum { XINPUT_TRANSIENT_HOLD_MS = 16 };
 
 #ifdef __cplusplus
 extern "C" {

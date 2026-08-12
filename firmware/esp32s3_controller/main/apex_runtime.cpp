@@ -853,9 +853,9 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     }
     if (!changed) return false;
 
-    /* Keep generated jitter separate from the physical mouse transient.  If
-     * their sum were retained by RP2040, one jitter phase would be frozen for
-     * the full mouse visibility window and look like a camera teleport. */
+    /* Keep generated jitter as its own layer. gamepad_runtime composes each
+     * phase with the current translated physical look vector, so user motion
+     * remains authoritative without freezing either source. */
     output->right_x = static_cast<int16_t>(state.gamepad_mouse_x * 4096);
     output->right_y = static_cast<int16_t>(-state.gamepad_mouse_y * 4096);
     output->target_bits = keyboard_gamepad_target_bits();

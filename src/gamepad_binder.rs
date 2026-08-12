@@ -176,10 +176,10 @@ impl GamepadBinderState {
             return false;
         };
         self.confirmed.as_ref().is_some_and(|snapshot| {
-            snapshot.entries.iter().any(|entry| {
-                entry.target == candidate.target &&
-                    entry.source == candidate.source
-            })
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.target == candidate.target && entry.source == candidate.source)
         })
     }
 
@@ -192,9 +192,11 @@ impl GamepadBinderState {
         }
         let revision = self.begin_mutation()?;
         self.candidate = None;
-        Ok(GamepadBinderAction::Mutate(
-            GamepadMutation::add(revision, candidate.target, candidate.source),
-        ))
+        Ok(GamepadBinderAction::Mutate(GamepadMutation::add(
+            revision,
+            candidate.target,
+            candidate.source,
+        )))
     }
 
     pub fn cancel_candidate(&mut self) {
@@ -263,25 +265,6 @@ impl GamepadBinderState {
         let revision = self.begin_mutation()?;
         Ok(Some(GamepadBinderAction::Mutate(
             GamepadMutation::set_sensitivity(revision, value),
-        )))
-    }
-
-    pub fn adjust_mouse_deadzone(
-        &mut self,
-        delta: i32,
-    ) -> Result<Option<GamepadBinderAction>, String> {
-        let snapshot = self
-            .confirmed
-            .as_ref()
-            .ok_or_else(|| "Controller mapping is not synchronized.".to_owned())?;
-        let current = snapshot.deadzone;
-        let value = (i32::from(current) + delta).clamp(0, i32::from(snapshot.radial_max)) as u16;
-        if value == current {
-            return Ok(None);
-        }
-        let revision = self.begin_mutation()?;
-        Ok(Some(GamepadBinderAction::Mutate(
-            GamepadMutation::set_deadzone(revision, value),
         )))
     }
 
@@ -789,18 +772,11 @@ fn render_panel(
                         }
                         if let Some(snapshot) = state.confirmed.as_ref() {
                             ui.label(format!(
-                                "Camera response: {:.1}x · minimum {:.0}%",
+                                "Apex ALC 0/1/0 · native mouse sensitivity: {:.1}",
                                 f32::from(snapshot.sensitivity_q8_8) / 256.0,
-                                f32::from(snapshot.deadzone) * 100.0
-                                    / f32::from(snapshot.radial_max),
                             ));
                             ui.horizontal(|ui| {
-                                for (label, sensitivity, delta) in [
-                                    ("SENS −", true, -128),
-                                    ("SENS +", true, 128),
-                                    ("FLOOR −", false, -500),
-                                    ("FLOOR +", false, 500),
-                                ] {
+                                for (label, delta) in [("SENS −", -128), ("SENS +", 128)] {
                                     if ui
                                         .add_enabled(
                                             state.fresh && state.pending_revision.is_none(),
@@ -808,11 +784,7 @@ fn render_panel(
                                         )
                                         .clicked()
                                     {
-                                        let result = if sensitivity {
-                                            state.adjust_mouse_sensitivity(delta)
-                                        } else {
-                                            state.adjust_mouse_deadzone(delta)
-                                        };
+                                        let result = state.adjust_mouse_sensitivity(delta);
                                         match result {
                                             Ok(Some(action)) => actions.push(action),
                                             Ok(None) => {}

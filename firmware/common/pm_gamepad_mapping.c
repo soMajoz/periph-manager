@@ -9,10 +9,9 @@ enum {
     PM_GAMEPAD_SNAPSHOT_HEADER_SIZE = 6,
     PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE = 3,
     PM_GAMEPAD_SNAPSHOT_TUNING_SIZE = 10,
-    /* Apex needs more velocity than GP2040-CE's generic 5x default. 32x lets
-     * a one-count 1000 Hz sample clear the common controller deadzone while
-     * preserving 1:2:3 proportionality; no discontinuous response floor. */
-    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 8192,
+    /* Native Apex mouse sensitivity in Q8.8.  The translator converts this
+     * angular scale into the fixed 500 deg/s ALC look profile. */
+    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 1280,
     PM_GAMEPAD_DEFAULT_DEADZONE = 0,
     PM_GAMEPAD_DEFAULT_CURVE_Q8_8 = 256,
     PM_GAMEPAD_DEFAULT_RADIAL_MAX = 32767,
@@ -24,6 +23,7 @@ enum {
     PM_GAMEPAD_LAST_AUTOMATIC_DEADZONE = 10000,
     PM_GAMEPAD_LAST_LINEAR_SENSITIVITY_Q8_8 = 4096,
     PM_GAMEPAD_LAST_LINEAR_DEADZONE = 0,
+    PM_GAMEPAD_LAST_DIRECT_SENSITIVITY_Q8_8 = 8192,
 };
 
 static const pm_gamepad_mapping_entry_t DEFAULT_ENTRIES[] = {
@@ -271,18 +271,6 @@ static void tuned_mouse_vector(const pm_gamepad_mapping_t *mapping,
     scale_vector_to_magnitude(x, y, curved, out_x, out_y);
 }
 
-void pm_gamepad_mapping_mouse_vector(const pm_gamepad_mapping_t *mapping,
-                                     int16_t mouse_x, int16_t mouse_y,
-                                     int16_t *stick_x, int16_t *stick_y) {
-    pm_gamepad_physical_t physical = {0};
-    if (mapping == NULL || stick_x == NULL || stick_y == NULL) {
-        return;
-    }
-    physical.mouse_x = mouse_x;
-    physical.mouse_y = mouse_y;
-    tuned_mouse_vector(mapping, &physical, stick_x, stick_y);
-}
-
 void pm_gamepad_mapping_defaults(pm_gamepad_mapping_t *out) {
     if (out == NULL) {
         return;
@@ -326,6 +314,15 @@ bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
 
     if (mapping == NULL || mapping->revision == UINT32_MAX) {
         return false;
+    }
+    /* 8192 was the final direct-delta 32x preset. Its numeric value has no
+     * valid meaning after sensitivity became native Apex sensitivity, so
+     * migrate it even when the user customized bindings or axis inversion. */
+    if (mapping->sensitivity_q8_8 ==
+        PM_GAMEPAD_LAST_DIRECT_SENSITIVITY_Q8_8) {
+        mapping->sensitivity_q8_8 = PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8;
+        ++mapping->revision;
+        return true;
     }
     pm_gamepad_mapping_defaults(&previous);
     previous.revision = mapping->revision;

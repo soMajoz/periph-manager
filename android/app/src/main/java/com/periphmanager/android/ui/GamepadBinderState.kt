@@ -156,15 +156,6 @@ class GamepadBinderState {
         )
     }
 
-    fun adjustMouseDeadzone(delta: Int): GamepadBinderExternalAction? {
-        val snapshot = checkNotNull(confirmed) { "Controller mapping is not synchronized." }
-        val value = (snapshot.deadzone + delta).coerceIn(0, snapshot.radialMax)
-        if (value == snapshot.deadzone) return null
-        return GamepadBinderExternalAction.Mutate(
-            GamepadMutation.setDeadzone(beginMutation(), value),
-        )
-    }
-
     fun acceptConfirmed(snapshot: GamepadMappingSnapshot): Boolean {
         val current = confirmed
         if (current != null && snapshot.revision == current.revision && snapshot != current) return false

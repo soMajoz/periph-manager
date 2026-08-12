@@ -352,6 +352,19 @@ else()
 endif()
 add_test(NAME pm_gamepad_mapping COMMAND test_pm_gamepad_mapping)
 
+add_executable(test_apex_look_translator
+    apex_look_translator.c
+    tests/test_apex_look_translator.c
+)
+target_include_directories(test_apex_look_translator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_apex_look_translator PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_apex_look_translator PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_apex_look_translator PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME apex_look_translator COMMAND test_apex_look_translator)
+
 add_executable(test_gamepad_ui_passthrough
     gamepad_ui_passthrough.c
     tests/test_gamepad_ui_passthrough.c
@@ -366,6 +379,7 @@ endif()
 add_test(NAME gamepad_ui_passthrough COMMAND test_gamepad_ui_passthrough)
 
 add_library(test_gamepad_runtime_common STATIC
+    apex_look_translator.c
     pm_gamepad_state.c
     pm_gamepad_link.c
     pm_gamepad_mapping.c
@@ -415,6 +429,7 @@ endif()
 add_test(NAME gamepad_store COMMAND test_gamepad_store)
 
 add_executable(test_xinput_integration
+    apex_look_translator.c
     pm_gamepad_state.c
     pm_gamepad_link.c
     pm_gamepad_mapping.c

@@ -6,6 +6,7 @@
 #include "apex_runtime.hpp"
 
 extern "C" {
+#include "apex_look_translator.h"
 #include "hid_keyboard_state.h"
 #include "pm_gamepad_link.h"
 #include "pm_gamepad_mapping.h"
@@ -57,16 +58,15 @@ struct gamepad_runtime_t {
     uint16_t sequence;
     uint32_t next_output_token;
     uint32_t last_keepalive_ms;
-    int16_t pending_mouse_x;
-    int16_t pending_mouse_y;
-    int8_t pending_wheel_vertical;
-    int8_t pending_wheel_horizontal;
+    apex_look_translator_t look_translator;
+    int16_t physical_look_x;
+    int16_t physical_look_y;
     gamepad_runtime_tx_frame_t inflight_frame;
     bool inflight;
     bool retry_pending;
     bool inflight_uses_mailbox;
     bool inflight_uses_release;
-    bool mouse_transient_pending;
+    bool wheel_release_pending;
     bool release_pending;
     bool keepalive_clock_known;
     bool inventory_layer_active;

@@ -163,8 +163,4 @@ fn replace_and_camera_tuning_commands_keep_the_opaque_numeric_wire_shape() {
         GamepadMutation::set_sensitivity(10, 1024).command(),
         "ZK 10 4 0 1024"
     );
-    assert_eq!(
-        GamepadMutation::set_deadzone(11, 3000).command(),
-        "ZK 11 5 0 3000"
-    );
 }

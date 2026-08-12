@@ -144,7 +144,6 @@ pub enum GamepadMutationOperation {
     ClearTarget = 2,
     ResetDefaults = 3,
     SetSensitivity = 4,
-    SetDeadzone = 5,
     ReplaceTarget = 6,
 }
 
@@ -218,26 +217,13 @@ impl GamepadMutation {
         }
     }
 
-    pub fn set_deadzone(expected_revision: u32, value: u16) -> Self {
-        Self {
-            expected_revision,
-            operation: GamepadMutationOperation::SetDeadzone,
-            target: None,
-            source: None,
-            value: Some(value),
-        }
-    }
-
     pub fn command(self) -> String {
         format!(
             "ZK {} {} {} {}",
             self.expected_revision,
             self.operation as u8,
             self.target.map(TargetId::get).unwrap_or(0),
-            self.source
-                .map(SourceId::get)
-                .or(self.value)
-                .unwrap_or(0),
+            self.source.map(SourceId::get).or(self.value).unwrap_or(0),
         )
     }
 }
@@ -288,7 +274,9 @@ impl GamepadMappingModel {
         let revision = snapshot.revision;
         if let Some(confirmed) = &self.confirmed {
             if revision == confirmed.revision {
-                if *confirmed != snapshot || matches!(self.confirmation, MappingConfirmation::Pending(_)) {
+                if *confirmed != snapshot
+                    || matches!(self.confirmation, MappingConfirmation::Pending(_))
+                {
                     return false;
                 }
                 self.confirmation = MappingConfirmation::Confirmed(revision);
@@ -296,9 +284,11 @@ impl GamepadMappingModel {
                 return true;
             }
         }
-        if self.confirmed.as_ref().is_some_and(|confirmed| {
-            !revision_is_newer(revision, confirmed.revision)
-        }) {
+        if self
+            .confirmed
+            .as_ref()
+            .is_some_and(|confirmed| !revision_is_newer(revision, confirmed.revision))
+        {
             return false;
         }
         let pending = match self.confirmation {

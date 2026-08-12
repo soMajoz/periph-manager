@@ -210,24 +210,27 @@ static void test_mouse_vector_is_visible_then_released_and_retry_is_exact(void) 
 
     gamepad_runtime_init(&runtime, true);
     drain_joystick_transition(&runtime);
+    assert(!gamepad_runtime_service(&runtime, 100U));
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 10, -5, 0, 0, false);
     /* A 1000 Hz mouse commonly publishes an idle report before the UART task
      * can run.  It must not overwrite the accumulated physical movement. */
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 0, 0, 0, 0, false);
+    assert(gamepad_runtime_service(&runtime, 104U));
     first = take_output(&runtime);
     uint8_t flags = 0U;
     state = decode_gamepad(first, &flags);
     assert(state.right_x != 0 && state.right_y != 0);
-    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
+    assert(flags == 0U);
     assert(gamepad_runtime_complete_tx_frame(&runtime, first.token, false));
     retry = take_output(&runtime);
     assert(memcmp(&first, &retry, sizeof(first)) == 0);
     complete(&runtime, retry);
 
+    assert(gamepad_runtime_service(&runtime, 108U));
     release = take_output(&runtime);
     state = decode_gamepad(release, &flags);
     assert(state.right_x == 0 && state.right_y == 0);
-    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) == 0U);
+    assert(flags == 0U);
     complete(&runtime, release);
 }
 
@@ -239,13 +242,15 @@ static void test_mouse_reports_accumulate_before_uart_service(void) {
 
     gamepad_runtime_init(&runtime, true);
     drain_joystick_transition(&runtime);
+    assert(!gamepad_runtime_service(&runtime, 100U));
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 1, 0, 0, 0, false);
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 2, 0, 0, 0, false);
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 0, 0, 0, 0, false);
+    assert(gamepad_runtime_service(&runtime, 104U));
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
-    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
-    assert(state.right_x > 5000);
+    assert(flags == 0U);
+    assert(state.right_x > 5000 && state.right_x < 5500);
     assert(state.right_y == 0);
     complete(&runtime, output);
 }
@@ -322,20 +327,23 @@ static void test_inventory_layer_keeps_xinput_and_maps_mouse_controls(void) {
     assert(gamepad_runtime_set_inventory_layer(&runtime, true));
     output = take_output(&runtime);
     complete(&runtime, output);
+    assert(!gamepad_runtime_service(&runtime, 100U));
 
     (void)gamepad_runtime_on_mouse(&runtime, 0x01U, 8, -5, 0, 0, false);
+    assert(gamepad_runtime_service(&runtime, 104U));
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
-    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
+    assert(flags == 0U);
     assert(state.left_x > 0 && state.left_y > 0);
     assert(state.right_x == 0 && state.right_y == 0);
-    assert((state.buttons2 & PM_GAMEPAD_B2_A) == 0U);
+    assert((state.buttons2 & PM_GAMEPAD_B2_A) != 0U);
     assert(state.right_trigger == 0U);
     complete(&runtime, output);
 
+    assert(gamepad_runtime_service(&runtime, 108U));
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
-    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) == 0U);
+    assert(flags == 0U);
     assert((state.buttons2 & PM_GAMEPAD_B2_A) != 0U);
     assert(state.left_x == 0 && state.left_y == 0);
     complete(&runtime, output);
@@ -385,7 +393,7 @@ static void test_apex_jitter_uses_an_independent_generated_stick_layer(void) {
     complete(&runtime, output);
 }
 
-static void test_physical_mouse_transient_never_contains_apex_jitter(void) {
+static void test_translated_mouse_and_apex_jitter_are_composed_each_frame(void) {
     gamepad_runtime_t runtime = {};
     gamepad_runtime_tx_frame_t output;
     pm_gamepad_state_t state;
@@ -399,18 +407,23 @@ static void test_physical_mouse_transient_never_contains_apex_jitter(void) {
     jitter.right_y = -12288;
     jitter.pending = true;
     assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
+    output = take_output(&runtime);
+    complete(&runtime, output);
+    assert(!gamepad_runtime_service(&runtime, 100U));
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 1, 0, 0, 0, false);
+    assert(gamepad_runtime_service(&runtime, 104U));
 
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
-    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
-    assert(state.right_x == 8192);
-    assert(state.right_y == 0);
+    assert(flags == 0U);
+    assert(state.right_x > -10600 && state.right_x < -10400);
+    assert(state.right_y == -12288);
     complete(&runtime, output);
 
+    assert(gamepad_runtime_service(&runtime, 108U));
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
-    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) == 0U);
+    assert(flags == 0U);
     assert(state.right_x == -12288);
     assert(state.right_y == -12288);
     complete(&runtime, output);
@@ -427,6 +440,6 @@ int main() {
     test_button_release_precedes_a_newer_repress();
     test_inventory_layer_keeps_xinput_and_maps_mouse_controls();
     test_apex_jitter_uses_an_independent_generated_stick_layer();
-    test_physical_mouse_transient_never_contains_apex_jitter();
+    test_translated_mouse_and_apex_jitter_are_composed_each_frame();
     return 0;
 }

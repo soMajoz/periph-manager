@@ -19,7 +19,6 @@ class GamepadMappingTest {
             GamepadMutation.replaceTarget(9, GamepadTargetId(26), GamepadSourceId(0x0301)).command(),
         )
         assertEquals("ZK 10 4 0 1024", GamepadMutation.setSensitivity(10, 1024).command())
-        assertEquals("ZK 11 5 0 3000", GamepadMutation.setDeadzone(11, 3000).command())
     }
 
     @Test

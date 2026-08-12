@@ -138,19 +138,23 @@ void test_exact_cross_stack_sequence_and_recovery()
     assert(harness.mouse_frames == 1U);
     assert(harness.keyboard_frames == 1U);
     assert(harness.gamepad_frames == 2U);
+    assert(!gamepad_runtime_service(&harness.esp, 0U));
 
     keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
     assert(!gamepad_runtime_on_keyboard(&harness.esp, &keyboard, false));
     assert(!gamepad_runtime_on_mouse(
         &harness.esp, 0x01U, 12, -7, 0, 0, false));
+    harness.now_ms = APEX_LOOK_FRAME_MS;
+    assert(gamepad_runtime_service(&harness.esp, harness.now_ms));
     drain_esp(&harness);
     assert(harness.last_report.left_y == INT16_MAX);
     assert(harness.last_report.right_trigger == UINT8_MAX);
     assert(harness.last_report.right_x > 0);
     assert(harness.last_report.right_y > 0);
 
-    harness.now_ms += XINPUT_TRANSIENT_HOLD_MS;
-    drain_usb(&harness);
+    harness.now_ms += APEX_LOOK_FRAME_MS;
+    assert(gamepad_runtime_service(&harness.esp, harness.now_ms));
+    drain_esp(&harness);
     assert(harness.last_report.left_y == INT16_MAX);
     assert(harness.last_report.right_trigger == UINT8_MAX);
     assert(harness.last_report.right_x == 0);
@@ -338,6 +342,7 @@ void test_one_hour_equivalent_deterministic_stress()
             memset(&generated, 0, sizeof(generated));
             (void)gamepad_runtime_set_generated_layer(&harness.esp, &generated);
         }
+        (void)gamepad_runtime_service(&harness.esp, tick);
 
         size_t depth_guard = 0U;
         gamepad_runtime_tx_frame_t frame = {};
@@ -396,8 +401,6 @@ void test_one_hour_equivalent_deterministic_stress()
     memset(&generated, 0, sizeof(generated));
     (void)gamepad_runtime_set_generated_layer(&harness.esp, &generated);
     drain_esp(&harness);
-    harness.now_ms += XINPUT_TRANSIENT_HOLD_MS;
-    drain_usb(&harness);
     assert(report_is_neutral(harness.last_report));
     assert(stale_neutrals == 1U);
     assert(mapping_mutations > 0U && captures > 0U);
