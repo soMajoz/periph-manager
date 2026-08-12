@@ -103,14 +103,14 @@ void physical_mouse_joystick(uint8_t buttons, int32_t x, int32_t y,
     assert(overlay_y == 0);
 }
 
-void expect_gamepad_output(int64_t now_us, int16_t right_x, int16_t right_y,
+void expect_gamepad_output(int64_t now_us, int16_t mouse_x, int16_t mouse_y,
                            uint32_t target_bits)
 {
     ApexGamepadOutput output = {};
     assert(apex_runtime_take_gamepad_output(now_us, &output));
     assert(output.pending);
-    assert(output.right_x == right_x);
-    assert(output.right_y == right_y);
+    assert(output.mouse_x == mouse_x);
+    assert(output.mouse_y == mouse_y);
     assert(output.target_bits == target_bits);
 }
 
@@ -390,11 +390,15 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     assert(apex_runtime_apply_parameter(7, "1"));
 
     physical_mouse_joystick(3, 4, -2, 0, 0);
-    expect_gamepad_output(0, 0, 4096, 0);
+    // Joystick mode emits the exact same relative jitter deltas as Mouse
+    // mode; mapping/orientation happens once in gamepad_runtime.
+    expect_gamepad_output(0, -3, 3, 0);
     expect_no_gamepad_output(999);
-    expect_gamepad_output(1000, -12288, 12288, 0);
+    expect_gamepad_output(1000, 3, -3, 0);
     expect_no_gamepad_output(1999);
-    expect_gamepad_output(2000, 12288, -12288, 0);
+    expect_gamepad_output(2000, 0, 0, 0);
+    expect_no_gamepad_output(2999);
+    expect_gamepad_output(3000, -4, 4, 0);
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.

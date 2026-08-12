@@ -9,15 +9,19 @@ enum {
     PM_GAMEPAD_SNAPSHOT_HEADER_SIZE = 6,
     PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE = 3,
     PM_GAMEPAD_SNAPSHOT_TUNING_SIZE = 10,
-    /* A 1000 Hz mouse commonly reports only one or two counts per USB frame.
-     * The former 1.0x/zero-floor defaults produced stick values below Apex's
-     * controller deadzone, so the camera appeared completely stationary. */
-    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 1024,
-    PM_GAMEPAD_DEFAULT_DEADZONE = 3000,
+    /* This is an opinionated mouse-look preset, not a calibration screen.
+     * One-count 1000 Hz reports must already clear Apex's controller response
+     * floor, while ordinary hand motion must reach the full stick range. */
+    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 4096,
+    PM_GAMEPAD_DEFAULT_DEADZONE = 10000,
     PM_GAMEPAD_DEFAULT_CURVE_Q8_8 = 256,
     PM_GAMEPAD_DEFAULT_RADIAL_MAX = 32767,
     PM_GAMEPAD_PREVIOUS_SENSITIVITY_Q8_8 = 256,
     PM_GAMEPAD_PREVIOUS_DEADZONE = 0,
+    PM_GAMEPAD_INTERMEDIATE_SENSITIVITY_Q8_8 = 1024,
+    PM_GAMEPAD_INTERMEDIATE_DEADZONE = 3000,
+    PM_GAMEPAD_LAST_TUNED_SENSITIVITY_Q8_8 = 4096,
+    PM_GAMEPAD_LAST_TUNED_DEADZONE = 0,
 };
 
 static const pm_gamepad_mapping_entry_t DEFAULT_ENTRIES[] = {
@@ -210,9 +214,10 @@ static void scale_vector_to_magnitude(int64_t x, int64_t y,
 static void tuned_mouse_vector(const pm_gamepad_mapping_t *mapping,
                                const pm_gamepad_physical_t *physical,
                                int16_t *out_x, int16_t *out_y) {
-    /* USB HID relative axes are positive right/down while the emulated
-     * controller observed by the target uses the opposite camera axes. */
-    int64_t x = -(int64_t)physical->mouse_x * mapping->sensitivity_q8_8;
+    /* The observed Xbox path uses the same sign as HID for horizontal look,
+     * but the opposite sign for vertical look. Keep this base orientation in
+     * one place so physical look and generated mouse deltas agree. */
+    int64_t x = (int64_t)physical->mouse_x * mapping->sensitivity_q8_8;
     int64_t y = -(int64_t)physical->mouse_y * mapping->sensitivity_q8_8;
     const uint32_t radial = mapping->radial_max;
     uint64_t magnitude;
@@ -313,6 +318,7 @@ static bool same_factory_mapping(const pm_gamepad_mapping_t *left,
 
 bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
     pm_gamepad_mapping_t previous;
+    pm_gamepad_mapping_t intermediate;
     pm_gamepad_mapping_t legacy;
     uint8_t write = 0U;
 
@@ -324,9 +330,29 @@ bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
     previous.sensitivity_q8_8 = PM_GAMEPAD_PREVIOUS_SENSITIVITY_Q8_8;
     previous.deadzone = PM_GAMEPAD_PREVIOUS_DEADZONE;
 
+    intermediate = previous;
+    intermediate.sensitivity_q8_8 =
+        PM_GAMEPAD_INTERMEDIATE_SENSITIVITY_Q8_8;
+    intermediate.deadzone = PM_GAMEPAD_INTERMEDIATE_DEADZONE;
+
+    /* The previous field test explicitly stored 16x/zero-floor after the
+     * binding map had already been customized. Preserve those bindings and
+     * migrate only that known tuning preset to the automatic response. */
+    if (mapping->sensitivity_q8_8 ==
+            PM_GAMEPAD_LAST_TUNED_SENSITIVITY_Q8_8 &&
+        mapping->deadzone == PM_GAMEPAD_LAST_TUNED_DEADZONE &&
+        mapping->curve_q8_8 == PM_GAMEPAD_DEFAULT_CURVE_Q8_8 &&
+        mapping->radial_max == PM_GAMEPAD_DEFAULT_RADIAL_MAX &&
+        mapping->flags == 0U && mapping->reserved == 0U) {
+        mapping->deadzone = PM_GAMEPAD_DEFAULT_DEADZONE;
+        ++mapping->revision;
+        return true;
+    }
+
     /* Upgrade the exact 22-entry factory map shipped before mouse-look
      * tuning.  Any customized entry or tuning value keeps the user's map. */
-    if (same_factory_mapping(mapping, &previous)) {
+    if (same_factory_mapping(mapping, &previous) ||
+        same_factory_mapping(mapping, &intermediate)) {
         const uint32_t next_revision = mapping->revision + 1U;
         pm_gamepad_mapping_defaults(mapping);
         mapping->revision = next_revision;

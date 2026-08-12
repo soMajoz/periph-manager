@@ -146,7 +146,7 @@ void test_exact_cross_stack_sequence_and_recovery()
     drain_esp(&harness);
     assert(harness.last_report.left_y == INT16_MAX);
     assert(harness.last_report.right_trigger == UINT8_MAX);
-    assert(harness.last_report.right_x < 0);
+    assert(harness.last_report.right_x > 0);
     assert(harness.last_report.right_y > 0);
 
     harness.now_ms += XINPUT_TRANSIENT_HOLD_MS;

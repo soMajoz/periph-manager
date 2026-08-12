@@ -37,8 +37,10 @@ enum ApexGamepadTargetBits : uint32_t {
 };
 
 struct ApexGamepadOutput {
-    int16_t right_x;
-    int16_t right_y;
+    // Relative mouse-space jitter delta. The gamepad runtime runs it through
+    // the exact same camera transform as physical mouse movement.
+    int16_t mouse_x;
+    int16_t mouse_y;
     uint32_t target_bits;
     bool pending;
 };

@@ -64,8 +64,8 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     pm_gamepad_mapping_defaults(&mapping);
     assert(mapping.revision == 1U);
     assert(mapping.count == 22U);
-    assert(mapping.sensitivity_q8_8 == 1024U);
-    assert(mapping.deadzone == 3000U);
+    assert(mapping.sensitivity_q8_8 == 4096U);
+    assert(mapping.deadzone == 10000U);
     assert(mapping.curve_q8_8 == 256U);
     assert(mapping.radial_max == 32767U);
     assert(mapping.flags == 0U && mapping.reserved == 0U);
@@ -182,8 +182,37 @@ static void test_only_exact_legacy_defaults_are_upgraded(void) {
     previous.deadzone = 0U;
     assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
     assert(previous.revision == 20U);
-    assert(previous.sensitivity_q8_8 == 1024U);
-    assert(previous.deadzone == 3000U);
+    assert(previous.sensitivity_q8_8 == 4096U);
+    assert(previous.deadzone == 10000U);
+
+    pm_gamepad_mapping_defaults(&previous);
+    previous.revision = 22U;
+    previous.entries[0].source = PM_GAMEPAD_SOURCE_KEY_ARROW_UP;
+    previous.sensitivity_q8_8 = 4096U;
+    previous.deadzone = 0U;
+    assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
+    assert(previous.revision == 23U);
+    assert(previous.entries[0].source == PM_GAMEPAD_SOURCE_KEY_ARROW_UP);
+    assert(previous.sensitivity_q8_8 == 4096U);
+    assert(previous.deadzone == 10000U);
+
+    pm_gamepad_mapping_defaults(&previous);
+    previous.revision = 20U;
+    previous.sensitivity_q8_8 = 1024U;
+    previous.deadzone = 3000U;
+    assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
+    assert(previous.revision == 21U);
+    assert(previous.sensitivity_q8_8 == 4096U);
+    assert(previous.deadzone == 10000U);
+
+    pm_gamepad_mapping_defaults(&previous);
+    previous.revision = 21U;
+    previous.sensitivity_q8_8 = 4096U;
+    previous.deadzone = 0U;
+    assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
+    assert(previous.revision == 22U);
+    assert(previous.sensitivity_q8_8 == 4096U);
+    assert(previous.deadzone == 10000U);
 
     make_legacy_default(&customized);
     customized.entries[0].source = PM_GAMEPAD_SOURCE_KEY_ARROW_UP;
@@ -281,8 +310,8 @@ static void test_remove_clear_and_reset_operations(void) {
         0U, 0U, &next, &validation));
     assert(next.revision == current.revision + 1U);
     assert(next.count == 22U);
-    assert(next.sensitivity_q8_8 == 1024U);
-    assert(next.deadzone == 3000U);
+    assert(next.sensitivity_q8_8 == 4096U);
+    assert(next.deadzone == 10000U);
     assert(contains_pair(&next, PM_GAMEPAD_TARGET_X,
                          PM_GAMEPAD_SOURCE_KEY_E));
 }
@@ -389,16 +418,16 @@ static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
     physical.mouse_x = 10;
     physical.mouse_y = -20;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x == -2560);
+    assert(state.right_x == 2560);
     assert(state.right_y == 5120);
     mapping.sensitivity_q8_8 = 128U;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x == -1280);
+    assert(state.right_x == 1280);
     assert(state.right_y == 2560);
     mapping.flags = PM_GAMEPAD_TUNING_INVERT_X |
                     PM_GAMEPAD_TUNING_INVERT_Y;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x == 1280);
+    assert(state.right_x == -1280);
     assert(state.right_y == -2560);
 
     mapping.flags = 0U;
@@ -407,21 +436,21 @@ static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
     physical.mouse_x = 1;
     physical.mouse_y = 0;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x <= -1000 && state.right_x > -1300);
+    assert(state.right_x >= 1000 && state.right_x < 1300);
     mapping.deadzone = 0U;
     mapping.curve_q8_8 = PM_GAMEPAD_CURVE_MAX;
     physical.mouse_x = 10;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x < 0 && state.right_x > -2560);
+    assert(state.right_x > 0 && state.right_x < 2560);
     mapping.curve_q8_8 = PM_GAMEPAD_CURVE_MIN;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x < -2560 && state.right_x >= -mapping.radial_max);
+    assert(state.right_x > 2560 && state.right_x <= mapping.radial_max);
 
     pm_gamepad_mapping_defaults(&mapping);
     physical.mouse_x = 1;
     physical.mouse_y = 0;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x < -(int16_t)mapping.deadzone);
+    assert(state.right_x > (int16_t)mapping.deadzone);
     assert(state.right_y == 0);
 }
 

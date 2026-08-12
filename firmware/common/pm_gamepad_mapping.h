@@ -134,9 +134,10 @@ typedef struct {
     uint8_t modifiers;
     uint8_t keys[PM_GAMEPAD_PHYSICAL_KEY_SLOTS];
     uint8_t mouse_buttons;
-    /* Signed USB HID mouse counts (positive right/down). At Q8.8 sensitivity
-     * 1.0 each count contributes 256 stick units before camera-axis
-     * orientation, curve/deadzone and radial limiting. */
+    /* Signed USB HID mouse counts (positive right/down). Horizontal look uses
+     * the same sign; vertical look is inverted once for the Xbox camera axis.
+     * At Q8.8 sensitivity 1.0 each count contributes 256 stick units before
+     * response-floor, curve and radial limiting. */
     int16_t mouse_x;
     int16_t mouse_y;
     int8_t wheel_vertical;

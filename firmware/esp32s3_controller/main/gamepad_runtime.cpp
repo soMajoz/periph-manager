@@ -430,9 +430,14 @@ bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
     }
 
     pm_gamepad_mapping_apply(&runtime->mapping, &sources, &generated);
+    int16_t jitter_x = 0;
+    int16_t jitter_y = 0;
+    pm_gamepad_mapping_mouse_vector(
+        &runtime->mapping, output->mouse_x, output->mouse_y,
+        &jitter_x, &jitter_y);
     pm_gamepad_radial_compose(
         generated.right_x, generated.right_y,
-        output->right_x, output->right_y,
+        jitter_x, jitter_y,
         runtime->mapping.radial_max,
         &generated.right_x, &generated.right_y);
     return gamepad_runtime_set_generated_layer(runtime, &generated);

@@ -37,10 +37,6 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
-// Mouse-mode jitter uses 3-5 relative counts. The equivalent XInput overlay
-// must clear a normal in-game stick deadzone while remaining far below the
-// radial limit, so one count is 1/8 of the full signed stick range.
-constexpr int16_t JITTER_GAMEPAD_UNIT = 4096;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -74,8 +70,10 @@ struct ApexState {
     int64_t next_jitter_us = 0;
     uint32_t physical_mouse_generation = 0;
     uint32_t jitter_scheduler_seen_generation = 0;
-    int16_t gamepad_right_x = 0;
-    int16_t gamepad_right_y = 0;
+    int16_t gamepad_mouse_x = 0;
+    int16_t gamepad_mouse_y = 0;
+    bool gamepad_jitter_neutral_pending = false;
+    int64_t gamepad_jitter_neutral_us = 0;
     bool gamepad_output_pending = false;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
@@ -168,9 +166,11 @@ void reset_jitter_schedule()
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.next_jitter_us = 0;
-    if (state.gamepad_right_x != 0 || state.gamepad_right_y != 0) {
-        state.gamepad_right_x = 0;
-        state.gamepad_right_y = 0;
+    state.gamepad_jitter_neutral_pending = false;
+    state.gamepad_jitter_neutral_us = 0;
+    if (state.gamepad_mouse_x != 0 || state.gamepad_mouse_y != 0) {
+        state.gamepad_mouse_x = 0;
+        state.gamepad_mouse_y = 0;
         state.gamepad_output_pending = true;
     }
 }
@@ -491,7 +491,7 @@ void apex_runtime_reset()
                                       state.generated_mouse_buttons != 0;
     const bool gamepad_release_needed = runtime_initialized &&
         (keyboard_gamepad_target_bits() != 0U ||
-         state.gamepad_right_x != 0 || state.gamepad_right_y != 0);
+         state.gamepad_mouse_x != 0 || state.gamepad_mouse_y != 0);
     state = ApexState{};
     runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
@@ -586,7 +586,10 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
     } else {
         if (!state.jitter_engaged) {
             state.jitter_engaged = true;
-            state.jitter_step = 0;
+            // Relative mouse mode starts with its tiny one-count settling
+            // move. On a velocity-controlled stick that pulse would become a
+            // visible one-way camera step, so begin with the balanced pair.
+            state.jitter_step = joystick_output ? 1 : 0;
             state.next_jitter_us = state.last_now_us;
         }
         if (!joystick_output) {
@@ -787,17 +790,33 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     } else {
         if (!state.jitter_engaged) {
             state.jitter_engaged = true;
-            state.jitter_step = 0;
+            state.jitter_step = 1;
             state.next_jitter_us = now_us;
         }
-        int16_t delta_x = 0;
-        int16_t delta_y = 0;
-        if (take_due_jitter_delta(now_us, &delta_x, &delta_y)) {
-            state.gamepad_right_x = static_cast<int16_t>(
-                delta_x * JITTER_GAMEPAD_UNIT);
-            state.gamepad_right_y = static_cast<int16_t>(
-                delta_y * JITTER_GAMEPAD_UNIT);
+        if (state.gamepad_jitter_neutral_pending &&
+            now_us >= state.gamepad_jitter_neutral_us) {
+            state.gamepad_jitter_neutral_pending = false;
+            state.gamepad_mouse_x = 0;
+            state.gamepad_mouse_y = 0;
             changed = true;
+        } else {
+            int16_t delta_x = 0;
+            int16_t delta_y = 0;
+            const uint8_t previous_step = state.jitter_step;
+            if (take_due_jitter_delta(now_us, &delta_x, &delta_y)) {
+                state.gamepad_mouse_x = delta_x;
+                state.gamepad_mouse_y = delta_y;
+                // A mouse return delta is instantaneous. A stick return is a
+                // velocity and must be held for exactly the same 1 ms as the
+                // outward phase, then explicitly centered during the random
+                // inter-cycle pause to prevent integrated aim drift.
+                if (previous_step == 2U) {
+                    state.gamepad_jitter_neutral_pending = true;
+                    state.gamepad_jitter_neutral_us =
+                        now_us + JITTER_MIN_DELAY_US;
+                }
+                changed = true;
+            }
         }
     }
 
@@ -807,8 +826,8 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     }
     if (!changed) return false;
 
-    output->right_x = state.gamepad_right_x;
-    output->right_y = state.gamepad_right_y;
+    output->mouse_x = state.gamepad_mouse_x;
+    output->mouse_y = state.gamepad_mouse_y;
     output->target_bits = keyboard_gamepad_target_bits();
     output->pending = true;
     return true;
