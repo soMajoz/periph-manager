@@ -16,6 +16,21 @@ import kotlin.test.assertTrue
 
 class GamepadBinderStateTest {
     @Test
+    fun `right stick mouse look is explicit and idempotent`() {
+        val state = GamepadBinderState()
+        state.open(snapshot(12, 26 to 0x0301))
+        assertEquals(null, state.useMouseLook())
+        assertEquals(26, state.selected?.value)
+
+        val withoutMouse = snapshot(13)
+        state.open(withoutMouse)
+        val action = assertIs<GamepadBinderExternalAction.Mutate>(state.useMouseLook())
+        assertEquals(GamepadMutationOperation.REPLACE_TARGET, action.mutation.operation)
+        assertEquals(26, action.mutation.target?.value)
+        assertEquals(0x0301, action.mutation.source?.value)
+    }
+
+    @Test
     fun captureReviewMutationAndConfirmationStayControllerOwned() {
         val state = GamepadBinderState()
         state.open(snapshot(7, 1 to 0x0004))
@@ -25,7 +40,7 @@ class GamepadBinderStateTest {
         assertTrue(state.acceptCapture(GamepadCaptureEvent(1, 2, 4, GamepadSourceId(0x0101), GamepadTargetId(2))))
         val mutation = assertIs<GamepadBinderExternalAction.Mutate>(state.applyCandidate()).mutation
         assertEquals(7, mutation.expectedRevision)
-        assertEquals(GamepadMutationOperation.ADD, mutation.operation)
+        assertEquals(GamepadMutationOperation.REPLACE_TARGET, mutation.operation)
         assertEquals(7, state.confirmed?.revision)
         assertEquals(8, state.pendingRevision)
 
@@ -42,9 +57,9 @@ class GamepadBinderStateTest {
         state.select(GamepadTargetId(1))
         state.beginCapture()
         assertTrue(state.acceptCapture(GamepadCaptureEvent(1, 1, 1, GamepadSourceId(0x0004), GamepadTargetId(1))))
-        assertTrue(state.candidateIsDuplicate())
-        assertFails { state.applyCandidate() }
-        state.discardCandidate()
+        assertFalse(state.candidateIsDuplicate())
+        assertIs<GamepadBinderExternalAction.Mutate>(state.applyCandidate())
+        state.rejectPending("test replacement rejection")
 
         assertIs<GamepadBinderExternalAction.Mutate>(state.remove(GamepadSourceId(0x0101)))
         state.rejectPending("stale revision")

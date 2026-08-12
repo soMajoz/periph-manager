@@ -143,6 +143,9 @@ pub enum GamepadMutationOperation {
     Remove = 1,
     ClearTarget = 2,
     ResetDefaults = 3,
+    SetSensitivity = 4,
+    SetDeadzone = 5,
+    ReplaceTarget = 6,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,6 +154,7 @@ pub struct GamepadMutation {
     pub operation: GamepadMutationOperation,
     pub target: Option<TargetId>,
     pub source: Option<SourceId>,
+    pub value: Option<u16>,
 }
 
 impl GamepadMutation {
@@ -160,6 +164,7 @@ impl GamepadMutation {
             operation: GamepadMutationOperation::Add,
             target: Some(target),
             source: Some(source),
+            value: None,
         }
     }
 
@@ -169,6 +174,17 @@ impl GamepadMutation {
             operation: GamepadMutationOperation::Remove,
             target: Some(target),
             source: Some(source),
+            value: None,
+        }
+    }
+
+    pub fn replace_target(expected_revision: u32, target: TargetId, source: SourceId) -> Self {
+        Self {
+            expected_revision,
+            operation: GamepadMutationOperation::ReplaceTarget,
+            target: Some(target),
+            source: Some(source),
+            value: None,
         }
     }
 
@@ -178,6 +194,7 @@ impl GamepadMutation {
             operation: GamepadMutationOperation::ClearTarget,
             target: Some(target),
             source: None,
+            value: None,
         }
     }
 
@@ -187,6 +204,27 @@ impl GamepadMutation {
             operation: GamepadMutationOperation::ResetDefaults,
             target: None,
             source: None,
+            value: None,
+        }
+    }
+
+    pub fn set_sensitivity(expected_revision: u32, value: u16) -> Self {
+        Self {
+            expected_revision,
+            operation: GamepadMutationOperation::SetSensitivity,
+            target: None,
+            source: None,
+            value: Some(value),
+        }
+    }
+
+    pub fn set_deadzone(expected_revision: u32, value: u16) -> Self {
+        Self {
+            expected_revision,
+            operation: GamepadMutationOperation::SetDeadzone,
+            target: None,
+            source: None,
+            value: Some(value),
         }
     }
 
@@ -196,7 +234,10 @@ impl GamepadMutation {
             self.expected_revision,
             self.operation as u8,
             self.target.map(TargetId::get).unwrap_or(0),
-            self.source.map(SourceId::get).unwrap_or(0),
+            self.source
+                .map(SourceId::get)
+                .or(self.value)
+                .unwrap_or(0),
         )
     }
 }

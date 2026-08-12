@@ -7,8 +7,9 @@
 
 namespace {
 
-int16_t clamp_i32_to_i16(int32_t value)
+int16_t accumulate_i16(int16_t current, int32_t delta)
 {
+    const int64_t value = static_cast<int64_t>(current) + delta;
     if (value > INT16_MAX) return INT16_MAX;
     if (value < INT16_MIN) return INT16_MIN;
     return static_cast<int16_t>(value);
@@ -21,29 +22,36 @@ int8_t edge_sign(int32_t value)
     return 0;
 }
 
-void compose_effective(gamepad_runtime_t *runtime)
+void compose_from_physical(const gamepad_runtime_t *runtime,
+                           const pm_gamepad_physical_t *input,
+                           pm_gamepad_state_t *output)
 {
     pm_gamepad_state_t physical = {};
-    pm_gamepad_mapping_apply(&runtime->mapping, &runtime->physical,
-                             &physical);
-    runtime->effective.buttons1 = static_cast<uint8_t>(
+    pm_gamepad_mapping_apply(&runtime->mapping, input, &physical);
+    output->buttons1 = static_cast<uint8_t>(
         physical.buttons1 | runtime->generated.buttons1);
-    runtime->effective.buttons2 = static_cast<uint8_t>(
+    output->buttons2 = static_cast<uint8_t>(
         physical.buttons2 | runtime->generated.buttons2);
-    runtime->effective.left_trigger = pm_gamepad_saturating_add_u8(
+    output->left_trigger = pm_gamepad_saturating_add_u8(
         physical.left_trigger, runtime->generated.left_trigger);
-    runtime->effective.right_trigger = pm_gamepad_saturating_add_u8(
+    output->right_trigger = pm_gamepad_saturating_add_u8(
         physical.right_trigger, runtime->generated.right_trigger);
     pm_gamepad_radial_compose(
         physical.left_x, physical.left_y,
         runtime->generated.left_x, runtime->generated.left_y,
         runtime->mapping.radial_max,
-        &runtime->effective.left_x, &runtime->effective.left_y);
+        &output->left_x, &output->left_y);
     pm_gamepad_radial_compose(
         physical.right_x, physical.right_y,
         runtime->generated.right_x, runtime->generated.right_y,
         runtime->mapping.radial_max,
-        &runtime->effective.right_x, &runtime->effective.right_y);
+        &output->right_x, &output->right_y);
+}
+
+void compose_effective(gamepad_runtime_t *runtime)
+{
+    compose_from_physical(runtime, &runtime->physical,
+                          &runtime->effective);
 }
 
 bool publish_effective(gamepad_runtime_t *runtime)
@@ -82,9 +90,6 @@ void clear_inflight(gamepad_runtime_t *runtime)
     runtime->retry_pending = false;
     runtime->inflight_uses_mailbox = false;
     runtime->inflight_uses_release = false;
-    runtime->inflight_has_transient = false;
-    runtime->inflight_gamepad_flags = 0U;
-    runtime->inflight_transient_generation = 0U;
     memset(&runtime->inflight_frame, 0, sizeof(runtime->inflight_frame));
 }
 
@@ -142,10 +147,23 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
     pm_gamepad_state_t state = {};
     uint8_t flags = 0U;
 
+    const bool use_mouse_transient =
+        runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE &&
+        !runtime->mailbox.barrier_pending &&
+        runtime->mouse_transient_pending;
     const bool use_release =
+        !use_mouse_transient &&
         runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE &&
         !runtime->mailbox.barrier_pending && runtime->release_pending;
-    if (use_release) {
+    if (use_mouse_transient) {
+        pm_gamepad_physical_t accumulated = runtime->physical;
+        accumulated.mouse_x = runtime->pending_mouse_x;
+        accumulated.mouse_y = runtime->pending_mouse_y;
+        accumulated.wheel_vertical = runtime->pending_wheel_vertical;
+        accumulated.wheel_horizontal = runtime->pending_wheel_horizontal;
+        compose_from_physical(runtime, &accumulated, &state);
+        flags = PM_GAMEPAD_FRAME_FLAG_TRANSIENT;
+    } else if (use_release) {
         state = runtime->release_state;
         runtime->inflight_uses_release = true;
     } else {
@@ -153,15 +171,6 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
             return false;
         }
         runtime->inflight_uses_mailbox = true;
-    }
-    const bool has_transient = !use_release &&
-        (runtime->physical.mouse_x != 0 ||
-         runtime->physical.mouse_y != 0 ||
-         runtime->physical.wheel_vertical != 0 ||
-         runtime->physical.wheel_horizontal != 0);
-    if (has_transient) {
-        flags = static_cast<uint8_t>(
-            flags | PM_GAMEPAD_FRAME_FLAG_TRANSIENT);
     }
     if (!pm_gamepad_frame_encode(runtime->sequence, flags, &state,
                                  frame->gamepad_frame)) {
@@ -173,9 +182,13 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
     frame->kind = GAMEPAD_RUNTIME_TX_GAMEPAD;
     frame->safety_neutral =
         (flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U;
-    runtime->inflight_gamepad_flags = flags;
-    runtime->inflight_transient_generation = runtime->transient_generation;
-    runtime->inflight_has_transient = has_transient;
+    if (use_mouse_transient) {
+        runtime->pending_mouse_x = 0;
+        runtime->pending_mouse_y = 0;
+        runtime->pending_wheel_vertical = 0;
+        runtime->pending_wheel_horizontal = 0;
+        runtime->mouse_transient_pending = false;
+    }
     return true;
 }
 
@@ -230,7 +243,11 @@ bool gamepad_runtime_set_mode(gamepad_runtime_t *runtime, bool joystick)
     candidate.physical.mouse_y = 0;
     candidate.physical.wheel_vertical = 0;
     candidate.physical.wheel_horizontal = 0;
-    ++candidate.transient_generation;
+    candidate.pending_mouse_x = 0;
+    candidate.pending_mouse_y = 0;
+    candidate.pending_wheel_vertical = 0;
+    candidate.pending_wheel_horizontal = 0;
+    candidate.mouse_transient_pending = false;
     pm_gamepad_mailbox_init(&candidate.mailbox);
     if (!pm_gamepad_mailbox_publish(
             &candidate.mailbox, &neutral,
@@ -294,17 +311,35 @@ bool gamepad_runtime_on_mouse(gamepad_runtime_t *runtime,
     if (runtime == nullptr) return false;
     runtime->physical.mouse_buttons = disconnect ? 0U : buttons;
     if (runtime->mode == GAMEPAD_RUNTIME_MODE_JOYSTICK && !disconnect) {
-        runtime->physical.mouse_x = clamp_i32_to_i16(x);
-        runtime->physical.mouse_y = clamp_i32_to_i16(y);
-        runtime->physical.wheel_vertical = edge_sign(wheel);
-        runtime->physical.wheel_horizontal = edge_sign(pan);
-    } else {
-        runtime->physical.mouse_x = 0;
-        runtime->physical.mouse_y = 0;
-        runtime->physical.wheel_vertical = 0;
-        runtime->physical.wheel_horizontal = 0;
+        runtime->pending_mouse_x = accumulate_i16(
+            runtime->pending_mouse_x, x);
+        runtime->pending_mouse_y = accumulate_i16(
+            runtime->pending_mouse_y, y);
+        runtime->pending_wheel_vertical = edge_sign(
+            static_cast<int32_t>(runtime->pending_wheel_vertical) +
+            edge_sign(wheel));
+        runtime->pending_wheel_horizontal = edge_sign(
+            static_cast<int32_t>(runtime->pending_wheel_horizontal) +
+            edge_sign(pan));
+        runtime->mouse_transient_pending =
+            runtime->pending_mouse_x != 0 ||
+            runtime->pending_mouse_y != 0 ||
+            runtime->pending_wheel_vertical != 0 ||
+            runtime->pending_wheel_horizontal != 0;
+    } else if (disconnect) {
+        runtime->pending_mouse_x = 0;
+        runtime->pending_mouse_y = 0;
+        runtime->pending_wheel_vertical = 0;
+        runtime->pending_wheel_horizontal = 0;
+        runtime->mouse_transient_pending = false;
     }
-    ++runtime->transient_generation;
+    /* Relative mouse axes live only in the accumulator above.  Keeping them
+     * out of the latest-state mailbox prevents a following zero report from
+     * erasing motion before D5 is transmitted. */
+    runtime->physical.mouse_x = 0;
+    runtime->physical.mouse_y = 0;
+    runtime->physical.wheel_vertical = 0;
+    runtime->physical.wheel_horizontal = 0;
     if (runtime->mode == GAMEPAD_RUNTIME_MODE_JOYSTICK) {
         (void)publish_effective(runtime);
     }
@@ -396,6 +431,7 @@ bool gamepad_runtime_has_pending_tx(const gamepad_runtime_t *runtime)
          runtime->transition != GAMEPAD_RUNTIME_TRANSITION_NONE ||
          runtime->mailbox.barrier_pending ||
          runtime->mailbox.latest_pending ||
+         runtime->mouse_transient_pending ||
          runtime->release_pending ||
          runtime->mailbox.inflight_slot != PM_GAMEPAD_MAILBOX_SLOT_NONE);
 }
@@ -487,17 +523,6 @@ bool gamepad_runtime_complete_tx_frame(gamepad_runtime_t *runtime,
     if (runtime->transition != GAMEPAD_RUNTIME_TRANSITION_NONE) {
         advance_transition(runtime);
     }
-    const bool clear_transient = runtime->inflight_has_transient &&
-        runtime->mode == GAMEPAD_RUNTIME_MODE_JOYSTICK &&
-        runtime->inflight_transient_generation ==
-            runtime->transient_generation;
     clear_inflight(runtime);
-    if (clear_transient) {
-        runtime->physical.mouse_x = 0;
-        runtime->physical.mouse_y = 0;
-        runtime->physical.wheel_vertical = 0;
-        runtime->physical.wheel_horizontal = 0;
-        (void)publish_effective(runtime);
-    }
     return true;
 }

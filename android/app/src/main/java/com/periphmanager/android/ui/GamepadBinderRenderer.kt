@@ -27,6 +27,9 @@ sealed interface GamepadBinderTap {
     data object Close : GamepadBinderTap
     data class Select(val target: GamepadTargetId) : GamepadBinderTap
     data object BeginCapture : GamepadBinderTap
+    data object UseMouseLook : GamepadBinderTap
+    data class AdjustSensitivity(val delta: Int) : GamepadBinderTap
+    data class AdjustDeadzone(val delta: Int) : GamepadBinderTap
     data object CancelCapture : GamepadBinderTap
     data object ApplyCandidate : GamepadBinderTap
     data object DiscardCandidate : GamepadBinderTap
@@ -62,7 +65,7 @@ class GamepadBinderRenderer(
 
         val margin = dp(12f)
         val headerHeight = dp(48f)
-        val sheetHeight = minOf(dp(250f), viewport.height() * 0.43f)
+        val sheetHeight = minOf(dp(270f), viewport.height() * 0.46f)
         val sheet = RectF(
             viewport.left + margin,
             viewport.bottom - sheetHeight - margin,
@@ -154,7 +157,52 @@ class GamepadBinderRenderer(
 
         val stickSurface = selected?.let { stickSurfaceFor(it.value) }
         if (stickSurface != null) {
-            val controls = geometry.stickSubcontrols(stickSurface)
+            val rightStick = stickSurface == 17
+            if (rightStick) {
+                val cameraSources = state.confirmed?.entries.orEmpty().filter { it.target.value == 26 }
+                val configured = cameraSources.size == 1 && cameraSources.single().source.value == 0x0301
+                button(
+                    canvas,
+                    RectF(left, y, right, y + dp(31f)),
+                    if (configured) "CAMERA · MOUSE X/Y  ✓" else "USE MOUSE X/Y FOR CAMERA",
+                    if (state.fresh && state.pendingRevision == null) GamepadBinderTap.UseMouseLook else null,
+                    selected?.value == 26,
+                )
+                y += dp(38f)
+                val snapshot = state.confirmed
+                if (snapshot != null) {
+                    label(
+                        canvas,
+                        "LOOK %.1fx · FLOOR %.0f%%".format(
+                            snapshot.sensitivityQ8_8 / 256f,
+                            snapshot.deadzone * 100f / snapshot.radialMax,
+                        ),
+                        left,
+                        y + dp(15f),
+                        9f,
+                        MUTED,
+                    )
+                    val controlsLeft = right - dp(168f)
+                    val gap = dp(3f)
+                    val width = (right - controlsLeft - gap * 3f) / 4f
+                    listOf(
+                        "S−" to GamepadBinderTap.AdjustSensitivity(-128),
+                        "S+" to GamepadBinderTap.AdjustSensitivity(128),
+                        "D−" to GamepadBinderTap.AdjustDeadzone(-500),
+                        "D+" to GamepadBinderTap.AdjustDeadzone(500),
+                    ).forEachIndexed { index, item ->
+                        val x = controlsLeft + index * (width + gap)
+                        button(
+                            canvas,
+                            RectF(x, y, x + width, y + dp(27f)),
+                            item.first,
+                            if (state.fresh && state.pendingRevision == null) item.second else null,
+                        )
+                    }
+                    y += dp(33f)
+                }
+            }
+            val controls = geometry.stickSubcontrols(stickSurface).filterNot { rightStick && it == 26 }
             val gap = dp(4f)
             val cell = (right - left - gap * (controls.size - 1)) / controls.size
             controls.forEachIndexed { index, targetValue ->

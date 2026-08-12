@@ -38,6 +38,8 @@ static void make_legacy_default(pm_gamepad_mapping_t *mapping) {
         mapping->entries[write++] = entry;
     }
     mapping->count = write;
+    mapping->sensitivity_q8_8 = 256U;
+    mapping->deadzone = 0U;
 }
 
 static void test_ids_defaults_and_snapshot_shape(void) {
@@ -62,8 +64,8 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     pm_gamepad_mapping_defaults(&mapping);
     assert(mapping.revision == 1U);
     assert(mapping.count == 22U);
-    assert(mapping.sensitivity_q8_8 == 256U);
-    assert(mapping.deadzone == 0U);
+    assert(mapping.sensitivity_q8_8 == 1024U);
+    assert(mapping.deadzone == 3000U);
     assert(mapping.curve_q8_8 == 256U);
     assert(mapping.radial_max == 32767U);
     assert(mapping.flags == 0U && mapping.reserved == 0U);
@@ -157,6 +159,7 @@ static void test_maximum_snapshot_is_exactly_208_bytes(void) {
 
 static void test_only_exact_legacy_defaults_are_upgraded(void) {
     pm_gamepad_mapping_t legacy;
+    pm_gamepad_mapping_t previous;
     pm_gamepad_mapping_t customized;
 
     make_legacy_default(&legacy);
@@ -172,6 +175,15 @@ static void test_only_exact_legacy_defaults_are_upgraded(void) {
     assert(!contains_pair(&legacy, PM_GAMEPAD_TARGET_BACK,
                           PM_GAMEPAD_SOURCE_KEY_TAB));
     assert(!pm_gamepad_mapping_upgrade_legacy_defaults(&legacy));
+
+    pm_gamepad_mapping_defaults(&previous);
+    previous.revision = 19U;
+    previous.sensitivity_q8_8 = 256U;
+    previous.deadzone = 0U;
+    assert(pm_gamepad_mapping_upgrade_legacy_defaults(&previous));
+    assert(previous.revision == 20U);
+    assert(previous.sensitivity_q8_8 == 1024U);
+    assert(previous.deadzone == 3000U);
 
     make_legacy_default(&customized);
     customized.entries[0].source = PM_GAMEPAD_SOURCE_KEY_ARROW_UP;
@@ -269,9 +281,61 @@ static void test_remove_clear_and_reset_operations(void) {
         0U, 0U, &next, &validation));
     assert(next.revision == current.revision + 1U);
     assert(next.count == 22U);
-    assert(next.sensitivity_q8_8 == 256U);
+    assert(next.sensitivity_q8_8 == 1024U);
+    assert(next.deadzone == 3000U);
     assert(contains_pair(&next, PM_GAMEPAD_TARGET_X,
                          PM_GAMEPAD_SOURCE_KEY_E));
+}
+
+static void test_hot_mouse_tuning_mutations(void) {
+    pm_gamepad_mapping_t current;
+    pm_gamepad_mapping_t next;
+    pm_gamepad_validation_t validation;
+
+    pm_gamepad_mapping_defaults(&current);
+    assert(pm_gamepad_mapping_mutate(
+        &current, current.revision, PM_GAMEPAD_MAPPING_SET_SENSITIVITY,
+        0U, 1536U, &next, &validation));
+    assert(next.sensitivity_q8_8 == 1536U);
+    assert(next.revision == current.revision + 1U);
+    current = next;
+    assert(pm_gamepad_mapping_mutate(
+        &current, current.revision, PM_GAMEPAD_MAPPING_SET_DEADZONE,
+        0U, 4500U, &next, &validation));
+    assert(next.deadzone == 4500U);
+    assert(!pm_gamepad_mapping_mutate(
+        &next, next.revision, PM_GAMEPAD_MAPPING_SET_SENSITIVITY,
+        1U, 1024U, &current, &validation));
+    assert(validation.error == PM_GAMEPAD_VALIDATION_TUNING);
+    assert(!pm_gamepad_mapping_mutate(
+        &next, next.revision, PM_GAMEPAD_MAPPING_SET_DEADZONE,
+        0U, UINT16_MAX, &current, &validation));
+    assert(validation.error == PM_GAMEPAD_VALIDATION_TUNING);
+}
+
+static void test_replace_target_is_atomic(void) {
+    pm_gamepad_mapping_t current;
+    pm_gamepad_mapping_t next;
+    pm_gamepad_validation_t validation;
+    uint8_t start_count = 0U;
+
+    pm_gamepad_mapping_defaults(&current);
+    assert(contains_pair(&current, PM_GAMEPAD_TARGET_START,
+                         PM_GAMEPAD_SOURCE_KEY_TAB));
+    assert(contains_pair(&current, PM_GAMEPAD_TARGET_START,
+                         PM_GAMEPAD_SOURCE_KEY_ESCAPE));
+    assert(pm_gamepad_mapping_mutate(
+        &current, current.revision, PM_GAMEPAD_MAPPING_REPLACE_TARGET,
+        PM_GAMEPAD_TARGET_START, PM_GAMEPAD_SOURCE_KEY_ENTER,
+        &next, &validation));
+    for (uint8_t index = 0U; index < next.count; ++index) {
+        if (next.entries[index].target == PM_GAMEPAD_TARGET_START) {
+            ++start_count;
+            assert(next.entries[index].source == PM_GAMEPAD_SOURCE_KEY_ENTER);
+        }
+    }
+    assert(start_count == 1U);
+    assert(next.revision == current.revision + 1U);
 }
 
 static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
@@ -320,6 +384,8 @@ static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
     assert((state.buttons2 & PM_GAMEPAD_B2_A) == 0U);
 
     memset(&physical, 0, sizeof(physical));
+    mapping.sensitivity_q8_8 = 256U;
+    mapping.deadzone = 0U;
     physical.mouse_x = 10;
     physical.mouse_y = -20;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
@@ -350,6 +416,13 @@ static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
     mapping.curve_q8_8 = PM_GAMEPAD_CURVE_MIN;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
     assert(state.right_x > 2560 && state.right_x <= mapping.radial_max);
+
+    pm_gamepad_mapping_defaults(&mapping);
+    physical.mouse_x = 1;
+    physical.mouse_y = 0;
+    pm_gamepad_mapping_apply(&mapping, &physical, &state);
+    assert(state.right_x > (int16_t)mapping.deadzone);
+    assert(state.right_y == 0);
 }
 
 static void test_validation_mutation_rejection_and_previous_preservation(void) {
@@ -445,6 +518,8 @@ int main(void) {
     test_only_exact_legacy_defaults_are_upgraded();
     test_many_to_many_and_duplicate_add_are_canonical();
     test_remove_clear_and_reset_operations();
+    test_hot_mouse_tuning_mutations();
+    test_replace_target_is_atomic();
     test_socd_triggers_modifiers_wheel_and_tuning();
     test_validation_mutation_rejection_and_previous_preservation();
     return 0;

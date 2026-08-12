@@ -44,6 +44,9 @@ enum class GamepadMutationOperation(val wireId: Int) {
     REMOVE(1),
     CLEAR_TARGET(2),
     RESET_DEFAULTS(3),
+    SET_SENSITIVITY(4),
+    SET_DEADZONE(5),
+    REPLACE_TARGET(6),
 }
 
 data class GamepadMutation(
@@ -51,21 +54,28 @@ data class GamepadMutation(
     val operation: GamepadMutationOperation,
     val target: GamepadTargetId? = null,
     val source: GamepadSourceId? = null,
+    val value: Int? = null,
 ) {
     init {
         require(expectedRevision in 0..0xffff_ffffL) { "Invalid gamepad mapping revision" }
         when (operation) {
-            GamepadMutationOperation.ADD, GamepadMutationOperation.REMOVE ->
-                require(target != null && source != null) { "Mapping entry mutation requires target and source" }
+            GamepadMutationOperation.ADD, GamepadMutationOperation.REMOVE,
+            GamepadMutationOperation.REPLACE_TARGET,
+            ->
+                require(target != null && source != null && value == null) { "Mapping entry mutation requires target and source" }
             GamepadMutationOperation.CLEAR_TARGET ->
-                require(target != null && source == null) { "Clear mutation requires only a target" }
+                require(target != null && source == null && value == null) { "Clear mutation requires only a target" }
             GamepadMutationOperation.RESET_DEFAULTS ->
-                require(target == null && source == null) { "Reset mutation has no target or source" }
+                require(target == null && source == null && value == null) { "Reset mutation has no target or source" }
+            GamepadMutationOperation.SET_SENSITIVITY ->
+                require(target == null && source == null && value in 16..4096) { "Invalid camera sensitivity" }
+            GamepadMutationOperation.SET_DEADZONE ->
+                require(target == null && source == null && value in 0..Short.MAX_VALUE) { "Invalid camera floor" }
         }
     }
 
     fun command(): String =
-        "ZK $expectedRevision ${operation.wireId} ${target?.value ?: 0} ${source?.value ?: 0}"
+        "ZK $expectedRevision ${operation.wireId} ${target?.value ?: 0} ${source?.value ?: value ?: 0}"
 
     companion object {
         fun add(expectedRevision: Long, target: GamepadTargetId, source: GamepadSourceId) =
@@ -74,11 +84,20 @@ data class GamepadMutation(
         fun remove(expectedRevision: Long, target: GamepadTargetId, source: GamepadSourceId) =
             GamepadMutation(expectedRevision, GamepadMutationOperation.REMOVE, target, source)
 
+        fun replaceTarget(expectedRevision: Long, target: GamepadTargetId, source: GamepadSourceId) =
+            GamepadMutation(expectedRevision, GamepadMutationOperation.REPLACE_TARGET, target, source)
+
         fun clearTarget(expectedRevision: Long, target: GamepadTargetId) =
             GamepadMutation(expectedRevision, GamepadMutationOperation.CLEAR_TARGET, target)
 
         fun resetDefaults(expectedRevision: Long) =
             GamepadMutation(expectedRevision, GamepadMutationOperation.RESET_DEFAULTS)
+
+        fun setSensitivity(expectedRevision: Long, value: Int) =
+            GamepadMutation(expectedRevision, GamepadMutationOperation.SET_SENSITIVITY, value = value)
+
+        fun setDeadzone(expectedRevision: Long, value: Int) =
+            GamepadMutation(expectedRevision, GamepadMutationOperation.SET_DEADZONE, value = value)
     }
 }
 

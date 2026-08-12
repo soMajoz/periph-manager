@@ -211,6 +211,9 @@ static void test_mouse_vector_is_visible_then_released_and_retry_is_exact(void) 
     gamepad_runtime_init(&runtime, true);
     drain_joystick_transition(&runtime);
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 10, -5, 0, 0, false);
+    /* A 1000 Hz mouse commonly publishes an idle report before the UART task
+     * can run.  It must not overwrite the accumulated physical movement. */
+    (void)gamepad_runtime_on_mouse(&runtime, 0U, 0, 0, 0, 0, false);
     first = take_output(&runtime);
     uint8_t flags = 0U;
     state = decode_gamepad(first, &flags);
@@ -226,6 +229,25 @@ static void test_mouse_vector_is_visible_then_released_and_retry_is_exact(void) 
     assert(state.right_x == 0 && state.right_y == 0);
     assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) == 0U);
     complete(&runtime, release);
+}
+
+static void test_mouse_reports_accumulate_before_uart_service(void) {
+    gamepad_runtime_t runtime = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+    uint8_t flags = 0U;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+    (void)gamepad_runtime_on_mouse(&runtime, 0U, 1, 0, 0, 0, false);
+    (void)gamepad_runtime_on_mouse(&runtime, 0U, 2, 0, 0, 0, false);
+    (void)gamepad_runtime_on_mouse(&runtime, 0U, 0, 0, 0, 0, false);
+    output = take_output(&runtime);
+    state = decode_gamepad(output, &flags);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
+    assert(state.right_x > 5000);
+    assert(state.right_y == 0);
+    complete(&runtime, output);
 }
 
 static void test_joystick_keepalive_refreshes_a_held_key(void) {
@@ -295,6 +317,7 @@ int main() {
     test_failed_transition_preserves_the_entire_previous_state();
     test_disconnect_clears_only_that_physical_device();
     test_mouse_vector_is_visible_then_released_and_retry_is_exact();
+    test_mouse_reports_accumulate_before_uart_service();
     test_joystick_keepalive_refreshes_a_held_key();
     test_button_release_precedes_a_newer_repress();
     return 0;

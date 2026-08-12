@@ -48,7 +48,7 @@ fn open_select_capture_review_and_confirmation_are_controller_owned() {
     match action {
         GamepadBinderAction::Mutate(mutation) => {
             assert_eq!(mutation.expected_revision, 7);
-            assert_eq!(mutation.operation, GamepadMutationOperation::Add);
+            assert_eq!(mutation.operation, GamepadMutationOperation::ReplaceTarget);
             assert_eq!(mutation.target.unwrap().get(), 2);
             assert_eq!(mutation.source.unwrap().get(), 0x0101);
         }
@@ -83,11 +83,14 @@ fn duplicate_rejection_timeout_and_event_gap_preserve_confirmed_sources() {
         SourceId::new(0x0004).unwrap(),
         TargetId::new(1).unwrap(),
     ));
-    assert!(state.candidate_is_duplicate());
-    assert!(state.apply_candidate().is_err());
+    assert!(!state.candidate_is_duplicate());
+    assert!(matches!(
+        state.apply_candidate().unwrap(),
+        GamepadBinderAction::Mutate(_)
+    ));
+    state.reject_pending("test replacement rejection");
     assert_eq!(state.confirmed(), Some(&initial));
 
-    state.cancel_candidate();
     let action = state.remove_source(SourceId::new(0x0101).unwrap()).unwrap();
     assert!(matches!(action, GamepadBinderAction::Mutate(_)));
     state.reject_pending("stale revision");
@@ -172,6 +175,26 @@ fn remove_clear_reset_and_map_all_are_deterministic() {
     assert!(state.map_all_finished());
     state.cancel_map_all();
     assert!(!state.map_all_finished());
+}
+
+#[test]
+fn right_stick_mouse_look_is_an_explicit_idempotent_assignment() {
+    let mut state = GamepadBinderState::default();
+    state.open(Some(snapshot(12, &[(26, 0x0301)])));
+
+    assert!(state.use_mouse_look().unwrap().is_none());
+    assert_eq!(state.selected_target().unwrap().get(), 26);
+
+    let without_mouse = snapshot(13, &[]);
+    state.open(Some(without_mouse));
+    match state.use_mouse_look().unwrap() {
+        Some(GamepadBinderAction::Mutate(mutation)) => {
+            assert_eq!(mutation.operation, GamepadMutationOperation::ReplaceTarget);
+            assert_eq!(mutation.target.unwrap().get(), 26);
+            assert_eq!(mutation.source.unwrap().get(), 0x0301);
+        }
+        other => panic!("expected explicit mouse-look mutation, got {other:?}"),
+    }
 }
 
 #[test]

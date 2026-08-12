@@ -150,3 +150,21 @@ fn stale_mutation_never_replaces_the_confirmed_snapshot() {
     assert_eq!(model.confirmed(), Some(&current));
     assert_eq!(model.confirmation(), &MappingConfirmation::Confirmed(19));
 }
+
+#[test]
+fn replace_and_camera_tuning_commands_keep_the_opaque_numeric_wire_shape() {
+    let target = TargetId::new(26).unwrap();
+    let source = SourceId::new(0x0301).unwrap();
+    assert_eq!(
+        GamepadMutation::replace_target(9, target, source).command(),
+        "ZK 9 6 26 769"
+    );
+    assert_eq!(
+        GamepadMutation::set_sensitivity(10, 1024).command(),
+        "ZK 10 4 0 1024"
+    );
+    assert_eq!(
+        GamepadMutation::set_deadzone(11, 3000).command(),
+        "ZK 11 5 0 3000"
+    );
+}

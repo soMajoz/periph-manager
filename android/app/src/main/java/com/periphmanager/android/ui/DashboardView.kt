@@ -980,6 +980,9 @@ class DashboardView(context: Context) : View(context) {
                     null
                 }
                 GamepadBinderTap.BeginCapture -> gamepadBinder.beginCapture()
+                GamepadBinderTap.UseMouseLook -> gamepadBinder.useMouseLook()
+                is GamepadBinderTap.AdjustSensitivity -> gamepadBinder.adjustMouseSensitivity(tap.delta)
+                is GamepadBinderTap.AdjustDeadzone -> gamepadBinder.adjustMouseDeadzone(tap.delta)
                 GamepadBinderTap.CancelCapture -> gamepadBinder.cancelCapture()
                 GamepadBinderTap.ApplyCandidate -> gamepadBinder.applyCandidate()
                 GamepadBinderTap.DiscardCandidate -> {

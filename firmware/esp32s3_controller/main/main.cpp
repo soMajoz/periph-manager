@@ -1049,12 +1049,15 @@ static void gamepad_tx_task(void *)
     while (true) {
         (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         while (true) {
-            // A5/B5 physical snapshots and their release states always drain
-            // first. D5 uses only the idle space left by that path.
-            if ((mouse_events != nullptr &&
-                 uxQueueMessagesWaiting(mouse_events) != 0U) ||
-                (keyboard_events != nullptr &&
-                 uxQueueMessagesWaiting(keyboard_events) != 0U)) {
+            // In native mouse mode A5/B5 physical snapshots drain first. In
+            // joystick mode D5 *is* the physical output, so a continuously
+            // reporting 1000 Hz mouse must never starve its own stick frame.
+            const bool joystick_mode = gamepad_effective_joystick_mode();
+            if (!joystick_mode &&
+                ((mouse_events != nullptr &&
+                  uxQueueMessagesWaiting(mouse_events) != 0U) ||
+                 (keyboard_events != nullptr &&
+                  uxQueueMessagesWaiting(keyboard_events) != 0U))) {
                 vTaskDelay(1);
                 notify_gamepad_tx();
                 break;

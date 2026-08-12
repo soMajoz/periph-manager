@@ -96,9 +96,8 @@ class GamepadBinderState {
 
     fun candidateIsDuplicate(): Boolean {
         val current = candidate ?: return false
-        return confirmed?.entries.orEmpty().any {
-            it.target == current.target && it.source == current.source
-        }
+        val sources = confirmed?.entries.orEmpty().filter { it.target == current.target }
+        return sources.size == 1 && sources.single().source == current.source
     }
 
     fun applyCandidate(): GamepadBinderExternalAction {
@@ -107,7 +106,7 @@ class GamepadBinderState {
         val revision = beginMutation()
         candidate = null
         return GamepadBinderExternalAction.Mutate(
-            GamepadMutation.add(revision, current.target, current.source),
+            GamepadMutation.replaceTarget(revision, current.target, current.source),
         )
     }
 
@@ -131,6 +130,37 @@ class GamepadBinderState {
 
     fun resetDefaults(): GamepadBinderExternalAction =
         GamepadBinderExternalAction.Mutate(GamepadMutation.resetDefaults(beginMutation()))
+
+    fun useMouseLook(): GamepadBinderExternalAction? {
+        val target = GamepadTargetId(26)
+        val source = GamepadSourceId(0x0301)
+        select(target)
+        val sources = confirmed?.entries.orEmpty().filter { it.target == target }
+        if (sources.size == 1 && sources.single().source == source) {
+            return null
+        }
+        return GamepadBinderExternalAction.Mutate(
+            GamepadMutation.replaceTarget(beginMutation(), target, source),
+        )
+    }
+
+    fun adjustMouseSensitivity(deltaQ8_8: Int): GamepadBinderExternalAction? {
+        val current = checkNotNull(confirmed) { "Controller mapping is not synchronized." }.sensitivityQ8_8
+        val value = (current + deltaQ8_8).coerceIn(16, 4096)
+        if (value == current) return null
+        return GamepadBinderExternalAction.Mutate(
+            GamepadMutation.setSensitivity(beginMutation(), value),
+        )
+    }
+
+    fun adjustMouseDeadzone(delta: Int): GamepadBinderExternalAction? {
+        val snapshot = checkNotNull(confirmed) { "Controller mapping is not synchronized." }
+        val value = (snapshot.deadzone + delta).coerceIn(0, snapshot.radialMax)
+        if (value == snapshot.deadzone) return null
+        return GamepadBinderExternalAction.Mutate(
+            GamepadMutation.setDeadzone(beginMutation(), value),
+        )
+    }
 
     fun acceptConfirmed(snapshot: GamepadMappingSnapshot): Boolean {
         val current = confirmed

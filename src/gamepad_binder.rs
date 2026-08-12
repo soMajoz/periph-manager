@@ -170,10 +170,12 @@ impl GamepadBinderState {
             return false;
         };
         self.confirmed.as_ref().is_some_and(|snapshot| {
-            snapshot
+            let sources: Vec<_> = snapshot
                 .entries
                 .iter()
-                .any(|entry| entry.target == candidate.target && entry.source == candidate.source)
+                .filter(|entry| entry.target == candidate.target)
+                .collect();
+            sources.len() == 1 && sources[0].source == candidate.source
         })
     }
 
@@ -186,7 +188,7 @@ impl GamepadBinderState {
         }
         let revision = self.begin_mutation()?;
         self.candidate = None;
-        Ok(GamepadBinderAction::Mutate(GamepadMutation::add(
+        Ok(GamepadBinderAction::Mutate(GamepadMutation::replace_target(
             revision,
             candidate.target,
             candidate.source,
@@ -222,6 +224,65 @@ impl GamepadBinderState {
         Ok(GamepadBinderAction::Mutate(
             GamepadMutation::reset_defaults(revision),
         ))
+    }
+
+    pub fn use_mouse_look(&mut self) -> Result<Option<GamepadBinderAction>, String> {
+        let target = TargetId::new(26)?;
+        let source = SourceId::new(0x0301)?;
+        self.select_target(target);
+        if self.confirmed.as_ref().is_some_and(|snapshot| {
+            let sources: Vec<_> = snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.target == target)
+                .collect();
+            sources.len() == 1 && sources[0].source == source
+        }) {
+            return Ok(None);
+        }
+        let revision = self.begin_mutation()?;
+        Ok(Some(GamepadBinderAction::Mutate(GamepadMutation::replace_target(
+            revision, target, source,
+        ))))
+    }
+
+    pub fn adjust_mouse_sensitivity(
+        &mut self,
+        delta_q8_8: i32,
+    ) -> Result<Option<GamepadBinderAction>, String> {
+        let current = self
+            .confirmed
+            .as_ref()
+            .ok_or_else(|| "Controller mapping is not synchronized.".to_owned())?
+            .sensitivity_q8_8;
+        let value = (i32::from(current) + delta_q8_8).clamp(16, 4096) as u16;
+        if value == current {
+            return Ok(None);
+        }
+        let revision = self.begin_mutation()?;
+        Ok(Some(GamepadBinderAction::Mutate(
+            GamepadMutation::set_sensitivity(revision, value),
+        )))
+    }
+
+    pub fn adjust_mouse_deadzone(
+        &mut self,
+        delta: i32,
+    ) -> Result<Option<GamepadBinderAction>, String> {
+        let snapshot = self
+            .confirmed
+            .as_ref()
+            .ok_or_else(|| "Controller mapping is not synchronized.".to_owned())?;
+        let current = snapshot.deadzone;
+        let value = (i32::from(current) + delta)
+            .clamp(0, i32::from(snapshot.radial_max)) as u16;
+        if value == current {
+            return Ok(None);
+        }
+        let revision = self.begin_mutation()?;
+        Ok(Some(GamepadBinderAction::Mutate(
+            GamepadMutation::set_deadzone(revision, value),
+        )))
     }
 
     pub fn confirmed(&self) -> Option<&GamepadMappingSnapshot> {
@@ -692,6 +753,69 @@ fn render_panel(
                 if !children.is_empty() {
                     ui.separator();
                     ui.label("Stick controls");
+                    if matches!(selected.get(), 17 | 22..=26) {
+                        let configured = state.confirmed.as_ref().is_some_and(|snapshot| {
+                            let mut sources = snapshot
+                                .entries
+                                .iter()
+                                .filter(|entry| entry.target.get() == 26);
+                            sources.next().is_some_and(|entry| entry.source.get() == 0x0301)
+                                && sources.next().is_none()
+                        });
+                        let label = if configured {
+                            "CAMERA · MOUSE X/Y  ✓"
+                        } else {
+                            "USE MOUSE X/Y FOR CAMERA"
+                        };
+                        if ui
+                            .add_enabled(
+                                state.fresh && state.pending_revision.is_none(),
+                                egui::Button::new(label),
+                            )
+                            .clicked()
+                        {
+                            match state.use_mouse_look() {
+                                Ok(Some(action)) => actions.push(action),
+                                Ok(None) => {}
+                                Err(error) => state.last_error = Some(error),
+                            }
+                        }
+                        if let Some(snapshot) = state.confirmed.as_ref() {
+                            ui.label(format!(
+                                "Camera response: {:.1}x · minimum {:.0}%",
+                                f32::from(snapshot.sensitivity_q8_8) / 256.0,
+                                f32::from(snapshot.deadzone) * 100.0 /
+                                    f32::from(snapshot.radial_max),
+                            ));
+                            ui.horizontal(|ui| {
+                                for (label, sensitivity, delta) in [
+                                    ("SENS −", true, -128),
+                                    ("SENS +", true, 128),
+                                    ("FLOOR −", false, -500),
+                                    ("FLOOR +", false, 500),
+                                ] {
+                                    if ui
+                                        .add_enabled(
+                                            state.fresh && state.pending_revision.is_none(),
+                                            egui::Button::new(label),
+                                        )
+                                        .clicked()
+                                    {
+                                        let result = if sensitivity {
+                                            state.adjust_mouse_sensitivity(delta)
+                                        } else {
+                                            state.adjust_mouse_deadzone(delta)
+                                        };
+                                        match result {
+                                            Ok(Some(action)) => actions.push(action),
+                                            Ok(None) => {}
+                                            Err(error) => state.last_error = Some(error),
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
                     ui.horizontal_wrapped(|ui| {
                         for child in children {
                             let target = TargetId::new(*child).unwrap();

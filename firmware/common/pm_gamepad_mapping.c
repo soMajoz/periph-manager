@@ -9,9 +9,15 @@ enum {
     PM_GAMEPAD_SNAPSHOT_HEADER_SIZE = 6,
     PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE = 3,
     PM_GAMEPAD_SNAPSHOT_TUNING_SIZE = 10,
-    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 256,
+    /* A 1000 Hz mouse commonly reports only one or two counts per USB frame.
+     * The former 1.0x/zero-floor defaults produced stick values below Apex's
+     * controller deadzone, so the camera appeared completely stationary. */
+    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 1024,
+    PM_GAMEPAD_DEFAULT_DEADZONE = 3000,
     PM_GAMEPAD_DEFAULT_CURVE_Q8_8 = 256,
     PM_GAMEPAD_DEFAULT_RADIAL_MAX = 32767,
+    PM_GAMEPAD_PREVIOUS_SENSITIVITY_Q8_8 = 256,
+    PM_GAMEPAD_PREVIOUS_DEADZONE = 0,
 };
 
 static const pm_gamepad_mapping_entry_t DEFAULT_ENTRIES[] = {
@@ -266,18 +272,54 @@ void pm_gamepad_mapping_defaults(pm_gamepad_mapping_t *out) {
                            sizeof(DEFAULT_ENTRIES[0]));
     memcpy(out->entries, DEFAULT_ENTRIES, sizeof(DEFAULT_ENTRIES));
     out->sensitivity_q8_8 = PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8;
+    out->deadzone = PM_GAMEPAD_DEFAULT_DEADZONE;
     out->curve_q8_8 = PM_GAMEPAD_DEFAULT_CURVE_Q8_8;
     out->radial_max = PM_GAMEPAD_DEFAULT_RADIAL_MAX;
 }
 
+static bool same_factory_mapping(const pm_gamepad_mapping_t *left,
+                                 const pm_gamepad_mapping_t *right) {
+    if (left->count != right->count ||
+        left->sensitivity_q8_8 != right->sensitivity_q8_8 ||
+        left->deadzone != right->deadzone ||
+        left->curve_q8_8 != right->curve_q8_8 ||
+        left->radial_max != right->radial_max ||
+        left->flags != right->flags ||
+        left->reserved != right->reserved) {
+        return false;
+    }
+    for (uint8_t index = 0U; index < right->count; ++index) {
+        if (left->entries[index].target != right->entries[index].target ||
+            left->entries[index].source != right->entries[index].source) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
+    pm_gamepad_mapping_t previous;
     pm_gamepad_mapping_t legacy;
     uint8_t write = 0U;
 
     if (mapping == NULL || mapping->revision == UINT32_MAX) {
         return false;
     }
-    pm_gamepad_mapping_defaults(&legacy);
+    pm_gamepad_mapping_defaults(&previous);
+    previous.revision = mapping->revision;
+    previous.sensitivity_q8_8 = PM_GAMEPAD_PREVIOUS_SENSITIVITY_Q8_8;
+    previous.deadzone = PM_GAMEPAD_PREVIOUS_DEADZONE;
+
+    /* Upgrade the exact 22-entry factory map shipped before mouse-look
+     * tuning.  Any customized entry or tuning value keeps the user's map. */
+    if (same_factory_mapping(mapping, &previous)) {
+        const uint32_t next_revision = mapping->revision + 1U;
+        pm_gamepad_mapping_defaults(mapping);
+        mapping->revision = next_revision;
+        return true;
+    }
+
+    legacy = previous;
     for (uint8_t index = 0U; index < legacy.count; ++index) {
         pm_gamepad_mapping_entry_t entry = legacy.entries[index];
         if (entry.target == PM_GAMEPAD_TARGET_BACK &&
@@ -293,15 +335,7 @@ bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
     legacy.count = write;
     legacy.revision = mapping->revision;
 
-    if (mapping->count != legacy.count ||
-        mapping->sensitivity_q8_8 != legacy.sensitivity_q8_8 ||
-        mapping->deadzone != legacy.deadzone ||
-        mapping->curve_q8_8 != legacy.curve_q8_8 ||
-        mapping->radial_max != legacy.radial_max ||
-        mapping->flags != legacy.flags ||
-        mapping->reserved != legacy.reserved ||
-        memcmp(mapping->entries, legacy.entries,
-               (size_t)legacy.count * sizeof(legacy.entries[0])) != 0) {
+    if (!same_factory_mapping(mapping, &legacy)) {
         return false;
     }
     const uint32_t next_revision = mapping->revision + 1U;
@@ -460,6 +494,45 @@ bool pm_gamepad_mapping_mutate(const pm_gamepad_mapping_t *current,
     case PM_GAMEPAD_MAPPING_RESET_DEFAULTS:
         pm_gamepad_mapping_defaults(&candidate);
         break;
+    case PM_GAMEPAD_MAPPING_SET_SENSITIVITY:
+        if (target != 0U || source < PM_GAMEPAD_SENSITIVITY_MIN ||
+            source > PM_GAMEPAD_SENSITIVITY_MAX) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_TUNING, 0U);
+            return false;
+        }
+        candidate.sensitivity_q8_8 = source;
+        break;
+    case PM_GAMEPAD_MAPPING_SET_DEADZONE:
+        if (target != 0U || source > candidate.radial_max) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_TUNING, 0U);
+            return false;
+        }
+        candidate.deadzone = source;
+        break;
+    case PM_GAMEPAD_MAPPING_REPLACE_TARGET: {
+        uint8_t write = 0U;
+        if (!target_valid(target)) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_TARGET, 0U);
+            return false;
+        }
+        if (!source_valid(source)) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_SOURCE, 0U);
+            return false;
+        }
+        for (index = 0U; index < candidate.count; ++index) {
+            if (candidate.entries[index].target != target) {
+                candidate.entries[write++] = candidate.entries[index];
+            }
+        }
+        if (write == PM_GAMEPAD_MAPPING_MAX_ENTRIES) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_COUNT, 0U);
+            return false;
+        }
+        candidate.entries[write].target = target;
+        candidate.entries[write].source = source;
+        candidate.count = (uint8_t)(write + 1U);
+        break;
+    }
     default:
         validation_set(result, PM_GAMEPAD_VALIDATION_OPERATION, 0U);
         return false;
