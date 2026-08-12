@@ -389,17 +389,17 @@ static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
     physical.mouse_x = 10;
     physical.mouse_y = -20;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x == 2560);
-    assert(state.right_y == -5120);
+    assert(state.right_x == -2560);
+    assert(state.right_y == 5120);
     mapping.sensitivity_q8_8 = 128U;
-    pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x == 1280);
-    assert(state.right_y == -2560);
-    mapping.flags = PM_GAMEPAD_TUNING_INVERT_X |
-                    PM_GAMEPAD_TUNING_INVERT_Y;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
     assert(state.right_x == -1280);
     assert(state.right_y == 2560);
+    mapping.flags = PM_GAMEPAD_TUNING_INVERT_X |
+                    PM_GAMEPAD_TUNING_INVERT_Y;
+    pm_gamepad_mapping_apply(&mapping, &physical, &state);
+    assert(state.right_x == 1280);
+    assert(state.right_y == -2560);
 
     mapping.flags = 0U;
     mapping.sensitivity_q8_8 = 256U;
@@ -407,21 +407,21 @@ static void test_socd_triggers_modifiers_wheel_and_tuning(void) {
     physical.mouse_x = 1;
     physical.mouse_y = 0;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x >= 1000 && state.right_x < 1300);
+    assert(state.right_x <= -1000 && state.right_x > -1300);
     mapping.deadzone = 0U;
     mapping.curve_q8_8 = PM_GAMEPAD_CURVE_MAX;
     physical.mouse_x = 10;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x > 0 && state.right_x < 2560);
+    assert(state.right_x < 0 && state.right_x > -2560);
     mapping.curve_q8_8 = PM_GAMEPAD_CURVE_MIN;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x > 2560 && state.right_x <= mapping.radial_max);
+    assert(state.right_x < -2560 && state.right_x >= -mapping.radial_max);
 
     pm_gamepad_mapping_defaults(&mapping);
     physical.mouse_x = 1;
     physical.mouse_y = 0;
     pm_gamepad_mapping_apply(&mapping, &physical, &state);
-    assert(state.right_x > (int16_t)mapping.deadzone);
+    assert(state.right_x < -(int16_t)mapping.deadzone);
     assert(state.right_y == 0);
 }
 

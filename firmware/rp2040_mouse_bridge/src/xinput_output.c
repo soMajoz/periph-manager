@@ -48,8 +48,26 @@ bool xinput_output_accept(xinput_output_t *output,
          * the following zero vector cannot erase it before the USB poll. */
         output->transient = *state;
         output->transient_pending = true;
+        output->transient_active = true;
+        output->transient_release_pending = true;
+        output->transient_until_ms = now_ms + XINPUT_TRANSIENT_HOLD_MS;
+        if (!output->latest_base_known) {
+            output->latest_base = *state;
+            output->latest_base.right_x = 0;
+            output->latest_base.right_y = 0;
+            output->latest_base_known = true;
+        }
     } else if (!pm_gamepad_mailbox_publish(&output->mailbox, state, flags)) {
         return false;
+    } else {
+        output->latest_base = *state;
+        output->latest_base_known = true;
+        output->base_update_pending = output->transient_active;
+        if ((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U) {
+            output->transient_pending = false;
+            output->transient_active = false;
+            output->base_update_pending = false;
+        }
     }
     output->last_sequence = sequence;
     output->sequence_known = true;
@@ -59,8 +77,8 @@ bool xinput_output_accept(xinput_output_t *output,
     return true;
 }
 
-bool xinput_output_take(xinput_output_t *output,
-                        pm_xinput_report_t *report) {
+bool xinput_output_take_at(xinput_output_t *output, uint32_t now_ms,
+                           pm_xinput_report_t *report) {
     pm_gamepad_state_t state;
     uint8_t flags;
 
@@ -72,20 +90,53 @@ bool xinput_output_take(xinput_output_t *output,
         output->retry_pending = false;
         return true;
     }
-    if (!output->mailbox.barrier_pending && output->transient_pending) {
-        state = output->transient;
+    if (output->mailbox.barrier_pending) {
         output->transient_pending = false;
-    } else {
+        output->transient_active = false;
+        output->transient_release_pending = false;
+        output->base_update_pending = false;
         if (!pm_gamepad_mailbox_peek(&output->mailbox, &state, &flags)) {
             return false;
         }
-        (void)flags;
         (void)pm_gamepad_mailbox_mark_sent(&output->mailbox);
+    } else if (output->transient_pending) {
+        state = output->transient;
+        output->transient_pending = false;
+    } else if (output->transient_active &&
+               (int32_t)(now_ms - output->transient_until_ms) < 0) {
+        if (!output->base_update_pending || !output->latest_base_known) {
+            return false;
+        }
+        state = output->latest_base;
+        state.right_x = output->transient.right_x;
+        state.right_y = output->transient.right_y;
+        output->base_update_pending = false;
+    } else {
+        output->transient_active = false;
+        output->base_update_pending = false;
+        if (!pm_gamepad_mailbox_peek(&output->mailbox, &state, &flags)) {
+            if (!output->transient_release_pending ||
+                !output->latest_base_known) return false;
+            state = output->latest_base;
+        } else {
+            (void)pm_gamepad_mailbox_mark_sent(&output->mailbox);
+        }
+        output->transient_release_pending = false;
     }
     pm_gamepad_to_xinput(&state, report);
     output->last_report = *report;
     output->last_report_valid = true;
     return true;
+}
+
+bool xinput_output_take(xinput_output_t *output,
+                        pm_xinput_report_t *report) {
+    return xinput_output_take_at(
+        output,
+        output != NULL
+            ? output->last_accepted_ms + XINPUT_TRANSIENT_HOLD_MS
+            : 0U,
+        report);
 }
 
 void xinput_output_retry(xinput_output_t *output) {
@@ -106,6 +157,10 @@ bool xinput_output_service_stale(xinput_output_t *output,
     /* A stale pressed latest/retry must never follow the safety neutral. */
     pm_gamepad_mailbox_init(&output->mailbox);
     output->transient_pending = false;
+    output->transient_active = false;
+    output->transient_release_pending = false;
+    output->base_update_pending = false;
+    output->latest_base_known = false;
     output->retry_pending = false;
     output->last_report_valid = false;
     output->sequence_known = false;

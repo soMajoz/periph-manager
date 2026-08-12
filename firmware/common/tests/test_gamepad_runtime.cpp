@@ -245,7 +245,7 @@ static void test_mouse_reports_accumulate_before_uart_service(void) {
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
     assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
-    assert(state.right_x > 5000);
+    assert(state.right_x < -5000);
     assert(state.right_y == 0);
     complete(&runtime, output);
 }
@@ -311,6 +311,44 @@ static void test_button_release_precedes_a_newer_repress(void) {
     complete(&runtime, output);
 }
 
+static void test_inventory_layer_keeps_xinput_and_maps_mouse_controls(void) {
+    gamepad_runtime_t runtime = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+    uint8_t flags = 0U;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+    assert(gamepad_runtime_set_inventory_layer(&runtime, true));
+    output = take_output(&runtime);
+    complete(&runtime, output);
+
+    (void)gamepad_runtime_on_mouse(&runtime, 0x01U, 8, -5, 0, 0, false);
+    output = take_output(&runtime);
+    state = decode_gamepad(output, &flags);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
+    assert(state.left_x < 0 && state.left_y > 0);
+    assert(state.right_x == 0 && state.right_y == 0);
+    assert((state.buttons2 & PM_GAMEPAD_B2_A) != 0U);
+    assert(state.right_trigger == 0U);
+    complete(&runtime, output);
+
+    (void)gamepad_runtime_on_mouse(&runtime, 0x02U, 0, 0, 0, 0, false);
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert((state.buttons2 & PM_GAMEPAD_B2_A) == 0U);
+    assert((state.buttons2 & PM_GAMEPAD_B2_B) != 0U);
+    assert(state.left_trigger == 0U && state.right_trigger == 0U);
+    complete(&runtime, output);
+
+    assert(gamepad_runtime_set_inventory_layer(&runtime, false));
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert((state.buttons2 & PM_GAMEPAD_B2_B) == 0U);
+    assert(state.left_trigger == UINT8_MAX);
+    complete(&runtime, output);
+}
+
 int main() {
     test_mouse_to_joystick_is_ordered_and_mapped();
     test_joystick_to_mouse_restores_latest_physical_snapshots();
@@ -320,5 +358,6 @@ int main() {
     test_mouse_reports_accumulate_before_uart_service();
     test_joystick_keepalive_refreshes_a_held_key();
     test_button_release_precedes_a_newer_repress();
+    test_inventory_layer_keeps_xinput_and_maps_mouse_controls();
     return 0;
 }

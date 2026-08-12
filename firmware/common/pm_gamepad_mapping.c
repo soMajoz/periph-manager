@@ -210,8 +210,10 @@ static void scale_vector_to_magnitude(int64_t x, int64_t y,
 static void tuned_mouse_vector(const pm_gamepad_mapping_t *mapping,
                                const pm_gamepad_physical_t *physical,
                                int16_t *out_x, int16_t *out_y) {
-    int64_t x = (int64_t)physical->mouse_x * mapping->sensitivity_q8_8;
-    int64_t y = (int64_t)physical->mouse_y * mapping->sensitivity_q8_8;
+    /* USB HID relative axes are positive right/down while the emulated
+     * controller observed by the target uses the opposite camera axes. */
+    int64_t x = -(int64_t)physical->mouse_x * mapping->sensitivity_q8_8;
+    int64_t y = -(int64_t)physical->mouse_y * mapping->sensitivity_q8_8;
     const uint32_t radial = mapping->radial_max;
     uint64_t magnitude;
     uint32_t curved;
@@ -260,6 +262,18 @@ static void tuned_mouse_vector(const pm_gamepad_mapping_t *mapping,
                             radial);
     }
     scale_vector_to_magnitude(x, y, curved, out_x, out_y);
+}
+
+void pm_gamepad_mapping_mouse_vector(const pm_gamepad_mapping_t *mapping,
+                                     int16_t mouse_x, int16_t mouse_y,
+                                     int16_t *stick_x, int16_t *stick_y) {
+    pm_gamepad_physical_t physical = {0};
+    if (mapping == NULL || stick_x == NULL || stick_y == NULL) {
+        return;
+    }
+    physical.mouse_x = mouse_x;
+    physical.mouse_y = mouse_y;
+    tuned_mouse_vector(mapping, &physical, stick_x, stick_y);
 }
 
 void pm_gamepad_mapping_defaults(pm_gamepad_mapping_t *out) {

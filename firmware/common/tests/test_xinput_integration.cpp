@@ -34,7 +34,7 @@ bool report_is_neutral(const pm_xinput_report_t &report)
 void drain_usb(TwoChipHarness *harness)
 {
     pm_xinput_report_t report = {};
-    while (xinput_output_take(&harness->rp, &report)) {
+    while (xinput_output_take_at(&harness->rp, harness->now_ms, &report)) {
         assert(report.report_id == 0U);
         assert(report.report_size == 20U);
         for (size_t index = 0U; index < sizeof(report.reserved); ++index) {
@@ -144,6 +144,13 @@ void test_exact_cross_stack_sequence_and_recovery()
     assert(!gamepad_runtime_on_mouse(
         &harness.esp, 0x01U, 12, -7, 0, 0, false));
     drain_esp(&harness);
+    assert(harness.last_report.left_y == INT16_MAX);
+    assert(harness.last_report.right_trigger == UINT8_MAX);
+    assert(harness.last_report.right_x < 0);
+    assert(harness.last_report.right_y > 0);
+
+    harness.now_ms += XINPUT_TRANSIENT_HOLD_MS;
+    drain_usb(&harness);
     assert(harness.last_report.left_y == INT16_MAX);
     assert(harness.last_report.right_trigger == UINT8_MAX);
     assert(harness.last_report.right_x == 0);
@@ -389,6 +396,8 @@ void test_one_hour_equivalent_deterministic_stress()
     memset(&generated, 0, sizeof(generated));
     (void)gamepad_runtime_set_generated_layer(&harness.esp, &generated);
     drain_esp(&harness);
+    harness.now_ms += XINPUT_TRANSIENT_HOLD_MS;
+    drain_usb(&harness);
     assert(report_is_neutral(harness.last_report));
     assert(stale_neutrals == 1U);
     assert(mapping_mutations > 0U && captures > 0U);

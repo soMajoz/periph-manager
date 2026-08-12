@@ -28,6 +28,27 @@ void compose_from_physical(const gamepad_runtime_t *runtime,
 {
     pm_gamepad_state_t physical = {};
     pm_gamepad_mapping_apply(&runtime->mapping, input, &physical);
+    if (runtime->inventory_layer_active) {
+        int16_t cursor_x = 0;
+        int16_t cursor_y = 0;
+        pm_gamepad_mapping_mouse_vector(
+            &runtime->mapping, input->mouse_x, input->mouse_y,
+            &cursor_x, &cursor_y);
+        physical.right_x = 0;
+        physical.right_y = 0;
+        if (cursor_x != 0 || cursor_y != 0) {
+            physical.left_x = cursor_x;
+            physical.left_y = cursor_y;
+        }
+        physical.left_trigger = 0;
+        physical.right_trigger = 0;
+        if ((input->mouse_buttons & 0x01U) != 0U) {
+            physical.buttons2 |= PM_GAMEPAD_B2_A;
+        }
+        if ((input->mouse_buttons & 0x02U) != 0U) {
+            physical.buttons2 |= PM_GAMEPAD_B2_B;
+        }
+    }
     output->buttons1 = static_cast<uint8_t>(
         physical.buttons1 | runtime->generated.buttons1);
     output->buttons2 = static_cast<uint8_t>(
@@ -248,6 +269,7 @@ bool gamepad_runtime_set_mode(gamepad_runtime_t *runtime, bool joystick)
     candidate.pending_wheel_vertical = 0;
     candidate.pending_wheel_horizontal = 0;
     candidate.mouse_transient_pending = false;
+    candidate.inventory_layer_active = false;
     pm_gamepad_mailbox_init(&candidate.mailbox);
     if (!pm_gamepad_mailbox_publish(
             &candidate.mailbox, &neutral,
@@ -414,6 +436,24 @@ bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
         runtime->mapping.radial_max,
         &generated.right_x, &generated.right_y);
     return gamepad_runtime_set_generated_layer(runtime, &generated);
+}
+
+bool gamepad_runtime_set_inventory_layer(gamepad_runtime_t *runtime,
+                                         bool active)
+{
+    if (runtime == nullptr ||
+        runtime->mode != GAMEPAD_RUNTIME_MODE_JOYSTICK) {
+        return false;
+    }
+    if (runtime->inventory_layer_active == active) return true;
+    runtime->inventory_layer_active = active;
+    memset(&runtime->generated, 0, sizeof(runtime->generated));
+    runtime->pending_mouse_x = 0;
+    runtime->pending_mouse_y = 0;
+    runtime->pending_wheel_vertical = 0;
+    runtime->pending_wheel_horizontal = 0;
+    runtime->mouse_transient_pending = false;
+    return publish_effective(runtime);
 }
 
 bool gamepad_runtime_legacy_passthrough_enabled(

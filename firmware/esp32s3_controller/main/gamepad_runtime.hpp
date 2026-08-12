@@ -69,6 +69,7 @@ struct gamepad_runtime_t {
     bool mouse_transient_pending;
     bool release_pending;
     bool keepalive_clock_known;
+    bool inventory_layer_active;
 };
 
 void gamepad_runtime_init(gamepad_runtime_t *runtime, bool joystick);
@@ -87,6 +88,8 @@ bool gamepad_runtime_set_generated_layer(gamepad_runtime_t *runtime,
                                          const pm_gamepad_state_t *generated);
 bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
                                     const ApexGamepadOutput *output);
+bool gamepad_runtime_set_inventory_layer(gamepad_runtime_t *runtime,
+                                         bool active);
 bool gamepad_runtime_legacy_passthrough_enabled(
     const gamepad_runtime_t *runtime);
 bool gamepad_runtime_has_pending_tx(const gamepad_runtime_t *runtime);

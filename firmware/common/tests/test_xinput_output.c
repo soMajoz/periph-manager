@@ -100,15 +100,20 @@ static void test_transient_mouse_vector_precedes_newer_neutral_snapshot(void) {
         &output, 10U, 1U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
     assert(xinput_output_accept(&output, 11U, 2U, 0U, &held));
 
-    report = take_report(&output);
+    assert(xinput_output_take_at(&output, 10U, &report));
     assert(report.right_x == movement.right_x);
     assert(report.right_y == movement.right_y);
     assert(report.buttons1 == movement.buttons1);
 
-    report = take_report(&output);
+    assert(xinput_output_take_at(&output, 11U, &report));
+    assert(report.right_x == movement.right_x);
+    assert(report.right_y == movement.right_y);
+    assert(report.buttons1 == held.buttons1);
+    assert(!xinput_output_take_at(&output, 17U, &report));
+    assert(xinput_output_take_at(&output, 18U, &report));
     assert(report.right_x == 0 && report.right_y == 0);
     assert(report.buttons1 == held.buttons1);
-    assert(!xinput_output_take(&output, &report));
+    assert(!xinput_output_take_at(&output, 19U, &report));
 }
 
 static void test_transient_vectors_coalesce_to_latest_stick_state(void) {
@@ -131,7 +136,64 @@ static void test_transient_vectors_coalesce_to_latest_stick_state(void) {
     report = take_report(&output);
     assert(report.right_x == second.right_x);
     assert(report.right_y == second.right_y);
+    report = take_report(&output);
+    assert(report.right_x == 0 && report.right_y == 0);
     assert(!xinput_output_take(&output, &report));
+}
+
+static void test_continuous_transients_never_insert_zero_between_samples(void) {
+    pm_gamepad_state_t movement = {0};
+    pm_gamepad_state_t base = {0};
+    xinput_output_t output;
+    pm_xinput_report_t report;
+
+    xinput_output_init(&output);
+    consume_initial_neutral(&output);
+    movement.right_x = -9000;
+    movement.right_y = 7000;
+    assert(xinput_output_accept(
+        &output, 10U, 1U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
+    assert(xinput_output_accept(&output, 10U, 2U, 0U, &base));
+    assert(xinput_output_take_at(&output, 10U, &report));
+    assert(report.right_x == -9000 && report.right_y == 7000);
+    assert(xinput_output_take_at(&output, 11U, &report));
+    assert(report.right_x == -9000 && report.right_y == 7000);
+
+    movement.right_x = -11000;
+    assert(xinput_output_accept(
+        &output, 12U, 3U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
+    assert(xinput_output_take_at(&output, 12U, &report));
+    assert(report.right_x == -11000 && report.right_y == 7000);
+    assert(!xinput_output_take_at(&output, 19U, &report));
+    assert(xinput_output_take_at(&output, 20U, &report));
+    assert(report.right_x == 0 && report.right_y == 0);
+}
+
+static void test_button_edges_update_during_a_held_camera_vector(void) {
+    pm_gamepad_state_t movement = {0};
+    pm_gamepad_state_t pressed = {0};
+    pm_gamepad_state_t released = {0};
+    xinput_output_t output;
+    pm_xinput_report_t report;
+
+    movement.right_x = -10000;
+    movement.right_y = 8000;
+    pressed.buttons2 = PM_GAMEPAD_B2_A;
+    xinput_output_init(&output);
+    consume_initial_neutral(&output);
+    assert(xinput_output_accept(
+        &output, 20U, 1U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
+    assert(xinput_output_take_at(&output, 20U, &report));
+
+    assert(xinput_output_accept(&output, 21U, 2U, 0U, &pressed));
+    assert(xinput_output_take_at(&output, 21U, &report));
+    assert((report.buttons2 & PM_GAMEPAD_B2_A) != 0U);
+    assert(report.right_x == -10000 && report.right_y == 8000);
+
+    assert(xinput_output_accept(&output, 22U, 3U, 0U, &released));
+    assert(xinput_output_take_at(&output, 22U, &report));
+    assert((report.buttons2 & PM_GAMEPAD_B2_A) == 0U);
+    assert(report.right_x == -10000 && report.right_y == 8000);
 }
 
 static void test_stale_link_emits_exactly_one_neutral_barrier(void) {
@@ -236,6 +298,8 @@ int main(void) {
     test_rejected_usb_submission_retries_exact_report();
     test_transient_mouse_vector_precedes_newer_neutral_snapshot();
     test_transient_vectors_coalesce_to_latest_stick_state();
+    test_continuous_transients_never_insert_zero_between_samples();
+    test_button_edges_update_during_a_held_camera_vector();
     test_stale_link_emits_exactly_one_neutral_barrier();
     test_stale_link_starts_a_new_sequence_session();
     test_mount_unmount_bad_crc_and_rollback_cannot_create_pressed();

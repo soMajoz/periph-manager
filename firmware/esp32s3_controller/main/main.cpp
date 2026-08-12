@@ -1005,20 +1005,20 @@ static void service_gamepad_ui_passthrough(bool apex_active, int64_t now_us)
 {
     const bool joystick_configured =
         state_protocol_input_mode_is_joystick();
-    bool requested_native = false;
+    bool requested_inventory = false;
     bool applied = false;
 
     portENTER_CRITICAL(&gamepad_runtime_mux);
     (void)gamepad_ui_passthrough_reconcile(
         &gamepad_ui_passthrough, apex_active, joystick_configured);
     if (gamepad_ui_passthrough_peek_request(
-            &gamepad_ui_passthrough, &requested_native) &&
+            &gamepad_ui_passthrough, &requested_inventory) &&
         !gamepad_runtime_has_pending_tx(&gamepad_runtime)) {
-        applied = gamepad_runtime_set_mode(
-            &gamepad_runtime, !requested_native);
+        applied = gamepad_runtime_set_inventory_layer(
+            &gamepad_runtime, requested_inventory);
         if (applied) {
             gamepad_ui_passthrough_complete_request(
-                &gamepad_ui_passthrough, requested_native);
+                &gamepad_ui_passthrough, requested_inventory);
         }
     }
     const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
@@ -1026,7 +1026,7 @@ static void service_gamepad_ui_passthrough(bool apex_active, int64_t now_us)
 
     if (!applied) return;
     if (apex_active) {
-        apex_runtime_set_joystick_output(!requested_native, now_us);
+        apex_runtime_set_joystick_output(true, now_us);
         apex_runtime_cancel_generated_output(now_us);
     }
     release_generated_keyboard_state();

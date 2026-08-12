@@ -134,8 +134,9 @@ typedef struct {
     uint8_t modifiers;
     uint8_t keys[PM_GAMEPAD_PHYSICAL_KEY_SLOTS];
     uint8_t mouse_buttons;
-    /* Signed, normalized mouse counts. At Q8.8 sensitivity 1.0 each count
-     * contributes 256 stick units before curve/deadzone/radial limiting. */
+    /* Signed USB HID mouse counts (positive right/down). At Q8.8 sensitivity
+     * 1.0 each count contributes 256 stick units before camera-axis
+     * orientation, curve/deadzone and radial limiting. */
     int16_t mouse_x;
     int16_t mouse_y;
     int8_t wheel_vertical;
@@ -163,6 +164,9 @@ bool pm_gamepad_mapping_decode(const uint8_t *bytes, size_t length,
 void pm_gamepad_mapping_apply(const pm_gamepad_mapping_t *mapping,
                               const pm_gamepad_physical_t *physical,
                               pm_gamepad_state_t *state);
+void pm_gamepad_mapping_mouse_vector(const pm_gamepad_mapping_t *mapping,
+                                     int16_t mouse_x, int16_t mouse_y,
+                                     int16_t *stick_x, int16_t *stick_y);
 
 #ifdef __cplusplus
 }

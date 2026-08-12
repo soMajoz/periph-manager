@@ -825,7 +825,7 @@ static void flush_xinput_output(void)
          * its sequence at zero while the RP2040 remains mounted. */
         pm_gamepad_parser_init(&gamepad_parser);
     }
-    if (xinput_device_ready() && xinput_output_take(&xinput_output, &report) &&
+    if (xinput_device_ready() && xinput_output_take_at(&xinput_output, now, &report) &&
         !xinput_device_submit(&report)) {
         xinput_output_retry(&xinput_output);
     }

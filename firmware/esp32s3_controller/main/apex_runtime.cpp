@@ -39,8 +39,8 @@ constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
 // Mouse-mode jitter uses 3-5 relative counts. The equivalent XInput overlay
 // must clear a normal in-game stick deadzone while remaining far below the
-// radial limit, so one count is 1/16 of the full signed stick range.
-constexpr int16_t JITTER_GAMEPAD_UNIT = 2048;
+// radial limit, so one count is 1/8 of the full signed stick range.
+constexpr int16_t JITTER_GAMEPAD_UNIT = 4096;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};

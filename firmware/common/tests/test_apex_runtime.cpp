@@ -390,11 +390,11 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     assert(apex_runtime_apply_parameter(7, "1"));
 
     physical_mouse_joystick(3, 4, -2, 0, 0);
-    expect_gamepad_output(0, 0, 2048, 0);
+    expect_gamepad_output(0, 0, 4096, 0);
     expect_no_gamepad_output(999);
-    expect_gamepad_output(1000, -6144, 6144, 0);
+    expect_gamepad_output(1000, -12288, 12288, 0);
     expect_no_gamepad_output(1999);
-    expect_gamepad_output(2000, 6144, -6144, 0);
+    expect_gamepad_output(2000, 12288, -12288, 0);
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.
