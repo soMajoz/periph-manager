@@ -975,6 +975,10 @@ class DashboardView(context: Context) : View(context) {
         try {
             val action = when (tap) {
                 GamepadBinderTap.Close -> gamepadBinder.close()
+                is GamepadBinderTap.Mode -> {
+                    gamepadBinder.setMode(tap.mode)
+                    null
+                }
                 is GamepadBinderTap.Select -> {
                     gamepadBinder.select(tap.target)
                     null

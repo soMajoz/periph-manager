@@ -104,9 +104,10 @@ class ControllerEventTest {
         )
 
         val payload = byteArrayOf(
-            1, 7, 0, 0, 0, 0,
+            2, 7, 0, 0, 0, 0,
             0, 1, 0, 8,
             0, 1, -1, 127, 0, 0,
+            1, 2, 0, 0, 0, 0, 0, 0,
         )
         val encoded = java.util.Base64.getEncoder().encodeToString(payload)
         val crc = java.util.zip.CRC32().apply { update(payload) }.value

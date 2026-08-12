@@ -6,8 +6,8 @@ use periph_manager::gamepad_mapping::{
 };
 
 fn payload(revision: u32, count: u8) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(16 + count as usize * 3);
-    bytes.push(1);
+    let mut bytes = Vec::with_capacity(24 + count as usize * 3);
+    bytes.push(2);
     bytes.extend_from_slice(&revision.to_le_bytes());
     bytes.push(count);
     for index in 0..count {
@@ -25,6 +25,7 @@ fn payload(revision: u32, count: u8) -> Vec<u8> {
     bytes.extend_from_slice(&32767_u16.to_le_bytes());
     bytes.push(0);
     bytes.push(0);
+    bytes.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 0]);
     bytes
 }
 
@@ -40,9 +41,9 @@ fn response(bytes: &[u8]) -> String {
 #[test]
 fn decodes_the_real_maximum_snapshot_and_rejects_corruption() {
     let maximum = payload(0x1234_5678, 64);
-    assert_eq!(maximum.len(), 208);
+    assert_eq!(maximum.len(), 216);
     let snapshot = decode_mapping_response(&response(&maximum)).unwrap();
-    assert_eq!(snapshot.version, 1);
+    assert_eq!(snapshot.version, 2);
     assert_eq!(snapshot.revision, 0x1234_5678);
     assert_eq!(snapshot.entries.len(), 64);
     assert_eq!(snapshot.sensitivity_q8_8, 256);
@@ -54,7 +55,7 @@ fn decodes_the_real_maximum_snapshot_and_rejects_corruption() {
     assert!(decode_mapping_response(&bad_crc).is_err());
 
     let mut bad_version = maximum.clone();
-    bad_version[0] = 2;
+    bad_version[0] = 3;
     assert!(decode_mapping_response(&response(&bad_version)).is_err());
 
     let too_many = payload(7, 65);

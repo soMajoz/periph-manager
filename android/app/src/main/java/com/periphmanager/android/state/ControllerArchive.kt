@@ -45,7 +45,7 @@ data class ControllerArchive(
 ) {
     companion object {
         const val CURRENT_VERSION = 3
-        const val MAX_GAMEPAD_MAPPING_BYTES = 208
+        const val MAX_GAMEPAD_MAPPING_BYTES = 216
     }
 }
 

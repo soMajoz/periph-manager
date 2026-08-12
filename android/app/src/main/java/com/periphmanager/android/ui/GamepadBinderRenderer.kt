@@ -25,6 +25,7 @@ data class GamepadBinderLayout(
 
 sealed interface GamepadBinderTap {
     data object Close : GamepadBinderTap
+    data class Mode(val mode: GamepadBinderMode) : GamepadBinderTap
     data class Select(val target: GamepadTargetId) : GamepadBinderTap
     data object BeginCapture : GamepadBinderTap
     data object UseMouseLook : GamepadBinderTap
@@ -84,14 +85,21 @@ class GamepadBinderRenderer(
         }
         val selectedLayer = state.selected?.let { geometry.control(it.value)?.layer }
 
-        title(canvas, "XBOX 360 MAPPING", viewport.left + margin, viewport.top + dp(29f), 18f)
+        title(canvas, "XBOX 360 MAPPING", viewport.left + margin, viewport.top + dp(24f), 16f)
         val status = when {
             state.pendingRevision != null -> "WAITING FOR CONTROLLER"
             state.captureTarget != null -> "PRESS A PHYSICAL INPUT"
             state.fresh -> "CONFIRMED"
             else -> "REFRESH REQUIRED"
         }
-        label(canvas, status, viewport.left + margin, viewport.top + dp(44f), 9f, ACCENT)
+        label(canvas, status, viewport.left + margin, viewport.top + dp(41f), 8f, ACCENT)
+        val tabsLeft = viewport.centerX() - dp(108f)
+        button(canvas, RectF(tabsLeft, viewport.top + dp(9f), tabsLeft + dp(100f), viewport.top + dp(39f)),
+            "GAMEPLAY", GamepadBinderTap.Mode(GamepadBinderMode.GAMEPLAY),
+            state.mode == GamepadBinderMode.GAMEPLAY)
+        button(canvas, RectF(tabsLeft + dp(104f), viewport.top + dp(9f), tabsLeft + dp(216f), viewport.top + dp(39f)),
+            "TAB · INVENTORY", GamepadBinderTap.Mode(GamepadBinderMode.INVENTORY),
+            state.mode == GamepadBinderMode.INVENTORY)
         val closeRect = RectF(
             viewport.right - margin - dp(68f),
             viewport.top + dp(10f),
@@ -154,7 +162,9 @@ class GamepadBinderRenderer(
         title(canvas, selected?.let(::targetLabel) ?: "SELECT A CONTROL", left, y, 15f)
         y += dp(21f)
 
-        val stickSurface = selected?.let { stickSurfaceFor(it.value) }
+        val stickSurface = if (state.mode == GamepadBinderMode.GAMEPLAY) {
+            selected?.let { stickSurfaceFor(it.value) }
+        } else null
         if (stickSurface != null) {
             val rightStick = stickSurface == 17
             if (rightStick) {
@@ -222,7 +232,7 @@ class GamepadBinderRenderer(
 
         val sources = state.sourcesForSelected()
         if (sources.isEmpty()) {
-            label(canvas, "No controller-confirmed input", left, y + dp(14f), 10f, MUTED)
+            label(canvas, if (state.mode == GamepadBinderMode.INVENTORY) "No mouse button assigned for Tab" else "No controller-confirmed input", left, y + dp(14f), 10f, MUTED)
             y += dp(24f)
         } else {
             sources.take(2).forEach { source ->
@@ -237,7 +247,7 @@ class GamepadBinderRenderer(
         state.candidate?.let { candidate ->
             label(canvas, "Captured: ${sourceLabel(candidate.source)}", left, y + dp(15f), 10f, TEXT)
             y += dp(22f)
-            label(canvas, "Adds input; existing bindings stay", left, y + dp(12f), 9f, MUTED)
+            label(canvas, if (state.mode == GamepadBinderMode.INVENTORY) "Used only while Tab inventory is open" else "Adds input; existing bindings stay", left, y + dp(12f), 9f, MUTED)
             y += dp(18f)
             val half = (right - left - dp(6f)) / 2f
             button(
@@ -274,7 +284,7 @@ class GamepadBinderRenderer(
                 button(
                     canvas,
                     RectF(left, y, right, y + dp(32f)),
-                    "BIND PHYSICAL INPUT",
+                    if (state.mode == GamepadBinderMode.INVENTORY) "BIND MOUSE BUTTON FOR TAB" else "BIND PHYSICAL INPUT",
                     if (state.fresh && state.pendingRevision == null) GamepadBinderTap.BeginCapture else null,
                 )
             }
@@ -299,19 +309,17 @@ class GamepadBinderRenderer(
                 GamepadBinderTap.CancelMapAll,
             )
         } else {
-            button(canvas, RectF(left, y, left + third, y + dp(30f)), "CLEAR", GamepadBinderTap.ClearSelected)
+            button(canvas, RectF(left, y, left + third, y + dp(30f)), "CLEAR",
+                if (state.mode == GamepadBinderMode.GAMEPLAY) GamepadBinderTap.ClearSelected else null)
             button(
                 canvas,
                 RectF(left + third + gap, y, left + third * 2f + gap, y + dp(30f)),
                 "DEFAULTS",
                 GamepadBinderTap.ResetDefaults,
             )
-            button(
-                canvas,
-                RectF(left + (third + gap) * 2f, y, right, y + dp(30f)),
-                "MAP ALL",
-                GamepadBinderTap.StartMapAll,
-            )
+            button(canvas, RectF(left + (third + gap) * 2f, y, right, y + dp(30f)),
+                if (state.mode == GamepadBinderMode.INVENTORY) "TAB DEFAULTS" else "MAP ALL",
+                if (state.mode == GamepadBinderMode.INVENTORY) GamepadBinderTap.ResetDefaults else GamepadBinderTap.StartMapAll)
         }
         if (!state.fresh) {
             val refresh = RectF(left, sheet.bottom - dp(38f), right, sheet.bottom - dp(8f))

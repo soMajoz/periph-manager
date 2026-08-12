@@ -1,12 +1,15 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
-pub const GAMEPAD_MAPPING_VERSION: u8 = 1;
+pub const GAMEPAD_MAPPING_VERSION: u8 = 2;
+pub const GAMEPAD_MAPPING_LEGACY_VERSION: u8 = 1;
 pub const GAMEPAD_MAPPING_MAX_ENTRIES: usize = 64;
-pub const GAMEPAD_MAPPING_MAX_BYTES: usize = 208;
+pub const GAMEPAD_MAPPING_MAX_BYTES: usize = 216;
 const SNAPSHOT_HEADER_BYTES: usize = 6;
 const SNAPSHOT_ENTRY_BYTES: usize = 3;
-const SNAPSHOT_TUNING_BYTES: usize = 10;
+const LEGACY_TUNING_BYTES: usize = 10;
+const INVENTORY_MOUSE_BUTTONS: usize = 8;
+const SNAPSHOT_TUNING_BYTES: usize = LEGACY_TUNING_BYTES + INVENTORY_MOUSE_BUTTONS;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct TargetId(u8);
@@ -62,6 +65,7 @@ pub struct GamepadMappingSnapshot {
     pub curve_q8_8: u16,
     pub radial_max: u16,
     pub flags: u8,
+    pub inventory_mouse_targets: [u8; INVENTORY_MOUSE_BUTTONS],
 }
 
 impl GamepadMappingSnapshot {
@@ -71,14 +75,20 @@ impl GamepadMappingSnapshot {
         {
             return Err("Gamepad mapping snapshot has an invalid length.".to_string());
         }
-        if bytes[0] != GAMEPAD_MAPPING_VERSION {
+        if bytes[0] != GAMEPAD_MAPPING_VERSION && bytes[0] != GAMEPAD_MAPPING_LEGACY_VERSION {
             return Err(format!("Unsupported gamepad mapping version: {}", bytes[0]));
         }
+        let version = bytes[0];
         let count = bytes[5] as usize;
         if count > GAMEPAD_MAPPING_MAX_ENTRIES {
             return Err("Gamepad mapping contains too many entries.".to_string());
         }
-        let expected = SNAPSHOT_HEADER_BYTES + count * SNAPSHOT_ENTRY_BYTES + SNAPSHOT_TUNING_BYTES;
+        let tuning_bytes = if version == GAMEPAD_MAPPING_LEGACY_VERSION {
+            LEGACY_TUNING_BYTES
+        } else {
+            SNAPSHOT_TUNING_BYTES
+        };
+        let expected = SNAPSHOT_HEADER_BYTES + count * SNAPSHOT_ENTRY_BYTES + tuning_bytes;
         if bytes.len() != expected {
             return Err("Gamepad mapping entry count does not match its length.".to_string());
         }
@@ -99,6 +109,15 @@ impl GamepadMappingSnapshot {
         let radial_max = read_u16(bytes, offset + 6);
         let flags = bytes[offset + 8];
         let reserved = bytes[offset + 9];
+        let mut inventory_mouse_targets = [0u8; INVENTORY_MOUSE_BUTTONS];
+        if version == GAMEPAD_MAPPING_LEGACY_VERSION {
+            inventory_mouse_targets[0] = 1;
+            inventory_mouse_targets[1] = 2;
+        } else {
+            inventory_mouse_targets.copy_from_slice(
+                &bytes[offset + LEGACY_TUNING_BYTES..offset + SNAPSHOT_TUNING_BYTES],
+            );
+        }
         if !(16..=8192).contains(&sensitivity_q8_8)
             || !(64..=512).contains(&curve_q8_8)
             || radial_max == 0
@@ -106,6 +125,7 @@ impl GamepadMappingSnapshot {
             || deadzone > radial_max
             || flags & !0x03 != 0
             || reserved != 0
+            || inventory_mouse_targets.iter().any(|target| *target > 26)
         {
             return Err("Gamepad mapping tuning fields are invalid.".to_string());
         }
@@ -118,6 +138,7 @@ impl GamepadMappingSnapshot {
             curve_q8_8,
             radial_max,
             flags,
+            inventory_mouse_targets,
         })
     }
 
@@ -145,6 +166,8 @@ pub enum GamepadMutationOperation {
     ResetDefaults = 3,
     SetSensitivity = 4,
     ReplaceTarget = 6,
+    SetInventoryMouse = 7,
+    ResetInventoryMouse = 8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,6 +237,31 @@ impl GamepadMutation {
             target: None,
             source: None,
             value: Some(value),
+        }
+    }
+
+    pub fn set_inventory_mouse(
+        expected_revision: u32,
+        mouse_button: SourceId,
+        target: Option<TargetId>,
+    ) -> Self {
+        debug_assert!((0x0101..=0x0108).contains(&mouse_button.get()));
+        Self {
+            expected_revision,
+            operation: GamepadMutationOperation::SetInventoryMouse,
+            target,
+            source: Some(mouse_button),
+            value: None,
+        }
+    }
+
+    pub fn reset_inventory_mouse(expected_revision: u32) -> Self {
+        Self {
+            expected_revision,
+            operation: GamepadMutationOperation::ResetInventoryMouse,
+            target: None,
+            source: None,
+            value: None,
         }
     }
 

@@ -392,21 +392,21 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     physical_mouse_joystick(3, 4, -2, 0, 0);
     // Joystick mode emits a bounded generated-stick layer. It remains
     // independent from the physical mouse vector until RP2040 composition.
-    expect_gamepad_output(0, -12288, -12288, 0);
-    expect_no_gamepad_output(5999);
-    expect_gamepad_output(6000, 12288, 12288, 0);
-    expect_no_gamepad_output(11999);
-    expect_gamepad_output(12000, 0, 0, 0);
-    expect_no_gamepad_output(13999);
+    expect_gamepad_output(0, -5400, -5400, 0);
+    expect_no_gamepad_output(3999);
+    expect_gamepad_output(4000, 5400, 5400, 0);
+    expect_no_gamepad_output(7999);
+    expect_gamepad_output(8000, 0, 0, 0);
+    expect_no_gamepad_output(9999);
     // The next pair begins in the opposite direction. This cancels any
     // sub-frame timing bias over two cycles instead of accumulating drift.
-    expect_gamepad_output(14000, 16384, 16384, 0);
+    expect_gamepad_output(10000, 7200, 7200, 0);
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.
-    physical_mouse_joystick(1, 9, 7, 0, 14001);
-    expect_gamepad_output(14001, 0, 0, 0);
-    expect_no_gamepad_output(15000);
+    physical_mouse_joystick(1, 9, 7, 0, 10001);
+    expect_gamepad_output(10001, 0, 0, 0);
+    expect_no_gamepad_output(11000);
 }
 
 void test_joystick_keyboard_edges_expose_mapped_target_bits()

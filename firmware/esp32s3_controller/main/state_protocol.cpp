@@ -585,7 +585,7 @@ void emit_gamepad_mapping_event()
     portENTER_CRITICAL(&event_mux);
     mapping = confirmed_gamepad_mapping;
     portEXIT_CRITICAL(&event_mux);
-    char encoded[284] = {};
+    char encoded[4 * ((PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE + 2) / 3) + 1] = {};
     uint32_t crc = 0;
     if (!encode_gamepad_mapping(mapping, encoded, sizeof(encoded), crc)) return;
     char line[EVENT_LINE_MAX] = {};
@@ -1963,7 +1963,7 @@ bool inject_confirmed_mapping(cJSON *root)
     portENTER_CRITICAL(&event_mux);
     mapping = confirmed_gamepad_mapping;
     portEXIT_CRITICAL(&event_mux);
-    char encoded[284] = {};
+    char encoded[4 * ((PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE + 2) / 3) + 1] = {};
     uint32_t ignored_crc = 0;
     if (!encode_gamepad_mapping(mapping, encoded, sizeof(encoded),
                                 ignored_crc)) {
@@ -2368,7 +2368,7 @@ void send_gamepad_snapshot()
     portENTER_CRITICAL(&event_mux);
     mapping = confirmed_gamepad_mapping;
     portEXIT_CRITICAL(&event_mux);
-    char encoded[284] = {};
+    char encoded[4 * ((PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE + 2) / 3) + 1] = {};
     uint32_t crc = 0;
     if (!encode_gamepad_mapping(mapping, encoded, sizeof(encoded), crc)) {
         send_error("STATE", "cannot encode mapping");

@@ -697,8 +697,8 @@ private class DeterministicPm1Controller(
     }
 
     private fun gamepadPayload(): ByteArray {
-        val out = ByteArrayOutputStream(16 + gamepadEntries.size * 3)
-        out.write(1)
+        val out = ByteArrayOutputStream(24 + gamepadEntries.size * 3)
+        out.write(2)
         repeat(4) { shift -> out.write(((gamepadRevision shr (shift * 8)) and 0xff).toInt()) }
         out.write(gamepadEntries.size)
         gamepadEntries.forEach { entry ->
@@ -712,6 +712,7 @@ private class DeterministicPm1Controller(
         }
         out.write(0)
         out.write(0)
+        listOf(1, 2, 0, 0, 0, 0, 0, 0).forEach(out::write)
         return out.toByteArray()
     }
 

@@ -1,6 +1,6 @@
 use eframe::egui::{pos2, vec2, Context, RawInput, Rect};
 use periph_manager::gamepad_binder::{
-    render_gamepad_binder, GamepadBinderAction, GamepadBinderState,
+    render_gamepad_binder, GamepadBinderAction, GamepadBinderMode, GamepadBinderState,
 };
 use periph_manager::gamepad_geometry::GamepadGeometry;
 use periph_manager::gamepad_mapping::{
@@ -9,7 +9,7 @@ use periph_manager::gamepad_mapping::{
 
 fn snapshot(revision: u32, pairs: &[(u8, u16)]) -> GamepadMappingSnapshot {
     GamepadMappingSnapshot {
-        version: 1,
+        version: 2,
         revision,
         entries: pairs
             .iter()
@@ -23,7 +23,35 @@ fn snapshot(revision: u32, pairs: &[(u8, u16)]) -> GamepadMappingSnapshot {
         curve_q8_8: 256,
         radial_max: 32767,
         flags: 0,
+        inventory_mouse_targets: [1, 2, 0, 0, 0, 0, 0, 0],
     }
+}
+
+#[test]
+fn inventory_tab_mapping_accepts_only_mouse_buttons_and_stays_independent() {
+    let mut state = GamepadBinderState::default();
+    state.open(Some(snapshot(30, &[(8, 0x0101)])));
+    state.set_mode(GamepadBinderMode::Inventory);
+    state.select_target(TargetId::new(3).unwrap());
+    let (token, target) = match state.begin_capture().unwrap() {
+        GamepadBinderAction::BeginCapture { token, target } => (token, target),
+        _ => unreachable!(),
+    };
+    assert!(state.accept_capture(token, SourceId::new(0x0004).unwrap(), target));
+    assert!(state.last_error().unwrap().contains("mouse buttons"));
+
+    let token = match state.begin_capture().unwrap() {
+        GamepadBinderAction::BeginCapture { token, .. } => token,
+        _ => unreachable!(),
+    };
+    assert!(state.accept_capture(token, SourceId::new(0x0104).unwrap(), target));
+    let mutation = match state.apply_candidate().unwrap() {
+        GamepadBinderAction::Mutate(mutation) => mutation,
+        _ => unreachable!(),
+    };
+    assert_eq!(mutation.operation, GamepadMutationOperation::SetInventoryMouse);
+    assert_eq!(mutation.target.unwrap().get(), 3);
+    assert_eq!(mutation.source.unwrap().get(), 0x0104);
 }
 
 #[test]

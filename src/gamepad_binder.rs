@@ -19,6 +19,13 @@ pub enum GamepadBinderAction {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GamepadBinderMode {
+    #[default]
+    Gameplay,
+    Inventory,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GamepadBinderLayout {
     pub modal_rect: Rect,
@@ -45,6 +52,7 @@ struct GamepadTextures {
 
 pub struct GamepadBinderState {
     open: bool,
+    mode: GamepadBinderMode,
     selected: Option<TargetId>,
     confirmed: Option<GamepadMappingSnapshot>,
     fresh: bool,
@@ -65,6 +73,7 @@ impl Default for GamepadBinderState {
     fn default() -> Self {
         Self {
             open: false,
+            mode: GamepadBinderMode::Gameplay,
             selected: None,
             confirmed: None,
             fresh: false,
@@ -121,6 +130,22 @@ impl GamepadBinderState {
         self.last_error = None;
     }
 
+    pub fn set_mode(&mut self, mode: GamepadBinderMode) {
+        if self.mode == mode || self.pending_revision.is_some() ||
+            self.capture_token.is_some() {
+            return;
+        }
+        self.mode = mode;
+        self.candidate = None;
+        self.last_error = None;
+        if mode == GamepadBinderMode::Inventory &&
+            self.selected.is_some_and(|target| target.get() > 17) {
+            self.selected = TargetId::new(1).ok();
+        }
+    }
+
+    pub fn mode(&self) -> GamepadBinderMode { self.mode }
+
     pub fn selected_target(&self) -> Option<TargetId> {
         self.selected
     }
@@ -166,6 +191,13 @@ impl GamepadBinderState {
         }
         self.capture_token = None;
         self.capture_target = None;
+        if self.mode == GamepadBinderMode::Inventory &&
+            !(0x0101..=0x0108).contains(&source.get()) {
+            self.last_error = Some(
+                "Tab layout accepts physical mouse buttons 1-8 only.".to_owned(),
+            );
+            return true;
+        }
         self.candidate = Some(CaptureCandidate { source, target });
         self.last_error = None;
         true
@@ -175,11 +207,14 @@ impl GamepadBinderState {
         let Some(candidate) = self.candidate else {
             return false;
         };
-        self.confirmed.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .entries
-                .iter()
-                .any(|entry| entry.target == candidate.target && entry.source == candidate.source)
+        self.confirmed.as_ref().is_some_and(|snapshot| match self.mode {
+            GamepadBinderMode::Gameplay => snapshot.entries.iter().any(|entry| {
+                entry.target == candidate.target && entry.source == candidate.source
+            }),
+            GamepadBinderMode::Inventory => {
+                let index = usize::from(candidate.source.get() - 0x0101);
+                snapshot.inventory_mouse_targets[index] == candidate.target.get()
+            }
         })
     }
 
@@ -192,11 +227,13 @@ impl GamepadBinderState {
         }
         let revision = self.begin_mutation()?;
         self.candidate = None;
-        Ok(GamepadBinderAction::Mutate(GamepadMutation::add(
-            revision,
-            candidate.target,
-            candidate.source,
-        )))
+        let mutation = match self.mode {
+            GamepadBinderMode::Gameplay => GamepadMutation::add(
+                revision, candidate.target, candidate.source),
+            GamepadBinderMode::Inventory => GamepadMutation::set_inventory_mouse(
+                revision, candidate.source, Some(candidate.target)),
+        };
+        Ok(GamepadBinderAction::Mutate(mutation))
     }
 
     pub fn cancel_candidate(&mut self) {
@@ -208,9 +245,13 @@ impl GamepadBinderState {
             .selected
             .ok_or_else(|| "Select a controller control first.".to_owned())?;
         let revision = self.begin_mutation()?;
-        Ok(GamepadBinderAction::Mutate(GamepadMutation::remove(
-            revision, target, source,
-        )))
+        let mutation = match self.mode {
+            GamepadBinderMode::Gameplay => GamepadMutation::remove(
+                revision, target, source),
+            GamepadBinderMode::Inventory => GamepadMutation::set_inventory_mouse(
+                revision, source, None),
+        };
+        Ok(GamepadBinderAction::Mutate(mutation))
     }
 
     pub fn clear_selected(&mut self) -> Result<GamepadBinderAction, String> {
@@ -218,16 +259,19 @@ impl GamepadBinderState {
             .selected
             .ok_or_else(|| "Select a controller control first.".to_owned())?;
         let revision = self.begin_mutation()?;
-        Ok(GamepadBinderAction::Mutate(GamepadMutation::clear_target(
-            revision, target,
-        )))
+        if self.mode == GamepadBinderMode::Inventory {
+            return Err("Remove the assigned mouse buttons individually.".to_owned());
+        }
+        Ok(GamepadBinderAction::Mutate(GamepadMutation::clear_target(revision, target)))
     }
 
     pub fn reset_defaults(&mut self) -> Result<GamepadBinderAction, String> {
         let revision = self.begin_mutation()?;
-        Ok(GamepadBinderAction::Mutate(
-            GamepadMutation::reset_defaults(revision),
-        ))
+        let mutation = match self.mode {
+            GamepadBinderMode::Gameplay => GamepadMutation::reset_defaults(revision),
+            GamepadBinderMode::Inventory => GamepadMutation::reset_inventory_mouse(revision),
+        };
+        Ok(GamepadBinderAction::Mutate(mutation))
     }
 
     pub fn use_mouse_look(&mut self) -> Result<Option<GamepadBinderAction>, String> {
@@ -432,17 +476,16 @@ impl GamepadBinderState {
         let Some(selected) = self.selected else {
             return Vec::new();
         };
-        self.confirmed
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.target == selected)
-                    .map(|entry| entry.source)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.confirmed.as_ref().map(|snapshot| match self.mode {
+            GamepadBinderMode::Gameplay => snapshot.entries.iter()
+                .filter(|entry| entry.target == selected)
+                .map(|entry| entry.source).collect(),
+            GamepadBinderMode::Inventory => snapshot.inventory_mouse_targets.iter()
+                .enumerate()
+                .filter(|(_, target)| **target == selected.get())
+                .filter_map(|(index, _)| SourceId::new(0x0101 + index as u16).ok())
+                .collect(),
+        }).unwrap_or_default()
     }
 
     fn ensure_textures(&mut self, context: &Context, geometry: &GamepadGeometry) {
@@ -672,6 +715,14 @@ fn render_header(
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.heading(RichText::new("XBOX 360 MAPPING").strong());
             ui.add_space(12.0);
+            if ui.selectable_label(
+                state.mode == GamepadBinderMode::Gameplay, "GAMEPLAY").clicked() {
+                state.set_mode(GamepadBinderMode::Gameplay);
+            }
+            if ui.selectable_label(
+                state.mode == GamepadBinderMode::Inventory, "TAB · INVENTORY").clicked() {
+                state.set_mode(GamepadBinderMode::Inventory);
+            }
             let status = if state.pending_revision.is_some() {
                 "WAITING FOR CONTROLLER"
             } else if state.capture_token.is_some() {
@@ -718,7 +769,11 @@ fn render_panel(
                 };
                 ui.heading(target_label(selected));
                 ui.label(
-                    RichText::new("Controller-confirmed sources")
+                    RichText::new(if state.mode == GamepadBinderMode::Inventory {
+                        "Mouse buttons used while Tab inventory is open"
+                    } else {
+                        "Controller-confirmed sources"
+                    })
                         .small()
                         .color(Color32::from_rgb(137, 153, 174)),
                 );
@@ -737,7 +792,9 @@ fn render_panel(
                     });
                 }
 
-                let children = GamepadGeometry::stick_subcontrols(selected.get());
+                let children = if state.mode == GamepadBinderMode::Gameplay {
+                    GamepadGeometry::stick_subcontrols(selected.get())
+                } else { &[] };
                 if !children.is_empty() {
                     ui.separator();
                     ui.label("Stick controls");
@@ -814,7 +871,11 @@ fn render_panel(
                 ui.separator();
                 if let Some(candidate) = state.candidate {
                     ui.label(format!("Captured: {}", source_label(candidate.source)));
-                    ui.label("This input will be added; existing bindings stay assigned.");
+                    ui.label(if state.mode == GamepadBinderMode::Inventory {
+                        "This mouse button will activate the selected Xbox control only in Tab mode."
+                    } else {
+                        "This input will be added; existing bindings stay assigned."
+                    });
                     ui.horizontal(|ui| {
                         if ui.button("Apply").clicked() {
                             push_result(actions, state.apply_candidate(), state);
@@ -833,7 +894,9 @@ fn render_panel(
                 } else if ui
                     .add_enabled(
                         state.fresh && state.pending_revision.is_none(),
-                        egui::Button::new("Bind physical input"),
+                        egui::Button::new(if state.mode == GamepadBinderMode::Inventory {
+                            "Bind mouse button for Tab"
+                        } else { "Bind physical input" }),
                     )
                     .clicked()
                 {
@@ -843,7 +906,7 @@ fn render_panel(
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            state.fresh && state.pending_revision.is_none(),
+                            state.mode == GamepadBinderMode::Gameplay && state.fresh && state.pending_revision.is_none(),
                             egui::Button::new("Clear control"),
                         )
                         .clicked()

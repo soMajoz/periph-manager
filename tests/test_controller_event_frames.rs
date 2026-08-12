@@ -110,7 +110,7 @@ fn firmware_host_status_exposes_overload_and_lifecycle_diagnostics() {
 
 #[test]
 fn mapping_and_target_aware_capture_events_decode_opaque_numeric_fields() {
-    let mut payload = vec![1];
+    let mut payload = vec![2];
     payload.extend_from_slice(&17_u32.to_le_bytes());
     payload.push(1);
     payload.push(1);
@@ -120,6 +120,7 @@ fn mapping_and_target_aware_capture_events_decode_opaque_numeric_fields() {
     payload.extend_from_slice(&256_u16.to_le_bytes());
     payload.extend_from_slice(&32767_u16.to_le_bytes());
     payload.extend_from_slice(&[0, 0]);
+    payload.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 0]);
     let line = format!(
         "PM1 EVENT boot=4 seq=8 type=ZL a=17 b={} d={}",
         crc32fast::hash(&payload),

@@ -31,8 +31,17 @@ void compose_from_physical(const gamepad_runtime_t *runtime,
                            pm_gamepad_state_t *output)
 {
     pm_gamepad_state_t physical = {};
-    pm_gamepad_mapping_apply(&runtime->mapping, input, &physical);
+    pm_gamepad_physical_t base_input = *input;
     if (runtime->inventory_layer_active) {
+        /* Mouse buttons are owned exclusively by the Tab layout in this
+         * layer. Keyboard mappings stay available for menu shortcuts. */
+        base_input.mouse_buttons = 0U;
+    }
+    pm_gamepad_mapping_apply(&runtime->mapping, &base_input, &physical);
+    if (runtime->inventory_layer_active) {
+        pm_gamepad_state_t mouse = {};
+        pm_gamepad_mapping_apply_inventory_mouse(
+            &runtime->mapping, input->mouse_buttons, &mouse);
         physical.right_x = 0;
         physical.right_y = 0;
         if (runtime->physical_look_x != 0 ||
@@ -40,14 +49,17 @@ void compose_from_physical(const gamepad_runtime_t *runtime,
             physical.left_x = runtime->physical_look_x;
             physical.left_y = runtime->physical_look_y;
         }
-        physical.left_trigger = 0;
-        physical.right_trigger = 0;
-        if ((input->mouse_buttons & 0x01U) != 0U) {
-            physical.buttons2 |= PM_GAMEPAD_B2_A;
-        }
-        if ((input->mouse_buttons & 0x02U) != 0U) {
-            physical.buttons2 |= PM_GAMEPAD_B2_B;
-        }
+        physical.buttons1 |= mouse.buttons1;
+        physical.buttons2 |= mouse.buttons2;
+        physical.left_trigger = mouse.left_trigger;
+        physical.right_trigger = mouse.right_trigger;
+        pm_gamepad_radial_compose(
+            physical.left_x, physical.left_y,
+            mouse.left_x, mouse.left_y,
+            runtime->mapping.radial_max,
+            &physical.left_x, &physical.left_y);
+        physical.right_x = mouse.right_x;
+        physical.right_y = mouse.right_y;
     } else if (physical_mouse_look_enabled(&runtime->mapping)) {
         physical.right_x = runtime->physical_look_x;
         physical.right_y = runtime->physical_look_y;

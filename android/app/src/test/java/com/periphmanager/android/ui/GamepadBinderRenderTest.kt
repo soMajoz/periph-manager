@@ -64,7 +64,7 @@ class GamepadBinderRenderTest {
     }
 
     private fun emptySnapshot() = GamepadMappingSnapshot(
-        version = 1,
+        version = 2,
         revision = 1,
         entries = emptyList(),
         sensitivityQ8_8 = 256,

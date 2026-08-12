@@ -8,10 +8,12 @@
 #include "pm_gamepad_state.h"
 
 enum {
-    PM_GAMEPAD_MAPPING_VERSION = 1,
+    PM_GAMEPAD_MAPPING_VERSION = 2,
+    PM_GAMEPAD_MAPPING_LEGACY_VERSION = 1,
     PM_GAMEPAD_MAPPING_MAX_ENTRIES = 64,
-    PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE = 208,
+    PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE = 216,
     PM_GAMEPAD_PHYSICAL_KEY_SLOTS = 6,
+    PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS = 8,
 };
 
 enum {
@@ -82,6 +84,8 @@ enum {
     PM_GAMEPAD_MAPPING_SET_SENSITIVITY = 4,
     PM_GAMEPAD_MAPPING_SET_DEADZONE = 5,
     PM_GAMEPAD_MAPPING_REPLACE_TARGET = 6,
+    PM_GAMEPAD_MAPPING_SET_INVENTORY_MOUSE = 7,
+    PM_GAMEPAD_MAPPING_RESET_INVENTORY_MOUSE = 8,
 };
 
 enum {
@@ -123,6 +127,9 @@ typedef struct {
     uint16_t radial_max;
     uint8_t flags;
     uint8_t reserved;
+    /* Indexed by physical mouse button 1..8. Zero leaves that button
+     * unassigned while the Apex inventory (Tab) layer is active. */
+    uint8_t inventory_mouse_targets[PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS];
 } pm_gamepad_mapping_t;
 
 typedef struct {
@@ -164,6 +171,9 @@ bool pm_gamepad_mapping_decode(const uint8_t *bytes, size_t length,
 void pm_gamepad_mapping_apply(const pm_gamepad_mapping_t *mapping,
                               const pm_gamepad_physical_t *physical,
                               pm_gamepad_state_t *state);
+void pm_gamepad_mapping_apply_inventory_mouse(
+    const pm_gamepad_mapping_t *mapping, uint8_t mouse_buttons,
+    pm_gamepad_state_t *state);
 
 #ifdef __cplusplus
 }

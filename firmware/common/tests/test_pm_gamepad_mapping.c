@@ -59,7 +59,7 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     assert(PM_GAMEPAD_SOURCE_WHEEL_RIGHT == 0x0204U);
     assert(PM_GAMEPAD_SOURCE_MOUSE_XY == 0x0301U);
     assert(PM_GAMEPAD_MAPPING_MAX_ENTRIES == 64);
-    assert(PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE == 208);
+    assert(PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE == 216);
 
     pm_gamepad_mapping_defaults(&mapping);
     assert(mapping.revision == 1U);
@@ -69,6 +69,8 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     assert(mapping.curve_q8_8 == 256U);
     assert(mapping.radial_max == 32767U);
     assert(mapping.flags == 0U && mapping.reserved == 0U);
+    assert(mapping.inventory_mouse_targets[0] == PM_GAMEPAD_TARGET_A);
+    assert(mapping.inventory_mouse_targets[1] == PM_GAMEPAD_TARGET_B);
     assert(pm_gamepad_mapping_validate(&mapping, &validation));
     assert(validation.error == PM_GAMEPAD_VALIDATION_OK);
     assert(validation.duplicate_count == 0U);
@@ -124,7 +126,7 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     }
 
     size = pm_gamepad_mapping_encode(&mapping, encoded, sizeof(encoded));
-    assert(size == 16U + (size_t)mapping.count * 3U);
+    assert(size == 24U + (size_t)mapping.count * 3U);
     assert(encoded[0] == PM_GAMEPAD_MAPPING_VERSION);
     assert(encoded[1] == 1U && encoded[2] == 0U &&
            encoded[3] == 0U && encoded[4] == 0U);
@@ -137,7 +139,7 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     assert(decoded.entries[20].source == mapping.entries[20].source);
 }
 
-static void test_maximum_snapshot_is_exactly_208_bytes(void) {
+static void test_maximum_snapshot_is_exactly_216_bytes(void) {
     pm_gamepad_mapping_t mapping;
     pm_gamepad_mapping_t decoded;
     uint8_t encoded[PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE];
@@ -155,6 +157,27 @@ static void test_maximum_snapshot_is_exactly_208_bytes(void) {
            PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE);
     assert(pm_gamepad_mapping_decode(encoded, sizeof(encoded), &decoded));
     assert(decoded.count == PM_GAMEPAD_MAPPING_MAX_ENTRIES);
+}
+
+static void test_v1_snapshot_migrates_inventory_defaults_in_ram(void) {
+    pm_gamepad_mapping_t mapping;
+    pm_gamepad_mapping_t decoded;
+    uint8_t encoded[PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE];
+
+    pm_gamepad_mapping_defaults(&mapping);
+    const size_t size = pm_gamepad_mapping_encode(
+        &mapping, encoded, sizeof(encoded));
+    assert(size > PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS);
+    encoded[0] = PM_GAMEPAD_MAPPING_LEGACY_VERSION;
+    assert(pm_gamepad_mapping_decode(
+        encoded, size - PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS, &decoded));
+    assert(decoded.revision == mapping.revision);
+    assert(decoded.inventory_mouse_targets[0] == PM_GAMEPAD_TARGET_A);
+    assert(decoded.inventory_mouse_targets[1] == PM_GAMEPAD_TARGET_B);
+    for (uint8_t index = 2U;
+         index < PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS; ++index) {
+        assert(decoded.inventory_mouse_targets[index] == 0U);
+    }
 }
 
 static void test_only_exact_legacy_defaults_are_upgraded(void) {
@@ -568,9 +591,55 @@ static void test_validation_mutation_rejection_and_previous_preservation(void) {
     assert(memcmp(&next, &sentinel, sizeof(next)) == 0);
 }
 
+static void test_inventory_mouse_layer_is_independent_and_mutable(void) {
+    pm_gamepad_mapping_t mapping;
+    pm_gamepad_mapping_t next;
+    pm_gamepad_validation_t validation;
+    pm_gamepad_state_t state;
+
+    pm_gamepad_mapping_defaults(&mapping);
+    pm_gamepad_mapping_apply_inventory_mouse(&mapping, 0x03U, &state);
+    assert((state.buttons2 & PM_GAMEPAD_B2_A) != 0U);
+    assert((state.buttons2 & PM_GAMEPAD_B2_B) != 0U);
+    assert(state.left_trigger == 0U && state.right_trigger == 0U);
+
+    assert(pm_gamepad_mapping_mutate(
+        &mapping, mapping.revision,
+        PM_GAMEPAD_MAPPING_SET_INVENTORY_MOUSE,
+        PM_GAMEPAD_TARGET_X, PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1,
+        &next, &validation));
+    pm_gamepad_mapping_apply_inventory_mouse(&next, 0x01U, &state);
+    assert((state.buttons2 & PM_GAMEPAD_B2_X) != 0U);
+    assert((state.buttons2 & PM_GAMEPAD_B2_A) == 0U);
+    /* Gameplay remains RT on the same physical left button. */
+    pm_gamepad_physical_t physical = {0};
+    physical.mouse_buttons = 0x01U;
+    pm_gamepad_mapping_apply(&next, &physical, &state);
+    assert(state.right_trigger == UINT8_MAX);
+    assert((state.buttons2 & PM_GAMEPAD_B2_X) == 0U);
+
+    mapping = next;
+    assert(pm_gamepad_mapping_mutate(
+        &mapping, mapping.revision,
+        PM_GAMEPAD_MAPPING_SET_INVENTORY_MOUSE,
+        0U, PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1,
+        &next, &validation));
+    pm_gamepad_mapping_apply_inventory_mouse(&next, 0x01U, &state);
+    assert(pm_gamepad_is_neutral(&state));
+
+    mapping = next;
+    assert(pm_gamepad_mapping_mutate(
+        &mapping, mapping.revision,
+        PM_GAMEPAD_MAPPING_RESET_INVENTORY_MOUSE, 0U, 0U,
+        &next, &validation));
+    assert(next.inventory_mouse_targets[0] == PM_GAMEPAD_TARGET_A);
+    assert(next.inventory_mouse_targets[1] == PM_GAMEPAD_TARGET_B);
+}
+
 int main(void) {
     test_ids_defaults_and_snapshot_shape();
-    test_maximum_snapshot_is_exactly_208_bytes();
+    test_maximum_snapshot_is_exactly_216_bytes();
+    test_v1_snapshot_migrates_inventory_defaults_in_ram();
     test_only_exact_legacy_defaults_are_upgraded();
     test_many_to_many_and_duplicate_add_are_canonical();
     test_remove_clear_and_reset_operations();
@@ -578,5 +647,6 @@ int main(void) {
     test_replace_target_is_atomic();
     test_socd_triggers_modifiers_wheel_and_tuning();
     test_validation_mutation_rejection_and_previous_preservation();
+    test_inventory_mouse_layer_is_independent_and_mutable();
     return 0;
 }

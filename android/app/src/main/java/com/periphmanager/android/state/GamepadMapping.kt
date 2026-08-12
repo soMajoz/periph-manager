@@ -2,9 +2,10 @@ package com.periphmanager.android.state
 
 import java.util.zip.CRC32
 
-const val GAMEPAD_MAPPING_VERSION = 1
+const val GAMEPAD_MAPPING_VERSION = 2
+const val GAMEPAD_MAPPING_LEGACY_VERSION = 1
 const val GAMEPAD_MAPPING_MAX_ENTRIES = 64
-const val GAMEPAD_MAPPING_MAX_BYTES = 208
+const val GAMEPAD_MAPPING_MAX_BYTES = 216
 
 data class GamepadTargetId(val value: Int) {
     init {
@@ -37,6 +38,7 @@ data class GamepadMappingSnapshot(
     val curveQ8_8: Int,
     val radialMax: Int,
     val flags: Int,
+    val inventoryMouseTargets: List<Int> = listOf(1, 2, 0, 0, 0, 0, 0, 0),
 )
 
 enum class GamepadMutationOperation(val wireId: Int) {
@@ -46,6 +48,8 @@ enum class GamepadMutationOperation(val wireId: Int) {
     RESET_DEFAULTS(3),
     SET_SENSITIVITY(4),
     REPLACE_TARGET(6),
+    SET_INVENTORY_MOUSE(7),
+    RESET_INVENTORY_MOUSE(8),
 }
 
 data class GamepadMutation(
@@ -66,6 +70,10 @@ data class GamepadMutation(
                 require(target != null && source == null && value == null) { "Clear mutation requires only a target" }
             GamepadMutationOperation.RESET_DEFAULTS ->
                 require(target == null && source == null && value == null) { "Reset mutation has no target or source" }
+            GamepadMutationOperation.SET_INVENTORY_MOUSE ->
+                require(source?.value in 0x0101..0x0108 && value == null) { "Inventory mapping requires a mouse button" }
+            GamepadMutationOperation.RESET_INVENTORY_MOUSE ->
+                require(target == null && source == null && value == null) { "Inventory reset has no target or source" }
             GamepadMutationOperation.SET_SENSITIVITY ->
                 require(target == null && source == null && value in 16..8192) { "Invalid camera sensitivity" }
         }
@@ -92,6 +100,12 @@ data class GamepadMutation(
 
         fun setSensitivity(expectedRevision: Long, value: Int) =
             GamepadMutation(expectedRevision, GamepadMutationOperation.SET_SENSITIVITY, value = value)
+
+        fun setInventoryMouse(expectedRevision: Long, source: GamepadSourceId, target: GamepadTargetId?) =
+            GamepadMutation(expectedRevision, GamepadMutationOperation.SET_INVENTORY_MOUSE, target, source)
+
+        fun resetInventoryMouse(expectedRevision: Long) =
+            GamepadMutation(expectedRevision, GamepadMutationOperation.RESET_INVENTORY_MOUSE)
 
     }
 }
@@ -176,7 +190,9 @@ class GamepadMappingModel {
 object GamepadMappingCodec {
     private const val HEADER_BYTES = 6
     private const val ENTRY_BYTES = 3
-    private const val TUNING_BYTES = 10
+    private const val LEGACY_TUNING_BYTES = 10
+    private const val INVENTORY_MOUSE_BUTTONS = 8
+    private const val TUNING_BYTES = LEGACY_TUNING_BYTES + INVENTORY_MOUSE_BUTTONS
 
     fun decodeResponse(line: String): GamepadMappingSnapshot {
         val fields = line.trim().split(Regex("\\s+"))
@@ -202,10 +218,14 @@ object GamepadMappingCodec {
         require(bytes.size in (HEADER_BYTES + TUNING_BYTES)..GAMEPAD_MAPPING_MAX_BYTES) {
             "Gamepad mapping snapshot has an invalid length"
         }
-        require(u8(bytes[0]) == GAMEPAD_MAPPING_VERSION) { "Unsupported gamepad mapping version" }
+        val version = u8(bytes[0])
+        require(version == GAMEPAD_MAPPING_VERSION || version == GAMEPAD_MAPPING_LEGACY_VERSION) {
+            "Unsupported gamepad mapping version"
+        }
         val count = u8(bytes[5])
         require(count <= GAMEPAD_MAPPING_MAX_ENTRIES) { "Gamepad mapping contains too many entries" }
-        val expected = HEADER_BYTES + count * ENTRY_BYTES + TUNING_BYTES
+        val tuningBytes = if (version == GAMEPAD_MAPPING_LEGACY_VERSION) LEGACY_TUNING_BYTES else TUNING_BYTES
+        val expected = HEADER_BYTES + count * ENTRY_BYTES + tuningBytes
         require(bytes.size == expected) { "Gamepad mapping entry count does not match its length" }
 
         val entries = ArrayList<GamepadMappingEntry>(count)
@@ -223,9 +243,16 @@ object GamepadMappingCodec {
         val radialMax = u16(bytes, offset + 6)
         val flags = u8(bytes[offset + 8])
         val reserved = u8(bytes[offset + 9])
+        val inventoryMouseTargets = if (version == GAMEPAD_MAPPING_LEGACY_VERSION) {
+            listOf(1, 2, 0, 0, 0, 0, 0, 0)
+        } else {
+            (0 until INVENTORY_MOUSE_BUTTONS).map { u8(bytes[offset + LEGACY_TUNING_BYTES + it]) }
+        }
         require(sensitivity in 16..8192 && curve in 64..512) { "Invalid gamepad mapping tuning" }
         require(radialMax in 1..Short.MAX_VALUE && deadzone <= radialMax) { "Invalid gamepad mapping range" }
-        require(flags and 0xfc == 0 && reserved == 0) { "Invalid gamepad mapping flags" }
+        require(flags and 0xfc == 0 && reserved == 0 && inventoryMouseTargets.all { it in 0..26 }) {
+            "Invalid gamepad mapping flags"
+        }
         return GamepadMappingSnapshot(
             version = GAMEPAD_MAPPING_VERSION,
             revision = u32(bytes, 1),
@@ -235,6 +262,7 @@ object GamepadMappingCodec {
             curveQ8_8 = curve,
             radialMax = radialMax,
             flags = flags,
+            inventoryMouseTargets = inventoryMouseTargets,
         )
     }
 

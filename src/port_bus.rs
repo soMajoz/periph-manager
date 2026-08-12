@@ -1564,7 +1564,7 @@ mod tests {
     #[test]
     fn mapping_gap_retains_confirmation_and_target_capture_survives_recovery() {
         fn mapping_event(sequence: u32, revision: u32) -> String {
-            let mut payload = vec![1];
+            let mut payload = vec![2];
             payload.extend_from_slice(&revision.to_le_bytes());
             payload.push(0);
             payload.extend_from_slice(&256_u16.to_le_bytes());
@@ -1572,6 +1572,7 @@ mod tests {
             payload.extend_from_slice(&256_u16.to_le_bytes());
             payload.extend_from_slice(&32767_u16.to_le_bytes());
             payload.extend_from_slice(&[0, 0]);
+            payload.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 0]);
             format!(
                 "PM1 EVENT boot=7 seq={sequence} type=ZL a={revision} b={} d={}",
                 crc32fast::hash(&payload),

@@ -14,7 +14,7 @@ use crate::presets::{MacroPreset, PresetStore};
 pub const DEVICE_ARCHIVE_VERSION: u32 = 1;
 pub const DEVICE_ARCHIVE_VERSION_V2: u32 = 2;
 pub const DEVICE_ARCHIVE_VERSION_V3: u32 = 3;
-pub const GAMEPAD_MAPPING_MAX_BYTES: usize = 208;
+pub const GAMEPAD_MAPPING_MAX_BYTES: usize = 216;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultFile {

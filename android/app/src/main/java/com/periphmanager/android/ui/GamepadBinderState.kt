@@ -19,7 +19,11 @@ data class GamepadBinderCandidate(
     val target: GamepadTargetId,
 )
 
+enum class GamepadBinderMode { GAMEPLAY, INVENTORY }
+
 class GamepadBinderState {
+    var mode: GamepadBinderMode = GamepadBinderMode.GAMEPLAY
+        private set
     var open: Boolean = false
         private set
     var selected: GamepadTargetId? = null
@@ -71,6 +75,16 @@ class GamepadBinderState {
         lastError = null
     }
 
+    fun setMode(value: GamepadBinderMode) {
+        if (mode == value || pendingRevision != null || captureTarget != null) return
+        mode = value
+        candidate = null
+        lastError = null
+        if (mode == GamepadBinderMode.INVENTORY && (selected?.value ?: 1) > 17) {
+            selected = GamepadTargetId(1)
+        }
+    }
+
     fun beginCapture(): GamepadBinderExternalAction {
         ensureMutable()
         val target = checkNotNull(selected) { "Select a controller control first." }
@@ -92,6 +106,10 @@ class GamepadBinderState {
     fun acceptCapture(event: GamepadCaptureEvent): Boolean {
         if (captureTarget != event.target) return false
         captureTarget = null
+        if (mode == GamepadBinderMode.INVENTORY && event.source.value !in 0x0101..0x0108) {
+            lastError = "Tab layout accepts mouse buttons 1-8 only."
+            return true
+        }
         candidate = GamepadBinderCandidate(event.source, event.target)
         lastError = null
         return true
@@ -99,8 +117,12 @@ class GamepadBinderState {
 
     fun candidateIsDuplicate(): Boolean {
         val current = candidate ?: return false
-        return confirmed?.entries.orEmpty().any {
-            it.target == current.target && it.source == current.source
+        return when (mode) {
+            GamepadBinderMode.GAMEPLAY -> confirmed?.entries.orEmpty().any {
+                it.target == current.target && it.source == current.source
+            }
+            GamepadBinderMode.INVENTORY -> confirmed?.inventoryMouseTargets
+                ?.getOrNull(current.source.value - 0x0101) == current.target.value
         }
     }
 
@@ -109,9 +131,13 @@ class GamepadBinderState {
         check(!candidateIsDuplicate()) { "This input is already assigned to the selected control." }
         val revision = beginMutation()
         candidate = null
-        return GamepadBinderExternalAction.Mutate(
-            GamepadMutation.add(revision, current.target, current.source),
-        )
+        val mutation = when (mode) {
+            GamepadBinderMode.GAMEPLAY -> GamepadMutation.add(revision, current.target, current.source)
+            GamepadBinderMode.INVENTORY -> GamepadMutation.setInventoryMouse(
+                revision, current.source, current.target,
+            )
+        }
+        return GamepadBinderExternalAction.Mutate(mutation)
     }
 
     fun discardCandidate() {
@@ -120,20 +146,29 @@ class GamepadBinderState {
 
     fun remove(source: GamepadSourceId): GamepadBinderExternalAction {
         val target = checkNotNull(selected) { "Select a controller control first." }
-        return GamepadBinderExternalAction.Mutate(
-            GamepadMutation.remove(beginMutation(), target, source),
-        )
+        val revision = beginMutation()
+        val mutation = when (mode) {
+            GamepadBinderMode.GAMEPLAY -> GamepadMutation.remove(revision, target, source)
+            GamepadBinderMode.INVENTORY -> GamepadMutation.setInventoryMouse(revision, source, null)
+        }
+        return GamepadBinderExternalAction.Mutate(mutation)
     }
 
     fun clearSelected(): GamepadBinderExternalAction {
+        check(mode == GamepadBinderMode.GAMEPLAY) { "Remove the assigned mouse buttons individually." }
         val target = checkNotNull(selected) { "Select a controller control first." }
         return GamepadBinderExternalAction.Mutate(
             GamepadMutation.clearTarget(beginMutation(), target),
         )
     }
 
-    fun resetDefaults(): GamepadBinderExternalAction =
-        GamepadBinderExternalAction.Mutate(GamepadMutation.resetDefaults(beginMutation()))
+    fun resetDefaults(): GamepadBinderExternalAction {
+        val revision = beginMutation()
+        return GamepadBinderExternalAction.Mutate(
+            if (mode == GamepadBinderMode.GAMEPLAY) GamepadMutation.resetDefaults(revision)
+            else GamepadMutation.resetInventoryMouse(revision),
+        )
+    }
 
     fun useMouseLook(): GamepadBinderExternalAction? {
         val target = GamepadTargetId(26)
@@ -248,7 +283,14 @@ class GamepadBinderState {
 
     fun sourcesForSelected(): List<GamepadSourceId> {
         val target = selected ?: return emptyList()
-        return confirmed?.entries.orEmpty().filter { it.target == target }.map { it.source }
+        return when (mode) {
+            GamepadBinderMode.GAMEPLAY -> confirmed?.entries.orEmpty()
+                .filter { it.target == target }.map { it.source }
+            GamepadBinderMode.INVENTORY -> confirmed?.inventoryMouseTargets.orEmpty()
+                .mapIndexedNotNull { index, mapped ->
+                    if (mapped == target.value) GamepadSourceId(0x0101 + index) else null
+                }
+        }
     }
 
     private fun ensureMutable() {

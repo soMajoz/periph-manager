@@ -16,6 +16,23 @@ import kotlin.test.assertTrue
 
 class GamepadBinderStateTest {
     @Test
+    fun inventoryTabMappingAcceptsOnlyMouseButtons() {
+        val state = GamepadBinderState()
+        state.open(snapshot(30, 8 to 0x0101))
+        state.setMode(GamepadBinderMode.INVENTORY)
+        state.select(GamepadTargetId(3))
+        state.beginCapture()
+        assertTrue(state.acceptCapture(GamepadCaptureEvent(1, 1, 4, GamepadSourceId(0x0004), GamepadTargetId(3))))
+        assertTrue(state.lastError!!.contains("mouse buttons"))
+        state.beginCapture()
+        assertTrue(state.acceptCapture(GamepadCaptureEvent(1, 2, 260, GamepadSourceId(0x0104), GamepadTargetId(3))))
+        val mutation = assertIs<GamepadBinderExternalAction.Mutate>(state.applyCandidate()).mutation
+        assertEquals(GamepadMutationOperation.SET_INVENTORY_MOUSE, mutation.operation)
+        assertEquals(3, mutation.target?.value)
+        assertEquals(0x0104, mutation.source?.value)
+    }
+
+    @Test
     fun `right stick mouse look is explicit and idempotent`() {
         val state = GamepadBinderState()
         state.open(snapshot(12, 26 to 0x0301))
@@ -102,7 +119,7 @@ class GamepadBinderStateTest {
     }
 
     private fun snapshot(revision: Long, vararg pairs: Pair<Int, Int>) = GamepadMappingSnapshot(
-        version = 1,
+        version = 2,
         revision = revision,
         entries = pairs.map { GamepadMappingEntry(GamepadTargetId(it.first), GamepadSourceId(it.second)) },
         sensitivityQ8_8 = 256,

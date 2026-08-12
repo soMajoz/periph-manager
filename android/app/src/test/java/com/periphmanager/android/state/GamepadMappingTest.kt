@@ -24,9 +24,9 @@ class GamepadMappingTest {
     @Test
     fun decodesTheByteIdenticalRustMaximumVectorAndRejectsCorruption() {
         val maximum = payload(0x1234_5678, 64)
-        assertEquals(208, maximum.size)
+        assertEquals(216, maximum.size)
         val snapshot = GamepadMappingCodec.decodeResponse(response(maximum))
-        assertEquals(1, snapshot.version)
+        assertEquals(2, snapshot.version)
         assertEquals(0x1234_5678L, snapshot.revision)
         assertEquals(64, snapshot.entries.size)
         assertEquals(256, snapshot.sensitivityQ8_8)
@@ -39,7 +39,7 @@ class GamepadMappingTest {
             )
         }
         assertFails {
-            GamepadMappingCodec.decodeResponse(response(maximum.copyOf().apply { this[0] = 2 }))
+            GamepadMappingCodec.decodeResponse(response(maximum.copyOf().apply { this[0] = 3 }))
         }
         assertFails { GamepadMappingCodec.decodeResponse(response(payload(7, 65))) }
         assertFails { GamepadMappingCodec.decodeResponse("PM1 ZJ 7 0 !!!") }
@@ -112,8 +112,8 @@ class GamepadMappingTest {
     }
 
     private fun payload(revision: Long, count: Int): ByteArray {
-        val out = ByteArrayOutputStream(16 + count * 3)
-        out.write(1)
+        val out = ByteArrayOutputStream(24 + count * 3)
+        out.write(2)
         repeat(4) { shift -> out.write(((revision shr (shift * 8)) and 0xff).toInt()) }
         out.write(count)
         repeat(count) { index ->
@@ -128,6 +128,7 @@ class GamepadMappingTest {
         }
         out.write(0)
         out.write(0)
+        listOf(1, 2, 0, 0, 0, 0, 0, 0).forEach(out::write)
         return out.toByteArray()
     }
 

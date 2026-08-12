@@ -37,7 +37,11 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
-constexpr int64_t JITTER_GAMEPAD_DWELL_US = 6000;
+constexpr int64_t JITTER_GAMEPAD_DWELL_US = 4000;
+/* One physical mouse count at the approved Apex ALC 500/500 profile and
+ * native sensitivity 5 translates to about 1778 stick units for a 4 ms
+ * controller frame. Keep generated jitter in that same angular scale. */
+constexpr int16_t JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT = 1800;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -856,8 +860,10 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     /* Keep generated jitter as its own layer. gamepad_runtime composes each
      * phase with the current translated physical look vector, so user motion
      * remains authoritative without freezing either source. */
-    output->right_x = static_cast<int16_t>(state.gamepad_mouse_x * 4096);
-    output->right_y = static_cast<int16_t>(-state.gamepad_mouse_y * 4096);
+    output->right_x = static_cast<int16_t>(
+        state.gamepad_mouse_x * JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT);
+    output->right_y = static_cast<int16_t>(
+        -state.gamepad_mouse_y * JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT);
     output->target_bits = keyboard_gamepad_target_bits();
     output->pending = true;
     return true;

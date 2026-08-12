@@ -8,7 +8,9 @@
 enum {
     PM_GAMEPAD_SNAPSHOT_HEADER_SIZE = 6,
     PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE = 3,
-    PM_GAMEPAD_SNAPSHOT_TUNING_SIZE = 10,
+    PM_GAMEPAD_LEGACY_TUNING_SIZE = 10,
+    PM_GAMEPAD_SNAPSHOT_TUNING_SIZE =
+        PM_GAMEPAD_LEGACY_TUNING_SIZE + PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS,
     /* Native Apex mouse sensitivity in Q8.8.  The translator converts this
      * angular scale into the fixed 500 deg/s ALC look profile. */
     PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 1280,
@@ -58,7 +60,14 @@ _Static_assert(PM_GAMEPAD_SNAPSHOT_HEADER_SIZE +
                        PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE +
                    PM_GAMEPAD_SNAPSHOT_TUNING_SIZE ==
                    PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE,
-               "maximum snapshot shape must remain 208 bytes");
+               "maximum snapshot shape must remain 216 bytes");
+
+static void inventory_mouse_defaults(pm_gamepad_mapping_t *mapping) {
+    memset(mapping->inventory_mouse_targets, 0,
+           sizeof(mapping->inventory_mouse_targets));
+    mapping->inventory_mouse_targets[0] = PM_GAMEPAD_TARGET_A;
+    mapping->inventory_mouse_targets[1] = PM_GAMEPAD_TARGET_B;
+}
 
 static void validation_set(pm_gamepad_validation_t *result,
                            pm_gamepad_validation_error_t error,
@@ -284,6 +293,7 @@ void pm_gamepad_mapping_defaults(pm_gamepad_mapping_t *out) {
     out->deadzone = PM_GAMEPAD_DEFAULT_DEADZONE;
     out->curve_q8_8 = PM_GAMEPAD_DEFAULT_CURVE_Q8_8;
     out->radial_max = PM_GAMEPAD_DEFAULT_RADIAL_MAX;
+    inventory_mouse_defaults(out);
 }
 
 static bool same_factory_mapping(const pm_gamepad_mapping_t *left,
@@ -294,7 +304,10 @@ static bool same_factory_mapping(const pm_gamepad_mapping_t *left,
         left->curve_q8_8 != right->curve_q8_8 ||
         left->radial_max != right->radial_max ||
         left->flags != right->flags ||
-        left->reserved != right->reserved) {
+        left->reserved != right->reserved ||
+        memcmp(left->inventory_mouse_targets,
+               right->inventory_mouse_targets,
+               sizeof(left->inventory_mouse_targets)) != 0) {
         return false;
     }
     for (uint8_t index = 0U; index < right->count; ++index) {
@@ -428,6 +441,14 @@ bool pm_gamepad_mapping_validate(const pm_gamepad_mapping_t *mapping,
         mapping->reserved != 0U) {
         validation_set(result, PM_GAMEPAD_VALIDATION_FLAGS, duplicates);
         return false;
+    }
+    for (uint8_t button = 0U;
+         button < PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS; ++button) {
+        const uint8_t target = mapping->inventory_mouse_targets[button];
+        if (target != 0U && !target_valid(target)) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_TARGET, duplicates);
+            return false;
+        }
     }
     validation_set(result, PM_GAMEPAD_VALIDATION_OK, duplicates);
     return true;
@@ -575,6 +596,24 @@ bool pm_gamepad_mapping_mutate(const pm_gamepad_mapping_t *current,
         candidate.count = (uint8_t)(write + 1U);
         break;
     }
+    case PM_GAMEPAD_MAPPING_SET_INVENTORY_MOUSE:
+        if (source < PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1 ||
+            source >= PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1 +
+                          PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS ||
+            (target != 0U && !target_valid(target))) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_SOURCE, 0U);
+            return false;
+        }
+        candidate.inventory_mouse_targets[
+            source - PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1] = target;
+        break;
+    case PM_GAMEPAD_MAPPING_RESET_INVENTORY_MOUSE:
+        if (target != 0U || source != 0U) {
+            validation_set(result, PM_GAMEPAD_VALIDATION_OPERATION, 0U);
+            return false;
+        }
+        inventory_mouse_defaults(&candidate);
+        break;
     default:
         validation_set(result, PM_GAMEPAD_VALIDATION_OPERATION, 0U);
         return false;
@@ -623,6 +662,9 @@ size_t pm_gamepad_mapping_encode(const pm_gamepad_mapping_t *mapping,
     write_u16_le(&bytes[offset + 6U], mapping->radial_max);
     bytes[offset + 8U] = mapping->flags;
     bytes[offset + 9U] = mapping->reserved;
+    memcpy(&bytes[offset + PM_GAMEPAD_LEGACY_TUNING_SIZE],
+           mapping->inventory_mouse_targets,
+           PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS);
     return required;
 }
 
@@ -636,13 +678,18 @@ bool pm_gamepad_mapping_decode(const uint8_t *bytes, size_t length,
 
     if (bytes == NULL || out == NULL ||
         length < PM_GAMEPAD_SNAPSHOT_HEADER_SIZE ||
-        bytes[0] != PM_GAMEPAD_MAPPING_VERSION ||
+        (bytes[0] != PM_GAMEPAD_MAPPING_VERSION &&
+         bytes[0] != PM_GAMEPAD_MAPPING_LEGACY_VERSION) ||
         bytes[5] > PM_GAMEPAD_MAPPING_MAX_ENTRIES) {
         return false;
     }
+    const size_t tuning_size =
+        bytes[0] == PM_GAMEPAD_MAPPING_LEGACY_VERSION
+            ? PM_GAMEPAD_LEGACY_TUNING_SIZE
+            : PM_GAMEPAD_SNAPSHOT_TUNING_SIZE;
     expected = PM_GAMEPAD_SNAPSHOT_HEADER_SIZE +
                (size_t)bytes[5] * PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE +
-               PM_GAMEPAD_SNAPSHOT_TUNING_SIZE;
+               tuning_size;
     if (length != expected) {
         return false;
     }
@@ -662,11 +709,45 @@ bool pm_gamepad_mapping_decode(const uint8_t *bytes, size_t length,
     decoded.radial_max = read_u16_le(&bytes[offset + 6U]);
     decoded.flags = bytes[offset + 8U];
     decoded.reserved = bytes[offset + 9U];
+    if (bytes[0] == PM_GAMEPAD_MAPPING_LEGACY_VERSION) {
+        inventory_mouse_defaults(&decoded);
+    } else {
+        memcpy(decoded.inventory_mouse_targets,
+               &bytes[offset + PM_GAMEPAD_LEGACY_TUNING_SIZE],
+               PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS);
+    }
     if (!pm_gamepad_mapping_validate(&decoded, &validation)) {
         return false;
     }
     *out = decoded;
     return true;
+}
+
+void pm_gamepad_mapping_apply_inventory_mouse(
+    const pm_gamepad_mapping_t *mapping, uint8_t mouse_buttons,
+    pm_gamepad_state_t *state) {
+    pm_gamepad_mapping_t inventory;
+    pm_gamepad_physical_t physical;
+
+    if (state == NULL) return;
+    memset(state, 0, sizeof(*state));
+    if (mapping == NULL) return;
+    inventory = *mapping;
+    inventory.count = 0U;
+    for (uint8_t button = 0U;
+         button < PM_GAMEPAD_INVENTORY_MOUSE_BUTTONS; ++button) {
+        const uint8_t target = mapping->inventory_mouse_targets[button];
+        if (target == 0U || inventory.count >= PM_GAMEPAD_MAPPING_MAX_ENTRIES) {
+            continue;
+        }
+        inventory.entries[inventory.count].target = target;
+        inventory.entries[inventory.count].source =
+            (uint16_t)(PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1 + button);
+        ++inventory.count;
+    }
+    memset(&physical, 0, sizeof(physical));
+    physical.mouse_buttons = mouse_buttons;
+    pm_gamepad_mapping_apply(&inventory, &physical, state);
 }
 
 void pm_gamepad_mapping_apply(const pm_gamepad_mapping_t *mapping,
