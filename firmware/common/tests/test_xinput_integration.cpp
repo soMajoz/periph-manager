@@ -233,6 +233,35 @@ void test_corruption_reordering_wrap_resets_and_stale()
     assert(report_is_neutral(harness.last_report));
 }
 
+void test_held_w_is_refreshed_before_rp_stale_timeout()
+{
+    TwoChipHarness harness = {};
+    pm_hid_keyboard_report_t keyboard = {};
+
+    init_harness(&harness, true);
+    drain_esp(&harness);
+    assert(!gamepad_runtime_service(&harness.esp, 0U));
+
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
+    assert(!gamepad_runtime_on_keyboard(&harness.esp, &keyboard, false));
+    drain_esp(&harness);
+    assert(harness.last_report.left_y == INT16_MAX);
+
+    for (uint32_t now = 1U; now <= 500U; ++now) {
+        harness.now_ms = now;
+        if (gamepad_runtime_service(&harness.esp, now)) {
+            drain_esp(&harness);
+        }
+        assert(!xinput_output_service_stale(&harness.rp, now, 100U));
+        assert(harness.last_report.left_y == INT16_MAX);
+    }
+
+    memset(&keyboard, 0, sizeof(keyboard));
+    (void)gamepad_runtime_on_keyboard(&harness.esp, &keyboard, false);
+    drain_esp(&harness);
+    assert(harness.last_report.left_y == 0);
+}
+
 void test_one_hour_equivalent_deterministic_stress()
 {
     constexpr uint32_t kTicks = 3600000U;
@@ -375,6 +404,7 @@ int main()
 {
     test_exact_cross_stack_sequence_and_recovery();
     test_corruption_reordering_wrap_resets_and_stale();
+    test_held_w_is_refreshed_before_rp_stale_timeout();
     test_one_hour_equivalent_deterministic_stress();
     return 0;
 }

@@ -13,6 +13,10 @@ enum {
     PM_GAMEPAD_FRAME_VERSION = 1,
     PM_GAMEPAD_FRAME_SIZE = 20,
     PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER = 0x01,
+    /* The right-stick vector came from a short physical mouse sample.  The
+     * RP2040 must expose it for at least one USB IN report before a newer
+     * steady-state snapshot can replace it. */
+    PM_GAMEPAD_FRAME_FLAG_TRANSIENT = 0x02,
 };
 
 typedef enum {

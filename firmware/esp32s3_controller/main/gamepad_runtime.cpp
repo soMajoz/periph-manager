@@ -154,6 +154,15 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
         }
         runtime->inflight_uses_mailbox = true;
     }
+    const bool has_transient = !use_release &&
+        (runtime->physical.mouse_x != 0 ||
+         runtime->physical.mouse_y != 0 ||
+         runtime->physical.wheel_vertical != 0 ||
+         runtime->physical.wheel_horizontal != 0);
+    if (has_transient) {
+        flags = static_cast<uint8_t>(
+            flags | PM_GAMEPAD_FRAME_FLAG_TRANSIENT);
+    }
     if (!pm_gamepad_frame_encode(runtime->sequence, flags, &state,
                                  frame->gamepad_frame)) {
         runtime->inflight_uses_release = false;
@@ -166,11 +175,7 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
         (flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U;
     runtime->inflight_gamepad_flags = flags;
     runtime->inflight_transient_generation = runtime->transient_generation;
-    runtime->inflight_has_transient = !frame->safety_neutral &&
-        (runtime->physical.mouse_x != 0 ||
-         runtime->physical.mouse_y != 0 ||
-         runtime->physical.wheel_vertical != 0 ||
-         runtime->physical.wheel_horizontal != 0);
+    runtime->inflight_has_transient = has_transient;
     return true;
 }
 
@@ -219,6 +224,8 @@ bool gamepad_runtime_set_mode(gamepad_runtime_t *runtime, bool joystick)
     memset(&candidate.generated, 0, sizeof(candidate.generated));
     memset(&candidate.release_state, 0, sizeof(candidate.release_state));
     candidate.release_pending = false;
+    candidate.keepalive_clock_known = false;
+    candidate.last_keepalive_ms = 0U;
     candidate.physical.mouse_x = 0;
     candidate.physical.mouse_y = 0;
     candidate.physical.wheel_vertical = 0;
@@ -391,6 +398,26 @@ bool gamepad_runtime_has_pending_tx(const gamepad_runtime_t *runtime)
          runtime->mailbox.latest_pending ||
          runtime->release_pending ||
          runtime->mailbox.inflight_slot != PM_GAMEPAD_MAILBOX_SLOT_NONE);
+}
+
+bool gamepad_runtime_service(gamepad_runtime_t *runtime, uint32_t now_ms)
+{
+    if (runtime == nullptr ||
+        runtime->mode != GAMEPAD_RUNTIME_MODE_JOYSTICK ||
+        runtime->transition != GAMEPAD_RUNTIME_TRANSITION_NONE) {
+        return false;
+    }
+    if (!runtime->keepalive_clock_known) {
+        runtime->last_keepalive_ms = now_ms;
+        runtime->keepalive_clock_known = true;
+        return false;
+    }
+    if (static_cast<uint32_t>(now_ms - runtime->last_keepalive_ms) <
+        GAMEPAD_RUNTIME_KEEPALIVE_MS) {
+        return false;
+    }
+    runtime->last_keepalive_ms = now_ms;
+    return publish_effective(runtime);
 }
 
 bool gamepad_runtime_take_tx_frame(gamepad_runtime_t *runtime,

@@ -30,10 +30,25 @@ bool xinput_output_accept(xinput_output_t *output,
                           uint16_t sequence,
                           uint8_t flags,
                           const pm_gamepad_state_t *state) {
+    const uint8_t valid_flags =
+        PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER |
+        PM_GAMEPAD_FRAME_FLAG_TRANSIENT;
     if (output == NULL || state == NULL ||
+        (flags & (uint8_t)~valid_flags) != 0U ||
         (output->sequence_known &&
-         !sequence_is_newer(sequence, output->last_sequence)) ||
-        !pm_gamepad_mailbox_publish(&output->mailbox, state, flags)) {
+         !sequence_is_newer(sequence, output->last_sequence))) {
+        return false;
+    }
+    if ((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U) {
+        if ((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U) {
+            return false;
+        }
+        /* A stick report is a state, not a motion delta.  Coalesce a burst to
+         * its newest vector, but keep it outside the latest-state mailbox so
+         * the following zero vector cannot erase it before the USB poll. */
+        output->transient = *state;
+        output->transient_pending = true;
+    } else if (!pm_gamepad_mailbox_publish(&output->mailbox, state, flags)) {
         return false;
     }
     output->last_sequence = sequence;
@@ -57,14 +72,19 @@ bool xinput_output_take(xinput_output_t *output,
         output->retry_pending = false;
         return true;
     }
-    if (!pm_gamepad_mailbox_peek(&output->mailbox, &state, &flags)) {
-        return false;
+    if (!output->mailbox.barrier_pending && output->transient_pending) {
+        state = output->transient;
+        output->transient_pending = false;
+    } else {
+        if (!pm_gamepad_mailbox_peek(&output->mailbox, &state, &flags)) {
+            return false;
+        }
+        (void)flags;
+        (void)pm_gamepad_mailbox_mark_sent(&output->mailbox);
     }
-    (void)flags;
     pm_gamepad_to_xinput(&state, report);
     output->last_report = *report;
     output->last_report_valid = true;
-    (void)pm_gamepad_mailbox_mark_sent(&output->mailbox);
     return true;
 }
 
@@ -85,6 +105,7 @@ bool xinput_output_service_stale(xinput_output_t *output,
 
     /* A stale pressed latest/retry must never follow the safety neutral. */
     pm_gamepad_mailbox_init(&output->mailbox);
+    output->transient_pending = false;
     output->retry_pending = false;
     output->last_report_valid = false;
     output->sequence_known = false;

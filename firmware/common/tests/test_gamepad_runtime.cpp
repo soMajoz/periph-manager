@@ -212,17 +212,56 @@ static void test_mouse_vector_is_visible_then_released_and_retry_is_exact(void) 
     drain_joystick_transition(&runtime);
     (void)gamepad_runtime_on_mouse(&runtime, 0U, 10, -5, 0, 0, false);
     first = take_output(&runtime);
-    state = decode_gamepad(first);
+    uint8_t flags = 0U;
+    state = decode_gamepad(first, &flags);
     assert(state.right_x != 0 && state.right_y != 0);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
     assert(gamepad_runtime_complete_tx_frame(&runtime, first.token, false));
     retry = take_output(&runtime);
     assert(memcmp(&first, &retry, sizeof(first)) == 0);
     complete(&runtime, retry);
 
     release = take_output(&runtime);
-    state = decode_gamepad(release);
+    state = decode_gamepad(release, &flags);
     assert(state.right_x == 0 && state.right_y == 0);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) == 0U);
     complete(&runtime, release);
+}
+
+static void test_joystick_keepalive_refreshes_a_held_key(void) {
+    gamepad_runtime_t runtime = {};
+    pm_hid_keyboard_report_t keyboard = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+    assert(!gamepad_runtime_service(&runtime, 1000U));
+
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
+    assert(!gamepad_runtime_on_keyboard(&runtime, &keyboard, false));
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.left_y == INT16_MAX);
+    complete(&runtime, output);
+
+    assert(!gamepad_runtime_service(
+        &runtime, 1000U + GAMEPAD_RUNTIME_KEEPALIVE_MS - 1U));
+    assert(gamepad_runtime_service(
+        &runtime, 1000U + GAMEPAD_RUNTIME_KEEPALIVE_MS));
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.left_y == INT16_MAX);
+    complete(&runtime, output);
+
+    assert(!gamepad_runtime_service(
+        &runtime, 1000U + GAMEPAD_RUNTIME_KEEPALIVE_MS + 1U));
+    assert(gamepad_runtime_service(
+        &runtime, 1000U + GAMEPAD_RUNTIME_KEEPALIVE_MS * 2U));
+    output = take_output(&runtime);
+    state = decode_gamepad(output);
+    assert(state.left_y == INT16_MAX);
+    complete(&runtime, output);
 }
 
 static void test_button_release_precedes_a_newer_repress(void) {
@@ -256,6 +295,7 @@ int main() {
     test_failed_transition_preserves_the_entire_previous_state();
     test_disconnect_clears_only_that_physical_device();
     test_mouse_vector_is_visible_then_released_and_retry_is_exact();
+    test_joystick_keepalive_refreshes_a_held_key();
     test_button_release_precedes_a_newer_repress();
     return 0;
 }

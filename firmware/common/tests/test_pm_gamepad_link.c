@@ -123,6 +123,30 @@ static void test_parser_rejects_length_version_and_crc(void) {
            PM_GAMEPAD_PARSE_REJECTED);
 }
 
+static void test_transient_flag_round_trips_but_never_combines_with_barrier(void) {
+    const pm_gamepad_state_t movement = pressed_state(2U);
+    const pm_gamepad_state_t neutral = {0};
+    pm_gamepad_parser_t parser;
+    pm_gamepad_state_t decoded = {0};
+    uint16_t sequence = 0U;
+    uint8_t flags = 0U;
+    uint8_t frame[PM_GAMEPAD_FRAME_SIZE];
+
+    assert(pm_gamepad_frame_encode(
+        8U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement, frame));
+    pm_gamepad_parser_init(&parser);
+    assert(feed_frame(&parser, frame, &decoded, &sequence, &flags) ==
+           PM_GAMEPAD_PARSE_ACCEPTED);
+    assert(sequence == 8U);
+    assert(flags == PM_GAMEPAD_FRAME_FLAG_TRANSIENT);
+    assert(states_equal(&decoded, &movement));
+
+    assert(!pm_gamepad_frame_encode(
+        9U, PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER |
+                PM_GAMEPAD_FRAME_FLAG_TRANSIENT,
+        &neutral, frame));
+}
+
 static void test_parser_recovers_incrementally_after_corruption(void) {
     const pm_gamepad_state_t state = pressed_state(3U);
     pm_gamepad_parser_t parser;
@@ -261,6 +285,7 @@ static void test_mailbox_does_not_drop_replacement_while_send_is_inflight(void) 
 int main(void) {
     test_exact_frame_layout_and_crc();
     test_parser_rejects_length_version_and_crc();
+    test_transient_flag_round_trips_but_never_combines_with_barrier();
     test_parser_recovers_incrementally_after_corruption();
     test_parser_sequence_wrap_and_stale_rejection();
     test_mailbox_replaces_regular_latest_state();

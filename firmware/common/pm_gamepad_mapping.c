@@ -34,11 +34,12 @@ static const pm_gamepad_mapping_entry_t DEFAULT_ENTRIES[] = {
     {PM_GAMEPAD_TARGET_DPAD_DOWN, PM_GAMEPAD_SOURCE_KEY_ARROW_DOWN},
     {PM_GAMEPAD_TARGET_DPAD_LEFT, PM_GAMEPAD_SOURCE_KEY_ARROW_LEFT},
     {PM_GAMEPAD_TARGET_DPAD_RIGHT, PM_GAMEPAD_SOURCE_KEY_ARROW_RIGHT},
-    {PM_GAMEPAD_TARGET_BACK, PM_GAMEPAD_SOURCE_KEY_TAB},
+    {PM_GAMEPAD_TARGET_BACK, PM_GAMEPAD_SOURCE_KEY_M},
+    {PM_GAMEPAD_TARGET_START, PM_GAMEPAD_SOURCE_KEY_TAB},
     {PM_GAMEPAD_TARGET_START, PM_GAMEPAD_SOURCE_KEY_ESCAPE},
 };
 
-_Static_assert(sizeof(DEFAULT_ENTRIES) / sizeof(DEFAULT_ENTRIES[0]) == 21U,
+_Static_assert(sizeof(DEFAULT_ENTRIES) / sizeof(DEFAULT_ENTRIES[0]) == 22U,
                "approved default mapping must remain complete");
 _Static_assert(PM_GAMEPAD_SNAPSHOT_HEADER_SIZE +
                    PM_GAMEPAD_MAPPING_MAX_ENTRIES *
@@ -267,6 +268,46 @@ void pm_gamepad_mapping_defaults(pm_gamepad_mapping_t *out) {
     out->sensitivity_q8_8 = PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8;
     out->curve_q8_8 = PM_GAMEPAD_DEFAULT_CURVE_Q8_8;
     out->radial_max = PM_GAMEPAD_DEFAULT_RADIAL_MAX;
+}
+
+bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
+    pm_gamepad_mapping_t legacy;
+    uint8_t write = 0U;
+
+    if (mapping == NULL || mapping->revision == UINT32_MAX) {
+        return false;
+    }
+    pm_gamepad_mapping_defaults(&legacy);
+    for (uint8_t index = 0U; index < legacy.count; ++index) {
+        pm_gamepad_mapping_entry_t entry = legacy.entries[index];
+        if (entry.target == PM_GAMEPAD_TARGET_BACK &&
+            entry.source == PM_GAMEPAD_SOURCE_KEY_M) {
+            continue;
+        }
+        if (entry.target == PM_GAMEPAD_TARGET_START &&
+            entry.source == PM_GAMEPAD_SOURCE_KEY_TAB) {
+            entry.target = PM_GAMEPAD_TARGET_BACK;
+        }
+        legacy.entries[write++] = entry;
+    }
+    legacy.count = write;
+    legacy.revision = mapping->revision;
+
+    if (mapping->count != legacy.count ||
+        mapping->sensitivity_q8_8 != legacy.sensitivity_q8_8 ||
+        mapping->deadzone != legacy.deadzone ||
+        mapping->curve_q8_8 != legacy.curve_q8_8 ||
+        mapping->radial_max != legacy.radial_max ||
+        mapping->flags != legacy.flags ||
+        mapping->reserved != legacy.reserved ||
+        memcmp(mapping->entries, legacy.entries,
+               (size_t)legacy.count * sizeof(legacy.entries[0])) != 0) {
+        return false;
+    }
+    const uint32_t next_revision = mapping->revision + 1U;
+    pm_gamepad_mapping_defaults(mapping);
+    mapping->revision = next_revision;
+    return true;
 }
 
 bool pm_gamepad_mapping_validate(const pm_gamepad_mapping_t *mapping,

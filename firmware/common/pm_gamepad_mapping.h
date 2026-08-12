@@ -48,6 +48,7 @@ enum {
     PM_GAMEPAD_SOURCE_KEY_A = 0x0004,
     PM_GAMEPAD_SOURCE_KEY_D = 0x0007,
     PM_GAMEPAD_SOURCE_KEY_E = 0x0008,
+    PM_GAMEPAD_SOURCE_KEY_M = 0x0010,
     PM_GAMEPAD_SOURCE_KEY_Q = 0x0014,
     PM_GAMEPAD_SOURCE_KEY_R = 0x0015,
     PM_GAMEPAD_SOURCE_KEY_S = 0x0016,
@@ -143,6 +144,7 @@ extern "C" {
 #endif
 
 void pm_gamepad_mapping_defaults(pm_gamepad_mapping_t *out);
+bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping);
 bool pm_gamepad_mapping_validate(const pm_gamepad_mapping_t *mapping,
                                  pm_gamepad_validation_t *result);
 bool pm_gamepad_mapping_mutate(const pm_gamepad_mapping_t *current,

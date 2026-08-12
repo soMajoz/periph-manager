@@ -29,6 +29,11 @@ enum gamepad_runtime_tx_kind_t : uint8_t {
     GAMEPAD_RUNTIME_TX_GAMEPAD,
 };
 
+enum : uint32_t {
+    /* Well below the RP2040's 100 ms stale-link safety timeout. */
+    GAMEPAD_RUNTIME_KEEPALIVE_MS = 20,
+};
+
 struct gamepad_runtime_tx_frame_t {
     gamepad_runtime_tx_kind_t kind;
     uint32_t token;
@@ -53,6 +58,7 @@ struct gamepad_runtime_t {
     uint32_t next_output_token;
     uint32_t transient_generation;
     uint32_t inflight_transient_generation;
+    uint32_t last_keepalive_ms;
     gamepad_runtime_tx_frame_t inflight_frame;
     uint8_t inflight_gamepad_flags;
     bool inflight;
@@ -61,6 +67,7 @@ struct gamepad_runtime_t {
     bool inflight_uses_release;
     bool inflight_has_transient;
     bool release_pending;
+    bool keepalive_clock_known;
 };
 
 void gamepad_runtime_init(gamepad_runtime_t *runtime, bool joystick);
@@ -82,6 +89,7 @@ bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
 bool gamepad_runtime_legacy_passthrough_enabled(
     const gamepad_runtime_t *runtime);
 bool gamepad_runtime_has_pending_tx(const gamepad_runtime_t *runtime);
+bool gamepad_runtime_service(gamepad_runtime_t *runtime, uint32_t now_ms);
 bool gamepad_runtime_take_tx_frame(gamepad_runtime_t *runtime,
                                    gamepad_runtime_tx_frame_t *frame);
 bool gamepad_runtime_complete_tx_frame(gamepad_runtime_t *runtime,

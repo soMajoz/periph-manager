@@ -22,6 +22,24 @@ static void set_key(pm_gamepad_physical_t *physical, uint8_t usage) {
     physical->keys[0] = usage;
 }
 
+static void make_legacy_default(pm_gamepad_mapping_t *mapping) {
+    uint8_t write = 0U;
+    pm_gamepad_mapping_defaults(mapping);
+    for (uint8_t index = 0U; index < mapping->count; ++index) {
+        pm_gamepad_mapping_entry_t entry = mapping->entries[index];
+        if (entry.target == PM_GAMEPAD_TARGET_BACK &&
+            entry.source == PM_GAMEPAD_SOURCE_KEY_M) {
+            continue;
+        }
+        if (entry.target == PM_GAMEPAD_TARGET_START &&
+            entry.source == PM_GAMEPAD_SOURCE_KEY_TAB) {
+            entry.target = PM_GAMEPAD_TARGET_BACK;
+        }
+        mapping->entries[write++] = entry;
+    }
+    mapping->count = write;
+}
+
 static void test_ids_defaults_and_snapshot_shape(void) {
     pm_gamepad_mapping_t mapping;
     pm_gamepad_mapping_t decoded;
@@ -31,6 +49,7 @@ static void test_ids_defaults_and_snapshot_shape(void) {
 
     assert(PM_GAMEPAD_TARGET_A == 1);
     assert(PM_GAMEPAD_TARGET_RS_VECTOR == 26);
+    assert(PM_GAMEPAD_SOURCE_KEY_M == 0x0010U);
     assert(PM_GAMEPAD_SOURCE_KEY_W == 0x001AU);
     assert(PM_GAMEPAD_SOURCE_KEY_LEFT_CTRL == 0x00E0U);
     assert(PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1 == 0x0101U);
@@ -42,7 +61,7 @@ static void test_ids_defaults_and_snapshot_shape(void) {
 
     pm_gamepad_mapping_defaults(&mapping);
     assert(mapping.revision == 1U);
-    assert(mapping.count == 21U);
+    assert(mapping.count == 22U);
     assert(mapping.sensitivity_q8_8 == 256U);
     assert(mapping.deadzone == 0U);
     assert(mapping.curve_q8_8 == 256U);
@@ -91,9 +110,13 @@ static void test_ids_defaults_and_snapshot_shape(void) {
     assert(contains_pair(&mapping, PM_GAMEPAD_TARGET_DPAD_RIGHT,
                          PM_GAMEPAD_SOURCE_KEY_ARROW_RIGHT));
     assert(contains_pair(&mapping, PM_GAMEPAD_TARGET_BACK,
+                         PM_GAMEPAD_SOURCE_KEY_M));
+    assert(contains_pair(&mapping, PM_GAMEPAD_TARGET_START,
                          PM_GAMEPAD_SOURCE_KEY_TAB));
     assert(contains_pair(&mapping, PM_GAMEPAD_TARGET_START,
                          PM_GAMEPAD_SOURCE_KEY_ESCAPE));
+    assert(!contains_pair(&mapping, PM_GAMEPAD_TARGET_BACK,
+                          PM_GAMEPAD_SOURCE_KEY_TAB));
     for (uint8_t index = 0U; index < mapping.count; ++index) {
         assert(mapping.entries[index].target != PM_GAMEPAD_TARGET_GUIDE);
     }
@@ -130,6 +153,32 @@ static void test_maximum_snapshot_is_exactly_208_bytes(void) {
            PM_GAMEPAD_MAPPING_MAX_ENCODED_SIZE);
     assert(pm_gamepad_mapping_decode(encoded, sizeof(encoded), &decoded));
     assert(decoded.count == PM_GAMEPAD_MAPPING_MAX_ENTRIES);
+}
+
+static void test_only_exact_legacy_defaults_are_upgraded(void) {
+    pm_gamepad_mapping_t legacy;
+    pm_gamepad_mapping_t customized;
+
+    make_legacy_default(&legacy);
+    legacy.revision = 7U;
+    assert(legacy.count == 21U);
+    assert(pm_gamepad_mapping_upgrade_legacy_defaults(&legacy));
+    assert(legacy.revision == 8U);
+    assert(legacy.count == 22U);
+    assert(contains_pair(&legacy, PM_GAMEPAD_TARGET_BACK,
+                         PM_GAMEPAD_SOURCE_KEY_M));
+    assert(contains_pair(&legacy, PM_GAMEPAD_TARGET_START,
+                         PM_GAMEPAD_SOURCE_KEY_TAB));
+    assert(!contains_pair(&legacy, PM_GAMEPAD_TARGET_BACK,
+                          PM_GAMEPAD_SOURCE_KEY_TAB));
+    assert(!pm_gamepad_mapping_upgrade_legacy_defaults(&legacy));
+
+    make_legacy_default(&customized);
+    customized.entries[0].source = PM_GAMEPAD_SOURCE_KEY_ARROW_UP;
+    assert(!pm_gamepad_mapping_upgrade_legacy_defaults(&customized));
+    assert(customized.count == 21U);
+    assert(contains_pair(&customized, PM_GAMEPAD_TARGET_BACK,
+                         PM_GAMEPAD_SOURCE_KEY_TAB));
 }
 
 static void test_many_to_many_and_duplicate_add_are_canonical(void) {
@@ -219,7 +268,7 @@ static void test_remove_clear_and_reset_operations(void) {
         &current, current.revision, PM_GAMEPAD_MAPPING_RESET_DEFAULTS,
         0U, 0U, &next, &validation));
     assert(next.revision == current.revision + 1U);
-    assert(next.count == 21U);
+    assert(next.count == 22U);
     assert(next.sensitivity_q8_8 == 256U);
     assert(contains_pair(&next, PM_GAMEPAD_TARGET_X,
                          PM_GAMEPAD_SOURCE_KEY_E));
@@ -393,6 +442,7 @@ static void test_validation_mutation_rejection_and_previous_preservation(void) {
 int main(void) {
     test_ids_defaults_and_snapshot_shape();
     test_maximum_snapshot_is_exactly_208_bytes();
+    test_only_exact_legacy_defaults_are_upgraded();
     test_many_to_many_and_duplicate_add_are_canonical();
     test_remove_clear_and_reset_operations();
     test_socd_triggers_modifiers_wheel_and_tuning();

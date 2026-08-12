@@ -9,6 +9,7 @@
 
 typedef struct {
     pm_gamepad_mailbox_t mailbox;
+    pm_gamepad_state_t transient;
     pm_xinput_report_t last_report;
     uint32_t last_accepted_ms;
     uint16_t last_sequence;
@@ -17,6 +18,7 @@ typedef struct {
     bool stale_neutral_queued;
     bool retry_pending;
     bool last_report_valid;
+    bool transient_pending;
 } xinput_output_t;
 
 #ifdef __cplusplus

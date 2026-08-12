@@ -4,6 +4,7 @@
 
 #include "state_protocol.hpp"
 #include "gamepad_runtime.hpp"
+#include "gamepad_ui_passthrough.h"
 #include "profile_runtime.hpp"
 #include "apex_runtime.hpp"
 #include "hid_keyboard_bindings.h"
@@ -231,6 +232,7 @@ static SemaphoreHandle_t desktop_uart_mutex = nullptr;
 static SemaphoreHandle_t hid_uart_mutex = nullptr;
 static TaskHandle_t gamepad_tx_task_handle = nullptr;
 static gamepad_runtime_t gamepad_runtime = {};
+static gamepad_ui_passthrough_t gamepad_ui_passthrough = {};
 static portMUX_TYPE gamepad_runtime_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool rp_response_reset_requested = false;
 static volatile bool rp_reset_ack_requested = false;
@@ -712,6 +714,24 @@ static bool gamepad_legacy_passthrough_enabled()
     return enabled;
 }
 
+static bool gamepad_effective_joystick_mode()
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    const bool joystick =
+        gamepad_runtime.mode == GAMEPAD_RUNTIME_MODE_JOYSTICK;
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    return joystick;
+}
+
+static bool gamepad_native_ui_passthrough_active()
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    const bool active =
+        gamepad_ui_passthrough_active(&gamepad_ui_passthrough);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    return active;
+}
+
 static void notify_gamepad_tx()
 {
     if (gamepad_tx_task_handle != nullptr) {
@@ -950,6 +970,7 @@ static void release_generated_keyboard_state();
 static bool apply_gamepad_input_mode(bool joystick, void *)
 {
     portENTER_CRITICAL(&gamepad_runtime_mux);
+    gamepad_ui_passthrough_init(&gamepad_ui_passthrough);
     const bool applied = gamepad_runtime_set_mode(&gamepad_runtime, joystick);
     const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
     portEXIT_CRITICAL(&gamepad_runtime_mux);
@@ -964,6 +985,52 @@ static bool apply_gamepad_input_mode(bool joystick, void *)
         if (pending) notify_gamepad_tx();
     }
     return applied;
+}
+
+static void service_gamepad_runtime_keepalive(uint32_t now_ms)
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    bool native_request = false;
+    const bool transition_requested =
+        gamepad_ui_passthrough_peek_request(
+            &gamepad_ui_passthrough, &native_request);
+    const bool published = !transition_requested &&
+        gamepad_runtime_service(&gamepad_runtime, now_ms);
+    const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    if (published && pending) notify_gamepad_tx();
+}
+
+static void service_gamepad_ui_passthrough(bool apex_active, int64_t now_us)
+{
+    const bool joystick_configured =
+        state_protocol_input_mode_is_joystick();
+    bool requested_native = false;
+    bool applied = false;
+
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    (void)gamepad_ui_passthrough_reconcile(
+        &gamepad_ui_passthrough, apex_active, joystick_configured);
+    if (gamepad_ui_passthrough_peek_request(
+            &gamepad_ui_passthrough, &requested_native) &&
+        !gamepad_runtime_has_pending_tx(&gamepad_runtime)) {
+        applied = gamepad_runtime_set_mode(
+            &gamepad_runtime, !requested_native);
+        if (applied) {
+            gamepad_ui_passthrough_complete_request(
+                &gamepad_ui_passthrough, requested_native);
+        }
+    }
+    const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+
+    if (!applied) return;
+    if (apex_active) {
+        apex_runtime_set_joystick_output(!requested_native, now_us);
+        apex_runtime_cancel_generated_output(now_us);
+    }
+    release_generated_keyboard_state();
+    if (pending) notify_gamepad_tx();
 }
 
 static bool apply_gamepad_mapping(const pm_gamepad_mapping_t *mapping, void *)
@@ -1615,12 +1682,15 @@ static void process_physical_mouse_runtime(MouseEvent &event)
     const bool apex_active = state_protocol_active_game() != nullptr &&
                              state_protocol_active_game()[0] == 'A';
     if (apex_active) {
+        if (gamepad_native_ui_passthrough_active()) {
+            return;
+        }
         int16_t overlay_x = 0;
         int16_t overlay_y = 0;
         apex_runtime_on_mouse_report(event.buttons, event.x, event.y,
                                      static_cast<int8_t>(event.wheel),
                                      event.received_us, &overlay_x, &overlay_y,
-                                     state_protocol_input_mode_is_joystick());
+                                     gamepad_effective_joystick_mode());
         event.x = saturating_add_int32_int16(event.x, overlay_x);
         event.y = saturating_add_int32_int16(event.y, overlay_y);
         if (apex_runtime_has_runtime_change()) {
@@ -1670,10 +1740,20 @@ static void process_physical_key_edge(uint8_t usage, bool pressed)
     if (pressed) {
         state_protocol_capture_physical_source(usage);
     }
+    const bool apex_active = state_protocol_active_game() != nullptr &&
+                             state_protocol_active_game()[0] == 'A';
+    const bool joystick_configured =
+        state_protocol_input_mode_is_joystick();
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    (void)gamepad_ui_passthrough_on_key_edge(
+        &gamepad_ui_passthrough, usage, pressed, apex_active,
+        joystick_configured);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+
     const char *label = pm_hid_keyboard_usage_label(usage);
     if (label == nullptr) return;
-    if (state_protocol_active_game() != nullptr &&
-        state_protocol_active_game()[0] == 'A') {
+    if (apex_active) {
+        if (gamepad_native_ui_passthrough_active()) return;
         apex_runtime_on_physical_keyboard_binding(label, pressed,
                                                   esp_timer_get_time());
         if (apex_runtime_has_runtime_change()) {
@@ -1763,8 +1843,7 @@ static void mouse_uart_task(void *)
         while (xQueueReceive(mouse_events, &event, 0) == pdPASS) {
             record_report_age(event.received_us);
             const MouseEvent physical_snapshot = event;
-            const bool joystick_mode =
-                state_protocol_input_mode_is_joystick();
+            const bool joystick_mode = gamepad_effective_joystick_mode();
             if (joystick_mode &&
                 ((event.type == MOUSE_EVENT_REPORT && event.physical) ||
                  event.type == MOUSE_EVENT_DISCONNECTED)) {
@@ -1776,7 +1855,8 @@ static void mouse_uart_task(void *)
                 process_physical_mouse_runtime(event);
                 uint8_t output_buttons = current_physical_buttons.load(std::memory_order_relaxed);
                 if (state_protocol_active_game() != nullptr &&
-                    state_protocol_active_game()[0] == 'A') {
+                    state_protocol_active_game()[0] == 'A' &&
+                    !gamepad_native_ui_passthrough_active()) {
                     output_buttons = static_cast<uint8_t>(
                         output_buttons | apex_runtime_generated_mouse_buttons());
                 } else {
@@ -1804,7 +1884,9 @@ static void mouse_uart_task(void *)
 
         const int64_t now_us = esp_timer_get_time();
         const bool apex_active = state_protocol_active_game() != nullptr && state_protocol_active_game()[0] == 'A';
-        const bool joystick_mode = state_protocol_input_mode_is_joystick();
+        service_gamepad_ui_passthrough(apex_active, now_us);
+        const bool joystick_mode = gamepad_effective_joystick_mode();
+        const bool native_ui = gamepad_native_ui_passthrough_active();
         if (apex_was_active && !apex_active) {
             // A generated E/Space/W/Shift state belongs only to Apex.  Publish
             // a neutral generated layer on the very first Rust iteration so
@@ -1830,7 +1912,7 @@ static void mouse_uart_task(void *)
             }
         }
         apex_was_active = apex_active;
-        if (apex_active) {
+        if (apex_active && !native_ui) {
             apex_runtime_set_joystick_output(joystick_mode, now_us);
             apex_runtime_tick(now_us);
             if (apex_runtime_has_runtime_change()) {
@@ -1843,7 +1925,7 @@ static void mouse_uart_task(void *)
         int16_t macro_y = 0;
         ApexMouseOutput apex_output = {};
         bool has_macro_event = false;
-        if (apex_active) {
+        if (apex_active && !native_ui) {
             if (joystick_mode) {
                 ApexGamepadOutput gamepad_output = {};
                 if (apex_runtime_take_gamepad_output(now_us,
@@ -1871,7 +1953,7 @@ static void mouse_uart_task(void *)
             send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, 0, 0, 0, 0,
                                MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
         }
-        if (apex_active && !joystick_mode) {
+        if (apex_active && !joystick_mode && !native_ui) {
             pm_hid_keyboard_report_t generated = {};
             if (apex_runtime_take_keyboard_report(generated.bytes)) {
                 (void)hid_keyboard_layers_set_generated(&keyboard_layers, &generated);
@@ -1884,6 +1966,8 @@ static void mouse_uart_task(void *)
                                now_us, false});
             last_heartbeat = now;
         }
+        service_gamepad_runtime_keepalive(
+            static_cast<uint32_t>(now_us / 1000));
     }
 }
 
@@ -3273,6 +3357,7 @@ extern "C" void app_main(void)
                  desktop_uart_mutex != nullptr && hid_uart_mutex != nullptr);
     gamepad_runtime_init(&gamepad_runtime,
                          state_protocol_input_mode_is_joystick());
+    gamepad_ui_passthrough_init(&gamepad_ui_passthrough);
     pm_gamepad_mapping_t stored_mapping = {};
     configASSERT(state_protocol_copy_gamepad_mapping(&stored_mapping));
     configASSERT(gamepad_runtime_set_mapping(&gamepad_runtime,

@@ -352,6 +352,19 @@ else()
 endif()
 add_test(NAME pm_gamepad_mapping COMMAND test_pm_gamepad_mapping)
 
+add_executable(test_gamepad_ui_passthrough
+    gamepad_ui_passthrough.c
+    tests/test_gamepad_ui_passthrough.c
+)
+target_include_directories(test_gamepad_ui_passthrough PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(test_gamepad_ui_passthrough PRIVATE c_std_11)
+if(MSVC)
+    target_compile_options(test_gamepad_ui_passthrough PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_gamepad_ui_passthrough PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME gamepad_ui_passthrough COMMAND test_gamepad_ui_passthrough)
+
 add_library(test_gamepad_runtime_common STATIC
     pm_gamepad_state.c
     pm_gamepad_link.c

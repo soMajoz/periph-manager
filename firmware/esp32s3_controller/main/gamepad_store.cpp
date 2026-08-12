@@ -269,8 +269,15 @@ bool gamepad_store_init(uint32_t nvs_handle,
     gamepad_store_mailbox_init(&store_mailbox);
     uint8_t slot = GAMEPAD_STORE_NO_SLOT;
     const gamepad_store_backend_t backend = nvs_backend();
-    return store_handle != 0 &&
-           gamepad_store_load_with_backend(&backend, mapping, &slot);
+    if (store_handle == 0 ||
+        !gamepad_store_load_with_backend(&backend, mapping, &slot)) {
+        return false;
+    }
+    if (pm_gamepad_mapping_upgrade_legacy_defaults(mapping)) {
+        /* Persist lazily; boot and physical HID forwarding never wait on NVS. */
+        gamepad_store_mailbox_schedule(&store_mailbox, mapping);
+    }
+    return true;
 }
 
 void gamepad_store_schedule(const pm_gamepad_mapping_t *mapping)

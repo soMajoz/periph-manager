@@ -83,6 +83,57 @@ static void test_rejected_usb_submission_retries_exact_report(void) {
     assert(!xinput_output_take(&output, &retry));
 }
 
+static void test_transient_mouse_vector_precedes_newer_neutral_snapshot(void) {
+    pm_gamepad_state_t movement = pressed_state(4U);
+    pm_gamepad_state_t held = pressed_state(4U);
+    xinput_output_t output;
+    pm_xinput_report_t report;
+
+    movement.right_x = 4000;
+    movement.right_y = -2500;
+    held.right_x = 0;
+    held.right_y = 0;
+    xinput_output_init(&output);
+    consume_initial_neutral(&output);
+
+    assert(xinput_output_accept(
+        &output, 10U, 1U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
+    assert(xinput_output_accept(&output, 11U, 2U, 0U, &held));
+
+    report = take_report(&output);
+    assert(report.right_x == movement.right_x);
+    assert(report.right_y == movement.right_y);
+    assert(report.buttons1 == movement.buttons1);
+
+    report = take_report(&output);
+    assert(report.right_x == 0 && report.right_y == 0);
+    assert(report.buttons1 == held.buttons1);
+    assert(!xinput_output_take(&output, &report));
+}
+
+static void test_transient_vectors_coalesce_to_latest_stick_state(void) {
+    pm_gamepad_state_t first = {0};
+    pm_gamepad_state_t second = {0};
+    xinput_output_t output;
+    pm_xinput_report_t report;
+
+    first.right_x = 1000;
+    first.right_y = -1500;
+    second.right_x = 2000;
+    second.right_y = -500;
+    xinput_output_init(&output);
+    consume_initial_neutral(&output);
+
+    assert(xinput_output_accept(
+        &output, 10U, 1U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &first));
+    assert(xinput_output_accept(
+        &output, 11U, 2U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &second));
+    report = take_report(&output);
+    assert(report.right_x == second.right_x);
+    assert(report.right_y == second.right_y);
+    assert(!xinput_output_take(&output, &report));
+}
+
 static void test_stale_link_emits_exactly_one_neutral_barrier(void) {
     const pm_gamepad_state_t pressed = pressed_state(5U);
     xinput_output_t output;
@@ -183,6 +234,8 @@ int main(void) {
     test_regular_states_keep_only_the_latest_before_poll();
     test_neutral_barrier_precedes_newer_pressed_state();
     test_rejected_usb_submission_retries_exact_report();
+    test_transient_mouse_vector_precedes_newer_neutral_snapshot();
+    test_transient_vectors_coalesce_to_latest_stick_state();
     test_stale_link_emits_exactly_one_neutral_barrier();
     test_stale_link_starts_a_new_sequence_session();
     test_mount_unmount_bad_crc_and_rollback_cannot_create_pressed();

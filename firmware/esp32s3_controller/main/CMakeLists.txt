@@ -24,6 +24,7 @@ idf_component_register(
          "${COMMON_DIR}/pm_gamepad_state.c"
          "${COMMON_DIR}/pm_gamepad_link.c"
          "${COMMON_DIR}/pm_gamepad_mapping.c"
+         "${COMMON_DIR}/gamepad_ui_passthrough.c"
     INCLUDE_DIRS "." "${COMMON_DIR}"
     PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer bt json
 )

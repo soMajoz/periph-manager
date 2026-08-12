@@ -100,7 +100,7 @@ void active_flip_is_atomic_and_invalid_records_fall_back_to_defaults()
 
     assert(gamepad_store_load_with_backend(&io, &defaults, &slot));
     assert(slot == GAMEPAD_STORE_NO_SLOT);
-    assert(defaults.count == 21);
+    assert(defaults.count == 22);
 
     assert(gamepad_store_commit_with_backend(&io, &defaults, &slot));
     const uint8_t old_slot = slot;
@@ -123,7 +123,7 @@ void active_flip_is_atomic_and_invalid_records_fall_back_to_defaults()
     assert(gamepad_store_load_with_backend(&io, &loaded, &slot));
     assert(slot == GAMEPAD_STORE_NO_SLOT);
     assert(loaded.revision == 1);
-    assert(loaded.count == 21);
+    assert(loaded.count == 22);
 }
 
 void mailbox_coalesces_and_record_crc_rejects_corruption()
