@@ -149,7 +149,7 @@ class GamepadBinderState {
 
     fun adjustMouseSensitivity(deltaQ8_8: Int): GamepadBinderExternalAction? {
         val current = checkNotNull(confirmed) { "Controller mapping is not synchronized." }.sensitivityQ8_8
-        val value = (current + deltaQ8_8).coerceIn(16, 4096)
+        val value = (current + deltaQ8_8).coerceIn(16, 8192)
         if (value == current) return null
         return GamepadBinderExternalAction.Mutate(
             GamepadMutation.setSensitivity(beginMutation(), value),

@@ -9,6 +9,22 @@ static bool sequence_is_newer(uint16_t candidate, uint16_t previous) {
     return delta != 0U && delta < 0x8000U;
 }
 
+static void compose_transient(const xinput_output_t *output,
+                              pm_gamepad_state_t *state) {
+    if (output == NULL || state == NULL) return;
+    if (output->transient_left_stick) {
+        pm_gamepad_radial_compose(
+            state->left_x, state->left_y,
+            output->transient.left_x, output->transient.left_y,
+            INT16_MAX, &state->left_x, &state->left_y);
+    } else {
+        pm_gamepad_radial_compose(
+            state->right_x, state->right_y,
+            output->transient.right_x, output->transient.right_y,
+            INT16_MAX, &state->right_x, &state->right_y);
+    }
+}
+
 static bool queue_neutral_barrier(xinput_output_t *output) {
     static const pm_gamepad_state_t neutral = {0};
     return pm_gamepad_mailbox_publish(
@@ -47,6 +63,9 @@ bool xinput_output_accept(xinput_output_t *output,
          * its newest vector, but keep it outside the latest-state mailbox so
          * the following zero vector cannot erase it before the USB poll. */
         output->transient = *state;
+        output->transient_left_stick =
+            (state->left_x != 0 || state->left_y != 0) &&
+            state->right_x == 0 && state->right_y == 0;
         output->transient_pending = true;
         output->transient_active = true;
         output->transient_release_pending = true;
@@ -55,9 +74,7 @@ bool xinput_output_accept(xinput_output_t *output,
          * useful without imposing a discontinuous response floor. */
         output->transient_until_ms = now_ms + XINPUT_TRANSIENT_HOLD_MS;
         if (!output->latest_base_known) {
-            output->latest_base = *state;
-            output->latest_base.right_x = 0;
-            output->latest_base.right_y = 0;
+            memset(&output->latest_base, 0, sizeof(output->latest_base));
             output->latest_base_known = true;
         }
     } else if (!pm_gamepad_mailbox_publish(&output->mailbox, state, flags)) {
@@ -70,6 +87,7 @@ bool xinput_output_accept(xinput_output_t *output,
             output->transient_pending = false;
             output->transient_active = false;
             output->base_update_pending = false;
+            output->transient_left_stick = false;
         }
     }
     output->last_sequence = sequence;
@@ -98,12 +116,15 @@ bool xinput_output_take_at(xinput_output_t *output, uint32_t now_ms,
         output->transient_active = false;
         output->transient_release_pending = false;
         output->base_update_pending = false;
+        output->transient_left_stick = false;
         if (!pm_gamepad_mailbox_peek(&output->mailbox, &state, &flags)) {
             return false;
         }
         (void)pm_gamepad_mailbox_mark_sent(&output->mailbox);
     } else if (output->transient_pending) {
-        state = output->transient;
+        state = output->latest_base_known
+            ? output->latest_base : (pm_gamepad_state_t){0};
+        compose_transient(output, &state);
         output->transient_pending = false;
     } else if (output->transient_active &&
                (int32_t)(now_ms - output->transient_until_ms) < 0) {
@@ -111,8 +132,7 @@ bool xinput_output_take_at(xinput_output_t *output, uint32_t now_ms,
             return false;
         }
         state = output->latest_base;
-        state.right_x = output->transient.right_x;
-        state.right_y = output->transient.right_y;
+        compose_transient(output, &state);
         output->base_update_pending = false;
     } else {
         output->transient_active = false;
@@ -125,6 +145,7 @@ bool xinput_output_take_at(xinput_output_t *output, uint32_t now_ms,
             (void)pm_gamepad_mailbox_mark_sent(&output->mailbox);
         }
         output->transient_release_pending = false;
+        output->transient_left_stick = false;
     }
     pm_gamepad_to_xinput(&state, report);
     output->last_report = *report;
@@ -163,6 +184,7 @@ bool xinput_output_service_stale(xinput_output_t *output,
     output->transient_active = false;
     output->transient_release_pending = false;
     output->base_update_pending = false;
+    output->transient_left_stick = false;
     output->latest_base_known = false;
     output->retry_pending = false;
     output->last_report_valid = false;

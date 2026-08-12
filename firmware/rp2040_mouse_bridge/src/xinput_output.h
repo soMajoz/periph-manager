@@ -25,6 +25,7 @@ typedef struct {
     bool transient_release_pending;
     bool base_update_pending;
     bool latest_base_known;
+    bool transient_left_stick;
 } xinput_output_t;
 
 enum { XINPUT_TRANSIENT_HOLD_MS = 16 };

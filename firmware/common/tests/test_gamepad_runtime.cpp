@@ -329,8 +329,15 @@ static void test_inventory_layer_keeps_xinput_and_maps_mouse_controls(void) {
     assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
     assert(state.left_x > 0 && state.left_y > 0);
     assert(state.right_x == 0 && state.right_y == 0);
-    assert((state.buttons2 & PM_GAMEPAD_B2_A) != 0U);
+    assert((state.buttons2 & PM_GAMEPAD_B2_A) == 0U);
     assert(state.right_trigger == 0U);
+    complete(&runtime, output);
+
+    output = take_output(&runtime);
+    state = decode_gamepad(output, &flags);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) == 0U);
+    assert((state.buttons2 & PM_GAMEPAD_B2_A) != 0U);
+    assert(state.left_x == 0 && state.left_y == 0);
     complete(&runtime, output);
 
     (void)gamepad_runtime_on_mouse(&runtime, 0x02U, 0, 0, 0, 0, false);
@@ -349,7 +356,7 @@ static void test_inventory_layer_keeps_xinput_and_maps_mouse_controls(void) {
     complete(&runtime, output);
 }
 
-static void test_apex_jitter_uses_the_physical_mouse_camera_transform(void) {
+static void test_apex_jitter_uses_an_independent_generated_stick_layer(void) {
     gamepad_runtime_t runtime = {};
     gamepad_runtime_tx_frame_t output;
     pm_gamepad_state_t state;
@@ -358,8 +365,8 @@ static void test_apex_jitter_uses_the_physical_mouse_camera_transform(void) {
     drain_joystick_transition(&runtime);
 
     ApexGamepadOutput jitter = {};
-    jitter.mouse_x = -3;
-    jitter.mouse_y = 3;
+    jitter.right_x = -12288;
+    jitter.right_y = -12288;
     jitter.pending = true;
     assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
     output = take_output(&runtime);
@@ -368,13 +375,44 @@ static void test_apex_jitter_uses_the_physical_mouse_camera_transform(void) {
     assert(state.right_y < 0);
     complete(&runtime, output);
 
-    jitter.mouse_x = 3;
-    jitter.mouse_y = -3;
+    jitter.right_x = 12288;
+    jitter.right_y = 12288;
     assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
     output = take_output(&runtime);
     state = decode_gamepad(output);
     assert(state.right_x > 0);
     assert(state.right_y > 0);
+    complete(&runtime, output);
+}
+
+static void test_physical_mouse_transient_never_contains_apex_jitter(void) {
+    gamepad_runtime_t runtime = {};
+    gamepad_runtime_tx_frame_t output;
+    pm_gamepad_state_t state;
+    uint8_t flags = 0U;
+
+    gamepad_runtime_init(&runtime, true);
+    drain_joystick_transition(&runtime);
+
+    ApexGamepadOutput jitter = {};
+    jitter.right_x = -12288;
+    jitter.right_y = -12288;
+    jitter.pending = true;
+    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
+    (void)gamepad_runtime_on_mouse(&runtime, 0U, 1, 0, 0, 0, false);
+
+    output = take_output(&runtime);
+    state = decode_gamepad(output, &flags);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) != 0U);
+    assert(state.right_x == 8192);
+    assert(state.right_y == 0);
+    complete(&runtime, output);
+
+    output = take_output(&runtime);
+    state = decode_gamepad(output, &flags);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_TRANSIENT) == 0U);
+    assert(state.right_x == -12288);
+    assert(state.right_y == -12288);
     complete(&runtime, output);
 }
 
@@ -388,6 +426,7 @@ int main() {
     test_joystick_keepalive_refreshes_a_held_key();
     test_button_release_precedes_a_newer_repress();
     test_inventory_layer_keeps_xinput_and_maps_mouse_controls();
-    test_apex_jitter_uses_the_physical_mouse_camera_transform();
+    test_apex_jitter_uses_an_independent_generated_stick_layer();
+    test_physical_mouse_transient_never_contains_apex_jitter();
     return 0;
 }

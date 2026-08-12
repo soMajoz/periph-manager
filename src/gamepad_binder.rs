@@ -256,7 +256,7 @@ impl GamepadBinderState {
             .as_ref()
             .ok_or_else(|| "Controller mapping is not synchronized.".to_owned())?
             .sensitivity_q8_8;
-        let value = (i32::from(current) + delta_q8_8).clamp(16, 4096) as u16;
+        let value = (i32::from(current) + delta_q8_8).clamp(16, 8192) as u16;
         if value == current {
             return Ok(None);
         }

@@ -177,12 +177,24 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
         runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE &&
         !runtime->mailbox.barrier_pending && runtime->release_pending;
     if (use_mouse_transient) {
-        pm_gamepad_physical_t accumulated = runtime->physical;
+        /* A transient frame is an overlay, not a full controller snapshot.
+         * Physical buttons/keys and generated Apex state already live in the
+         * regular base mailbox. Keeping them out of this frame lets RP2040
+         * refresh jitter while retaining only the relative mouse vector. */
+        pm_gamepad_physical_t accumulated = {};
         accumulated.mouse_x = runtime->pending_mouse_x;
         accumulated.mouse_y = runtime->pending_mouse_y;
         accumulated.wheel_vertical = runtime->pending_wheel_vertical;
         accumulated.wheel_horizontal = runtime->pending_wheel_horizontal;
-        compose_from_physical(runtime, &accumulated, &state);
+        pm_gamepad_mapping_apply(&runtime->mapping, &accumulated, &state);
+        if (runtime->inventory_layer_active) {
+            state.left_x = state.right_x;
+            state.left_y = state.right_y;
+            state.right_x = 0;
+            state.right_y = 0;
+            state.left_trigger = 0;
+            state.right_trigger = 0;
+        }
         flags = PM_GAMEPAD_FRAME_FLAG_TRANSIENT;
     } else if (use_release) {
         state = runtime->release_state;
@@ -430,14 +442,9 @@ bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
     }
 
     pm_gamepad_mapping_apply(&runtime->mapping, &sources, &generated);
-    int16_t jitter_x = 0;
-    int16_t jitter_y = 0;
-    pm_gamepad_mapping_mouse_vector(
-        &runtime->mapping, output->mouse_x, output->mouse_y,
-        &jitter_x, &jitter_y);
     pm_gamepad_radial_compose(
         generated.right_x, generated.right_y,
-        jitter_x, jitter_y,
+        output->right_x, output->right_y,
         runtime->mapping.radial_max,
         &generated.right_x, &generated.right_y);
     return gamepad_runtime_set_generated_layer(runtime, &generated);

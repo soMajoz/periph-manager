@@ -73,11 +73,13 @@ fn joystick_apex_uses_one_generated_xinput_layer_without_mouse_fallback() {
     assert!(header.contains("struct ApexGamepadOutput"));
     assert!(header.contains("uint32_t target_bits"));
     assert!(header.contains("apex_runtime_take_gamepad_output"));
-    assert!(header.contains("int16_t mouse_x"));
-    assert!(header.contains("int16_t mouse_y"));
+    assert!(header.contains("int16_t right_x"));
+    assert!(header.contains("int16_t right_y"));
     assert!(!apex.contains("JITTER_GAMEPAD_UNIT"));
     assert!(gamepad.contains("gamepad_runtime_set_apex_layer"));
     assert!(gamepad.contains("pm_gamepad_mapping_apply"));
+    assert!(gamepad.contains("output->right_x, output->right_y"));
+    assert!(!gamepad.contains("output->mouse_x, output->mouse_y"));
     assert!(gamepad.contains("pm_gamepad_radial_compose"));
     assert!(main.contains("gamepad_runtime_set_apex_layer"));
 

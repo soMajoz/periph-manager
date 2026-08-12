@@ -84,7 +84,7 @@ static void test_rejected_usb_submission_retries_exact_report(void) {
 }
 
 static void test_transient_mouse_vector_precedes_newer_neutral_snapshot(void) {
-    pm_gamepad_state_t movement = pressed_state(4U);
+    pm_gamepad_state_t movement = {0};
     pm_gamepad_state_t held = pressed_state(4U);
     xinput_output_t output;
     pm_xinput_report_t report;
@@ -103,7 +103,7 @@ static void test_transient_mouse_vector_precedes_newer_neutral_snapshot(void) {
     assert(xinput_output_take_at(&output, 10U, &report));
     assert(report.right_x == movement.right_x);
     assert(report.right_y == movement.right_y);
-    assert(report.buttons1 == movement.buttons1);
+    assert(report.buttons1 == held.buttons1);
 
     assert(xinput_output_take_at(&output, 11U, &report));
     assert(report.right_x == movement.right_x);
@@ -114,6 +114,61 @@ static void test_transient_mouse_vector_precedes_newer_neutral_snapshot(void) {
     assert(report.right_x == 0 && report.right_y == 0);
     assert(report.buttons1 == held.buttons1);
     assert(!xinput_output_take_at(&output, 27U, &report));
+}
+
+static void test_jitter_base_updates_without_refreezing_physical_mouse(void) {
+    pm_gamepad_state_t movement = {0};
+    pm_gamepad_state_t outward = {0};
+    pm_gamepad_state_t returning = {0};
+    xinput_output_t output;
+    pm_xinput_report_t report;
+
+    movement.right_x = 9000;
+    movement.right_y = 3000;
+    outward.right_x = -12000;
+    outward.right_y = -12000;
+    returning.right_x = 12000;
+    returning.right_y = 12000;
+    xinput_output_init(&output);
+    consume_initial_neutral(&output);
+
+    assert(xinput_output_accept(
+        &output, 10U, 1U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
+    assert(xinput_output_accept(&output, 10U, 2U, 0U, &outward));
+    assert(xinput_output_take_at(&output, 10U, &report));
+    assert(report.right_x == -3000 && report.right_y == -9000);
+
+    assert(xinput_output_accept(&output, 16U, 3U, 0U, &returning));
+    assert(xinput_output_take_at(&output, 16U, &report));
+    assert(report.right_x == 21000 && report.right_y == 15000);
+    assert(!xinput_output_take_at(&output, 25U, &report));
+    assert(xinput_output_take_at(&output, 26U, &report));
+    assert(report.right_x == returning.right_x);
+    assert(report.right_y == returning.right_y);
+}
+
+static void test_inventory_left_stick_transient_is_held_and_composed(void) {
+    pm_gamepad_state_t movement = {0};
+    pm_gamepad_state_t base = {0};
+    xinput_output_t output;
+    pm_xinput_report_t report;
+
+    movement.left_x = 8192;
+    movement.left_y = -4096;
+    base.buttons2 = PM_GAMEPAD_B2_A;
+    xinput_output_init(&output);
+    consume_initial_neutral(&output);
+    assert(xinput_output_accept(
+        &output, 40U, 1U, PM_GAMEPAD_FRAME_FLAG_TRANSIENT, &movement));
+    assert(xinput_output_accept(&output, 40U, 2U, 0U, &base));
+    assert(xinput_output_take_at(&output, 40U, &report));
+    assert(report.left_x == 8192 && report.left_y == -4096);
+    assert((report.buttons2 & PM_GAMEPAD_B2_A) != 0U);
+    assert(xinput_output_take_at(&output, 41U, &report));
+    assert(report.left_x == 8192 && report.left_y == -4096);
+    assert(!xinput_output_take_at(&output, 55U, &report));
+    assert(xinput_output_take_at(&output, 56U, &report));
+    assert(report.left_x == 0 && report.left_y == 0);
 }
 
 static void test_transient_vectors_coalesce_to_latest_stick_state(void) {
@@ -297,6 +352,8 @@ int main(void) {
     test_neutral_barrier_precedes_newer_pressed_state();
     test_rejected_usb_submission_retries_exact_report();
     test_transient_mouse_vector_precedes_newer_neutral_snapshot();
+    test_jitter_base_updates_without_refreezing_physical_mouse();
+    test_inventory_left_stick_transient_is_held_and_composed();
     test_transient_vectors_coalesce_to_latest_stick_state();
     test_continuous_transients_never_insert_zero_between_samples();
     test_button_edges_update_during_a_held_camera_vector();

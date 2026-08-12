@@ -9,10 +9,10 @@ enum {
     PM_GAMEPAD_SNAPSHOT_HEADER_SIZE = 6,
     PM_GAMEPAD_SNAPSHOT_ENTRY_SIZE = 3,
     PM_GAMEPAD_SNAPSHOT_TUNING_SIZE = 10,
-    /* Apex needs more velocity than GP2040-CE's generic 5x default, but the
-     * speed must come from linear gain and a bounded USB hold rather than a
-     * large floor that turns every one-count sample into the same step. */
-    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 4096,
+    /* Apex needs more velocity than GP2040-CE's generic 5x default. 32x lets
+     * a one-count 1000 Hz sample clear the common controller deadzone while
+     * preserving 1:2:3 proportionality; no discontinuous response floor. */
+    PM_GAMEPAD_DEFAULT_SENSITIVITY_Q8_8 = 8192,
     PM_GAMEPAD_DEFAULT_DEADZONE = 0,
     PM_GAMEPAD_DEFAULT_CURVE_Q8_8 = 256,
     PM_GAMEPAD_DEFAULT_RADIAL_MAX = 32767,
@@ -22,6 +22,8 @@ enum {
     PM_GAMEPAD_INTERMEDIATE_DEADZONE = 3000,
     PM_GAMEPAD_LAST_AUTOMATIC_SENSITIVITY_Q8_8 = 4096,
     PM_GAMEPAD_LAST_AUTOMATIC_DEADZONE = 10000,
+    PM_GAMEPAD_LAST_LINEAR_SENSITIVITY_Q8_8 = 4096,
+    PM_GAMEPAD_LAST_LINEAR_DEADZONE = 0,
 };
 
 static const pm_gamepad_mapping_entry_t DEFAULT_ENTRIES[] = {
@@ -337,9 +339,12 @@ bool pm_gamepad_mapping_upgrade_legacy_defaults(pm_gamepad_mapping_t *mapping) {
 
     /* Preserve customized bindings while replacing only the two exact
      * response presets shipped during field testing. */
-    if ((mapping->sensitivity_q8_8 ==
+    if (((mapping->sensitivity_q8_8 ==
               PM_GAMEPAD_LAST_AUTOMATIC_SENSITIVITY_Q8_8 &&
-         mapping->deadzone == PM_GAMEPAD_LAST_AUTOMATIC_DEADZONE) &&
+          mapping->deadzone == PM_GAMEPAD_LAST_AUTOMATIC_DEADZONE) ||
+         (mapping->sensitivity_q8_8 ==
+              PM_GAMEPAD_LAST_LINEAR_SENSITIVITY_Q8_8 &&
+          mapping->deadzone == PM_GAMEPAD_LAST_LINEAR_DEADZONE)) &&
         mapping->curve_q8_8 == PM_GAMEPAD_DEFAULT_CURVE_Q8_8 &&
         mapping->radial_max == PM_GAMEPAD_DEFAULT_RADIAL_MAX &&
         mapping->flags == 0U && mapping->reserved == 0U) {

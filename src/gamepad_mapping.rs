@@ -99,7 +99,7 @@ impl GamepadMappingSnapshot {
         let radial_max = read_u16(bytes, offset + 6);
         let flags = bytes[offset + 8];
         let reserved = bytes[offset + 9];
-        if !(16..=4096).contains(&sensitivity_q8_8)
+        if !(16..=8192).contains(&sensitivity_q8_8)
             || !(64..=512).contains(&curve_q8_8)
             || radial_max == 0
             || radial_max > i16::MAX as u16

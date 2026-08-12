@@ -68,7 +68,7 @@ data class GamepadMutation(
             GamepadMutationOperation.RESET_DEFAULTS ->
                 require(target == null && source == null && value == null) { "Reset mutation has no target or source" }
             GamepadMutationOperation.SET_SENSITIVITY ->
-                require(target == null && source == null && value in 16..4096) { "Invalid camera sensitivity" }
+                require(target == null && source == null && value in 16..8192) { "Invalid camera sensitivity" }
             GamepadMutationOperation.SET_DEADZONE ->
                 require(target == null && source == null && value in 0..Short.MAX_VALUE) { "Invalid camera floor" }
         }
@@ -228,7 +228,7 @@ object GamepadMappingCodec {
         val radialMax = u16(bytes, offset + 6)
         val flags = u8(bytes[offset + 8])
         val reserved = u8(bytes[offset + 9])
-        require(sensitivity in 16..4096 && curve in 64..512) { "Invalid gamepad mapping tuning" }
+        require(sensitivity in 16..8192 && curve in 64..512) { "Invalid gamepad mapping tuning" }
         require(radialMax in 1..Short.MAX_VALUE && deadzone <= radialMax) { "Invalid gamepad mapping range" }
         require(flags and 0xfc == 0 && reserved == 0) { "Invalid gamepad mapping flags" }
         return GamepadMappingSnapshot(
