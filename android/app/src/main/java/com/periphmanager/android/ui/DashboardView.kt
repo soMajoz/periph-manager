@@ -523,7 +523,7 @@ class DashboardView(context: Context) : View(context) {
             canvas,
             RectF(padding + cardWidth - dp(190f), row + dp(4f), padding + cardWidth - dp(12f), row + dp(34f)),
             when (jitterMode) {
-                "hid_mouse", "steam_mouse" -> "Mouse jitter (XInput)"
+                "hid_mouse", "steam_mouse" -> "Mouse jitter (HID + XInput)"
                 "radial_stick" -> "Radial stick (legacy)"
                 else -> jitterMode ?: "вЂ”"
             },
@@ -537,7 +537,7 @@ class DashboardView(context: Context) : View(context) {
             },
         )
         row += dp(42f)
-        text(canvas, "Mouse jitter movement through XInput controller frames", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
+        text(canvas, "Mouse jitter HID movements beside joystick XInput look", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
         row += dp(42f)

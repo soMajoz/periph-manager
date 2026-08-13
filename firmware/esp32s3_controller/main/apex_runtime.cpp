@@ -37,7 +37,6 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
-constexpr int64_t JITTER_GAMEPAD_FRAME_US = 4000;
 constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MIN = 256;
 constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MAX = 16384;
 constexpr uint16_t JITTER_GAMEPAD_DIRECTION_MS_MIN = 4;
@@ -108,9 +107,6 @@ struct ApexState {
     int16_t gamepad_jitter_pair_x = 0;
     int16_t gamepad_jitter_pair_y = 0;
     uint32_t gamepad_jitter_sequence = JITTER_GAMEPAD_SEQUENCE_SEED;
-    int16_t gamepad_mouse_jitter_x = 0;
-    int16_t gamepad_mouse_jitter_y = 0;
-    uint32_t gamepad_mouse_jitter_hold_us = 0;
     bool gamepad_output_pending = false;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
@@ -198,7 +194,7 @@ bool jitter_gate_active()
            state.keyboard_action != ACTION_ARMOR_TAB;
 }
 
-bool joystick_mouse_jitter_mode()
+bool joystick_hid_mouse_mode()
 {
     return state.joystick_output &&
            state.gamepad_jitter_mode == JITTER_GAMEPAD_MODE_HID_MOUSE;
@@ -217,25 +213,16 @@ void reset_jitter_schedule()
         state.gamepad_jitter_y = 0;
         state.gamepad_output_pending = true;
     }
-    if (state.gamepad_mouse_jitter_x != 0 ||
-        state.gamepad_mouse_jitter_y != 0 ||
-        state.gamepad_mouse_jitter_hold_us != 0U) {
-        // Clear only the generated stick velocity. Do not emit an opposite
-        // movement: Mouse jitter has no release compensation either.
-        state.gamepad_mouse_jitter_x = 0;
-        state.gamepad_mouse_jitter_y = 0;
-        state.gamepad_mouse_jitter_hold_us = 0U;
-        state.gamepad_output_pending = true;
-    }
 }
 
 void engage_jitter(int64_t now_us)
 {
     if (state.jitter_engaged) return;
     state.jitter_engaged = true;
-    // Mouse and Joystick HID modes share one movement sequence. Only the
-    // downstream route differs.
-    state.jitter_step = 0U;
+    // Joystick HID reuses the cyclic Mouse jitter pair, but not Mouse mode's
+    // one-time settling count: that unpaired count would permanently shift the
+    // generated center. Mouse mode itself remains byte-for-byte unchanged.
+    state.jitter_step = joystick_hid_mouse_mode() ? 1U : 0U;
     state.gamepad_jitter_phase = 0;
     state.gamepad_jitter_pair_x = 0;
     state.gamepad_jitter_pair_y = 0;
@@ -270,28 +257,21 @@ bool take_due_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
     if (state.jitter_step == 0) {
         *y = static_cast<int16_t>(1u + state.jitter_cadence_index % 3u);
         state.jitter_step = 1;
-        state.next_jitter_us = now_us +
-            (joystick_mouse_jitter_mode()
-                 ? JITTER_GAMEPAD_FRAME_US : JITTER_MIN_DELAY_US);
+        state.next_jitter_us = now_us + JITTER_MIN_DELAY_US;
     } else if (state.jitter_step == 1) {
         state.jitter_amplitude = static_cast<int16_t>(3u +
             state.jitter_cadence_index % 3u);
         *x = static_cast<int16_t>(-state.jitter_amplitude);
         *y = state.jitter_amplitude;
         state.jitter_step = 2;
-        state.next_jitter_us = now_us +
-            (joystick_mouse_jitter_mode()
-                 ? JITTER_GAMEPAD_FRAME_US : JITTER_MIN_DELAY_US);
+        state.next_jitter_us = now_us + JITTER_MIN_DELAY_US;
     } else {
         *x = state.jitter_amplitude;
         *y = static_cast<int16_t>(-state.jitter_amplitude);
         state.jitter_step = 1;
         ++state.jitter_cadence_index;
         state.next_jitter_us = now_us +
-            (joystick_mouse_jitter_mode()
-                 ? JITTER_GAMEPAD_FRAME_US
-                 : static_cast<int64_t>(
-                       1u + state.jitter_cadence_index % 4u) * 1000);
+            static_cast<int64_t>(1u + state.jitter_cadence_index % 4u) * 1000;
     }
     return true;
 }
@@ -1019,16 +999,16 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
         }
         return true;
     }
-    // Joystick jitter is translated into XInput right-stick velocity by
-    // gamepad_runtime. Mixing a separate HID mouse with active XInput changes
-    // Apex's input path and makes identical counts visibly much larger.
-    if (state.joystick_output) return false;
     if (!jitter_gate_active()) {
         state.jitter_scheduler_seen_generation = state.physical_mouse_generation;
         reset_jitter_schedule();
         return false;
     }
     engage_jitter(now_us);
+    if (joystick_hid_mouse_mode()) {
+        return take_due_jitter_delta(now_us, &output->x, &output->y);
+    }
+    if (state.joystick_output) return false;
     if (state.jitter_scheduler_seen_generation != state.physical_mouse_generation) {
         // The physical report path already had first chance to carry a due
         // delta. Skip this scheduler pass so a 1000 Hz mouse never receives a
@@ -1064,22 +1044,11 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
                 state.gamepad_jitter_y = next_y;
                 changed = true;
             }
-        } else {
-            if (state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0) {
-                state.gamepad_jitter_x = 0;
-                state.gamepad_jitter_y = 0;
-                changed = true;
-            }
-            int16_t delta_x = 0;
-            int16_t delta_y = 0;
-            if (take_due_jitter_delta(now_us, &delta_x, &delta_y)) {
-                state.gamepad_mouse_jitter_x = delta_x;
-                state.gamepad_mouse_jitter_y = delta_y;
-                const int64_t hold_us = state.next_jitter_us - now_us;
-                state.gamepad_mouse_jitter_hold_us = static_cast<uint32_t>(
-                    hold_us > 0 ? hold_us : JITTER_MIN_DELAY_US);
-                changed = true;
-            }
+        } else if (state.gamepad_jitter_x != 0 ||
+                   state.gamepad_jitter_y != 0) {
+            state.gamepad_jitter_x = 0;
+            state.gamepad_jitter_y = 0;
+            changed = true;
         }
     }
 
@@ -1089,14 +1058,11 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     }
     if (!changed) return false;
 
-    /* Both patterns remain generated right-stick layers. Mouse jitter carries
-     * relative counts so gamepad_runtime can calibrate them with the same
-     * sensitivity as physical mouse look. */
+    /* Radial mode keeps generated stick motion as its own layer. HID-mouse
+     * mode deliberately publishes a neutral stick layer and routes the proven
+     * paired Mouse-mode jitter as separate relative mouse reports. */
     output->right_x = state.gamepad_jitter_x;
     output->right_y = static_cast<int16_t>(-state.gamepad_jitter_y);
-    output->mouse_jitter_x = state.gamepad_mouse_jitter_x;
-    output->mouse_jitter_y = state.gamepad_mouse_jitter_y;
-    output->mouse_jitter_hold_us = state.gamepad_mouse_jitter_hold_us;
     output->target_bits = keyboard_gamepad_target_bits();
     output->pending = true;
     return true;

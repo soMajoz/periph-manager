@@ -37,15 +37,11 @@ enum ApexGamepadTargetBits : uint32_t {
 };
 
 struct ApexGamepadOutput {
-    // Optional legacy radial right-stick layer.
+    // Optional radial right-stick layer. HID-mouse jitter mode leaves this
+    // layer neutral, so physical relative mouse look remains fully controlled
+    // by gamepad_runtime while bounded relative HID transitions are emitted.
     int16_t right_x;
     int16_t right_y;
-    // Mouse-mode jitter delta and the time until its next delta. In Joystick
-    // mode gamepad_runtime converts this relative motion into an equivalent
-    // temporary right-stick velocity; it is never emitted as HID mouse input.
-    int16_t mouse_jitter_x;
-    int16_t mouse_jitter_y;
-    uint32_t mouse_jitter_hold_us;
     uint32_t target_bits;
     bool pending;
 };

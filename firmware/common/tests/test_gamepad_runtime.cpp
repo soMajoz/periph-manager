@@ -393,40 +393,6 @@ static void test_apex_jitter_uses_an_independent_generated_stick_layer(void) {
     complete(&runtime, output);
 }
 
-static void test_mouse_jitter_is_calibrated_as_xinput_without_hid_scale(void) {
-    gamepad_runtime_t runtime = {};
-    gamepad_runtime_tx_frame_t output;
-    pm_gamepad_state_t state;
-
-    gamepad_runtime_init(&runtime, true);
-    drain_joystick_transition(&runtime);
-
-    ApexGamepadOutput jitter = {};
-    jitter.mouse_jitter_x = -3;
-    jitter.mouse_jitter_y = 3;
-    jitter.mouse_jitter_hold_us = 4000U;
-    jitter.pending = true;
-    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-    output = take_output(&runtime);
-    state = decode_gamepad(output);
-    assert(state.right_x < -5000 && state.right_x > -5500);
-    assert(state.right_y < -5000 && state.right_y > -5500);
-    complete(&runtime, output);
-
-    /* Clearing jitter removes only its generated velocity. It does not send
-     * an opposite compensation or disturb the physical look base. */
-    runtime.physical_look_x = 1800;
-    runtime.physical_look_y = -900;
-    jitter = {};
-    jitter.pending = true;
-    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-    output = take_output(&runtime);
-    state = decode_gamepad(output);
-    assert(state.right_x == 1800);
-    assert(state.right_y == -900);
-    complete(&runtime, output);
-}
-
 static void test_generated_forward_does_not_bias_physical_air_strafe(void) {
     gamepad_runtime_t runtime = {};
     pm_hid_keyboard_report_t keyboard = {};
@@ -549,7 +515,6 @@ int main() {
     test_button_release_precedes_a_newer_repress();
     test_inventory_layer_keeps_xinput_and_maps_mouse_controls();
     test_apex_jitter_uses_an_independent_generated_stick_layer();
-    test_mouse_jitter_is_calibrated_as_xinput_without_hid_scale();
     test_generated_forward_does_not_bias_physical_air_strafe();
     test_translated_mouse_and_apex_jitter_are_composed_each_frame();
     test_jitter_stays_centered_near_physical_stick_boundary();

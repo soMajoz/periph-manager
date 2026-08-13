@@ -503,31 +503,6 @@ bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
     }
 
     pm_gamepad_mapping_apply(&runtime->mapping, &sources, &generated);
-    if (output->mouse_jitter_x != 0 || output->mouse_jitter_y != 0) {
-        int16_t jitter_x = 0;
-        int16_t jitter_y = 0;
-        if (!apex_look_delta_to_stick(
-                output->mouse_jitter_x, output->mouse_jitter_y,
-                output->mouse_jitter_hold_us,
-                runtime->mapping.sensitivity_q8_8,
-                &jitter_x, &jitter_y)) {
-            return false;
-        }
-        if ((runtime->mapping.flags & PM_GAMEPAD_TUNING_INVERT_X) != 0U) {
-            jitter_x = static_cast<int16_t>(-jitter_x);
-        }
-        if ((runtime->mapping.flags & PM_GAMEPAD_TUNING_INVERT_Y) != 0U) {
-            jitter_y = static_cast<int16_t>(-jitter_y);
-        }
-        int16_t composed_x = 0;
-        int16_t composed_y = 0;
-        pm_gamepad_radial_compose(
-            generated.right_x, generated.right_y,
-            jitter_x, jitter_y, runtime->mapping.radial_max,
-            &composed_x, &composed_y);
-        generated.right_x = composed_x;
-        generated.right_y = composed_y;
-    }
     pm_gamepad_radial_compose(
         generated.right_x, generated.right_y,
         output->right_x, output->right_y,
