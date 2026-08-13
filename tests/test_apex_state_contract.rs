@@ -18,10 +18,10 @@ fn apex_defaults_do_not_construct_a_rust_profile_or_tremor() {
     assert_eq!(settings.jitter_direction_ms, 20);
     assert_eq!(settings.jitter_radial_size_percent, 100);
     assert_eq!(settings.jitter_radial_inner_percent, 50);
-    assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::SteamMouse);
-    assert_eq!(settings.steam_mouse_amplitude, 10);
-    assert_eq!(settings.steam_mouse_pulse_ms, 1);
-    assert_eq!(settings.steam_rate_scale_percent, 100);
+    assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::HidMouse);
+    assert_eq!(settings.hid_mouse_amplitude, 4);
+    assert_eq!(settings.hid_mouse_dwell_ms, 1);
+    assert_eq!(settings.hid_mouse_rate_scale_percent, 100);
     assert_eq!(settings.x1_bind, "Mouse 4");
     assert_eq!(settings.x2_bind, "Mouse 5");
 }
@@ -85,9 +85,9 @@ fn neutral_apex_parameter_validation_rejects_invalid_controller_values() {
     assert_eq!(settings.jitter_radial_size_percent, 60);
     assert_eq!(settings.jitter_radial_inner_percent, 70);
     assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::RadialStick);
-    assert_eq!(settings.steam_mouse_amplitude, 9);
-    assert_eq!(settings.steam_mouse_pulse_ms, 3);
-    assert_eq!(settings.steam_rate_scale_percent, 150);
+    assert_eq!(settings.hid_mouse_amplitude, 9);
+    assert_eq!(settings.hid_mouse_dwell_ms, 3);
+    assert_eq!(settings.hid_mouse_rate_scale_percent, 150);
 }
 
 #[test]

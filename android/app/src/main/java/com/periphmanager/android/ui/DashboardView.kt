@@ -523,7 +523,7 @@ class DashboardView(context: Context) : View(context) {
             canvas,
             RectF(padding + cardWidth - dp(190f), row + dp(4f), padding + cardWidth - dp(12f), row + dp(34f)),
             when (jitterMode) {
-                "steam_mouse" -> "Steam mouse pattern"
+                "hid_mouse", "steam_mouse" -> "Mouse jitter (HID)"
                 "radial_stick" -> "Radial stick (legacy)"
                 else -> jitterMode ?: "вЂ”"
             },
@@ -532,16 +532,16 @@ class DashboardView(context: Context) : View(context) {
                     "c1.f27",
                     "Joystick jitter pattern",
                     it,
-                    listOf("steam_mouse", "radial_stick"),
+                    listOf("hid_mouse", "radial_stick"),
                 )
             },
         )
         row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Steam mouse amplitude (counts, 1-40)", "c1.f28", 1.0)
+        settingRow(canvas, padding, row, cardWidth, "HID jitter center amplitude (counts, 1-40)", "c1.f28", 1.0)
         row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Steam minimum position dwell (ms, 1-10)", "c1.f29", 1.0)
+        settingRow(canvas, padding, row, cardWidth, "HID jitter dwell multiplier (ms, 1-10)", "c1.f29", 1.0)
         row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Steam rate scale (%, 50-400)", "c1.f30", 5.0)
+        settingRow(canvas, padding, row, cardWidth, "HID timing scale (%, lower is faster, 50-400)", "c1.f30", 5.0)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
         row += dp(42f)

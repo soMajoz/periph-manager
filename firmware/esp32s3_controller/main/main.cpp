@@ -295,6 +295,7 @@ static std::atomic<uint32_t> keyboard_led_failure_count{0};
 static MouseReportDescriptor active_mouse_descriptor = {};
 static std::atomic<uint8_t> latest_physical_buttons{0};
 static std::atomic<uint8_t> current_physical_buttons{0};
+static std::atomic<bool> downstream_hid_mouse_neutral_requested{false};
 static pm_hid_keyboard_report_t last_physical_keyboard_inputs[MAX_KEYBOARD_INTERFACES] = {};
 static pm_hid_keyboard_report_t physical_keyboard_sources[MAX_KEYBOARD_INTERFACES] = {};
 static pm_hid_keyboard_report_t last_runtime_physical_keyboard = {};
@@ -938,12 +939,31 @@ static void send_mouse_packet(const MouseEvent &event)
     }
 }
 
+static uint8_t compose_apex_mouse_buttons(bool joystick_mode,
+                                          uint8_t physical_buttons,
+                                          uint8_t generated_buttons)
+{
+    // Physical LMB/RMB are represented by XInput triggers in Joystick mode.
+    // Mirroring them into HID jitter reports would leave Windows holding the
+    // last mouse-button state because physical releases remain on XInput.
+    return joystick_mode
+        ? generated_buttons
+        : static_cast<uint8_t>(physical_buttons | generated_buttons);
+}
+
+static void release_downstream_hid_mouse_buttons()
+{
+    (void)send_mouse_packet_unchecked({
+        MOUSE_EVENT_REPORT, 0, 0, 0, 0, 0,
+        MOUSE_FLAG_REPORT_PROTOCOL, esp_timer_get_time(), false});
+}
+
 static void send_apex_mouse_packet(const MouseEvent &event,
                                    bool joystick_mode)
 {
     if (joystick_mode) {
         // Physical mouse motion is intentionally consumed by the right-stick
-        // translator in Joystick mode. Steam-pattern motion is already a
+        // translator in Joystick mode. Generated jitter motion is already a
         // generated layer and must reach the permanent HID mouse interface
         // beside XInput instead of being discarded by the physical legacy
         // passthrough gate.
@@ -996,6 +1016,13 @@ static bool apply_gamepad_input_mode(bool joystick, void *)
     const bool pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
     portEXIT_CRITICAL(&gamepad_runtime_mux);
     if (applied) {
+        if (joystick) {
+            // The previous firmware may have left a HID button held while its
+            // physical release travelled through XInput. Entering Joystick
+            // mode always publishes an unconditional downstream neutral.
+            downstream_hid_mouse_neutral_requested.store(
+                true, std::memory_order_release);
+        }
         if (state_protocol_active_game() != nullptr &&
             state_protocol_active_game()[0] == 'A') {
             apex_runtime_set_joystick_output(
@@ -1835,10 +1862,20 @@ static void mouse_uart_task(void *)
     uint32_t last_heartbeat = esp_log_timestamp();
     bool apex_was_active = state_protocol_active_game() != nullptr &&
                            state_protocol_active_game()[0] == 'A';
+    if (gamepad_effective_joystick_mode()) {
+        // Cover boot directly into persisted Joystick mode as well as live
+        // mode switches handled by apply_gamepad_input_mode().
+        downstream_hid_mouse_neutral_requested.store(
+            true, std::memory_order_release);
+    }
     while (true) {
         // Keep one scheduler tick between report batches so the USB host and
         // idle task remain runnable even when reports are already queued.
         vTaskDelay(pdMS_TO_TICKS(1));
+        if (downstream_hid_mouse_neutral_requested.exchange(
+                false, std::memory_order_acq_rel)) {
+            release_downstream_hid_mouse_buttons();
+        }
         KeyboardEvent keyboard_event = {};
         while (xQueueReceive(keyboard_events, &keyboard_event, 0) == pdPASS) {
             record_report_age(keyboard_event.received_us);
@@ -1923,16 +1960,18 @@ static void mouse_uart_task(void *)
                     gamepad_runtime_on_apex_output(release);
                 }
             }
-            // Steam-pattern joystick mode tracks a bounded virtual mouse
-            // position. Context exit must publish its return to center too.
+            // Joystick HID jitter may have one outstanding paired delta.
+            // Context exit must publish its return to center too.
             ApexMouseOutput release = {};
             if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
                 const uint8_t physical_buttons =
                     current_physical_buttons.load(std::memory_order_relaxed);
+                const uint8_t release_buttons = compose_apex_mouse_buttons(
+                    joystick_mode, physical_buttons,
+                    release.generated_buttons);
                 send_apex_mouse_packet(
                     {MOUSE_EVENT_REPORT,
-                     static_cast<uint8_t>(physical_buttons |
-                                          release.generated_buttons),
+                     release_buttons,
                      release.x, release.y, 0, 0,
                      MOUSE_FLAG_REPORT_PROTOCOL, now_us, false},
                     joystick_mode);
@@ -1971,8 +2010,9 @@ static void mouse_uart_task(void *)
         if (apex_active && has_macro_event) {
             macro_x = apex_output.x;
             macro_y = apex_output.y;
-            output_buttons = static_cast<uint8_t>(
-                output_buttons | apex_output.generated_buttons);
+            output_buttons = compose_apex_mouse_buttons(
+                joystick_mode, output_buttons,
+                apex_output.generated_buttons);
         }
         if (has_macro_event) {
             const MouseEvent generated_event = {

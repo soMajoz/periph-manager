@@ -22,10 +22,10 @@ static const apex_parameter_definition_t DEFINITIONS[] = {
     {24u, "apex_jitter_direction_ms", "20"},
     {25u, "apex_jitter_radial_size_percent", "100"},
     {26u, "apex_jitter_radial_inner_percent", "50"},
-    {27u, "apex_gamepad_jitter_mode", "steam_mouse"},
-    {28u, "apex_steam_mouse_amplitude", "10"},
-    {29u, "apex_steam_mouse_pulse_ms", "1"},
-    {30u, "apex_steam_rate_scale_percent", "100"},
+    {27u, "apex_gamepad_jitter_mode", "hid_mouse"},
+    {28u, "apex_hid_mouse_amplitude", "4"},
+    {29u, "apex_hid_mouse_dwell_ms", "1"},
+    {30u, "apex_hid_mouse_rate_scale_percent", "100"},
 };
 
 size_t apex_parameter_count(void)

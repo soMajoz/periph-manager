@@ -1016,19 +1016,19 @@ impl PeriphDashboard {
             ui.label(RichText::new("Pattern").size(13.5).strong().color(TEXT));
             egui::ComboBox::from_id_source("apex_gamepad_jitter_mode")
                 .selected_text(match settings.gamepad_jitter_mode {
-                    ApexGamepadJitterMode::SteamMouse => "Steam mouse pattern",
+                    ApexGamepadJitterMode::HidMouse => "Mouse jitter (HID)",
                     ApexGamepadJitterMode::RadialStick => "Radial stick (legacy)",
                 })
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_value(
                             &mut settings.gamepad_jitter_mode,
-                            ApexGamepadJitterMode::SteamMouse,
-                            "Steam mouse pattern",
+                            ApexGamepadJitterMode::HidMouse,
+                            "Mouse jitter (HID)",
                         )
                         .changed()
                     {
-                        changed.push((27, "steam_mouse".to_string()));
+                        changed.push((27, "hid_mouse".to_string()));
                     }
                     if ui
                         .selectable_value(
@@ -1043,48 +1043,48 @@ impl PeriphDashboard {
                 });
         });
         ui.label(
-            RichText::new("STEAM MOUSE PATTERN · five asynchronous VDF rates")
+            RichText::new("HID MOUSE PATTERN · balanced Mouse-mode cadence")
                 .size(10.0)
                 .strong()
                 .color(MUTED),
         );
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Mouse amplitude (counts)").size(13.5).strong().color(TEXT));
+            ui.label(RichText::new("Center amplitude (counts)").size(13.5).strong().color(TEXT));
             if ui
                 .add(
-                    egui::DragValue::new(&mut settings.steam_mouse_amplitude)
+                    egui::DragValue::new(&mut settings.hid_mouse_amplitude)
                         .range(1..=40)
                         .speed(1),
                 )
                 .changed()
             {
-                changed.push((28, settings.steam_mouse_amplitude.to_string()));
+                changed.push((28, settings.hid_mouse_amplitude.to_string()));
             }
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Minimum position dwell (ms)").size(13.5).strong().color(TEXT));
+            ui.label(RichText::new("Dwell multiplier (ms)").size(13.5).strong().color(TEXT));
             if ui
                 .add(
-                    egui::DragValue::new(&mut settings.steam_mouse_pulse_ms)
+                    egui::DragValue::new(&mut settings.hid_mouse_dwell_ms)
                         .range(1..=10)
                         .speed(1),
                 )
                 .changed()
             {
-                changed.push((29, settings.steam_mouse_pulse_ms.to_string()));
+                changed.push((29, settings.hid_mouse_dwell_ms.to_string()));
             }
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Rate scale (%)").size(13.5).strong().color(TEXT));
+            ui.label(RichText::new("Timing scale % (lower = faster)").size(13.5).strong().color(TEXT));
             if ui
                 .add(
-                    egui::DragValue::new(&mut settings.steam_rate_scale_percent)
+                    egui::DragValue::new(&mut settings.hid_mouse_rate_scale_percent)
                         .range(50..=400)
                         .speed(5),
                 )
                 .changed()
             {
-                changed.push((30, settings.steam_rate_scale_percent.to_string()));
+                changed.push((30, settings.hid_mouse_rate_scale_percent.to_string()));
             }
         });
         ui.label(

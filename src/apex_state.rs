@@ -22,12 +22,13 @@ pub enum ApexUiMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ApexGamepadJitterMode {
     RadialStick,
-    SteamMouse,
+    #[serde(alias = "SteamMouse")]
+    HidMouse,
 }
 
 impl Default for ApexGamepadJitterMode {
     fn default() -> Self {
-        Self::SteamMouse
+        Self::HidMouse
     }
 }
 
@@ -63,9 +64,12 @@ pub struct ApexSettings {
     pub jitter_radial_size_percent: u32,
     pub jitter_radial_inner_percent: u32,
     pub gamepad_jitter_mode: ApexGamepadJitterMode,
-    pub steam_mouse_amplitude: u32,
-    pub steam_mouse_pulse_ms: u32,
-    pub steam_rate_scale_percent: u32,
+    #[serde(alias = "steam_mouse_amplitude")]
+    pub hid_mouse_amplitude: u32,
+    #[serde(alias = "steam_mouse_pulse_ms")]
+    pub hid_mouse_dwell_ms: u32,
+    #[serde(alias = "steam_rate_scale_percent")]
+    pub hid_mouse_rate_scale_percent: u32,
 }
 
 impl Default for ApexSettings {
@@ -94,9 +98,9 @@ impl Default for ApexSettings {
             jitter_radial_size_percent: 100,
             jitter_radial_inner_percent: 50,
             gamepad_jitter_mode: ApexGamepadJitterMode::default(),
-            steam_mouse_amplitude: 10,
-            steam_mouse_pulse_ms: 1,
-            steam_rate_scale_percent: 100,
+            hid_mouse_amplitude: 4,
+            hid_mouse_dwell_ms: 1,
+            hid_mouse_rate_scale_percent: 100,
         }
     }
 }
@@ -187,7 +191,7 @@ impl ApexSettings {
             27 => {
                 self.gamepad_jitter_mode = match value {
                     "radial_stick" | "0" => ApexGamepadJitterMode::RadialStick,
-                    "steam_mouse" | "1" => ApexGamepadJitterMode::SteamMouse,
+                    "hid_mouse" | "steam_mouse" | "1" => ApexGamepadJitterMode::HidMouse,
                     _ => return false,
                 };
             }
@@ -196,21 +200,21 @@ impl ApexSettings {
                 if !(1..=40).contains(&amplitude) {
                     return false;
                 }
-                self.steam_mouse_amplitude = amplitude;
+                self.hid_mouse_amplitude = amplitude;
             }
             29 => {
                 let Ok(pulse_ms) = value.parse::<u32>() else { return false };
                 if !(1..=10).contains(&pulse_ms) {
                     return false;
                 }
-                self.steam_mouse_pulse_ms = pulse_ms;
+                self.hid_mouse_dwell_ms = pulse_ms;
             }
             30 => {
                 let Ok(rate_scale) = value.parse::<u32>() else { return false };
                 if !(50..=400).contains(&rate_scale) {
                     return false;
                 }
-                self.steam_rate_scale_percent = rate_scale;
+                self.hid_mouse_rate_scale_percent = rate_scale;
             }
             _ => return false,
         }
@@ -223,9 +227,9 @@ impl ApexSettings {
         self.jitter_direction_ms = self.jitter_direction_ms.clamp(4, 80);
         self.jitter_radial_size_percent = self.jitter_radial_size_percent.clamp(5, 100);
         self.jitter_radial_inner_percent = self.jitter_radial_inner_percent.min(95);
-        self.steam_mouse_amplitude = self.steam_mouse_amplitude.clamp(1, 40);
-        self.steam_mouse_pulse_ms = self.steam_mouse_pulse_ms.clamp(1, 10);
-        self.steam_rate_scale_percent = self.steam_rate_scale_percent.clamp(50, 400);
+        self.hid_mouse_amplitude = self.hid_mouse_amplitude.clamp(1, 40);
+        self.hid_mouse_dwell_ms = self.hid_mouse_dwell_ms.clamp(1, 10);
+        self.hid_mouse_rate_scale_percent = self.hid_mouse_rate_scale_percent.clamp(50, 400);
         for bind in [
             &mut self.x1_bind,
             &mut self.x2_bind,

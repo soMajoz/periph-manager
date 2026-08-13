@@ -497,38 +497,36 @@ void test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone()
     physical_mouse(3, 0, 0, 0, 13002, -3, 3);
 }
 
-void test_steam_mouse_pattern_uses_vdf_rates_without_stick_overlay()
+void test_joystick_hid_mouse_pattern_matches_mouse_jitter_without_stick_overlay()
 {
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
-    assert(apex_runtime_apply_parameter(27, "steam_mouse"));
+    assert(apex_runtime_apply_parameter(27, "hid_mouse"));
     assert(apex_runtime_apply_parameter(28, "4"));
+    assert(apex_runtime_apply_parameter(29, "1"));
+    assert(apex_runtime_apply_parameter(30, "100"));
     physical_mouse_joystick(3, 0, 0, 0, 0);
 
-    // The five VDF channels name positions around the center. The relative
-    // bridge emits only target-minus-previous while the stick layer stays
-    // neutral, so input coalescing still lands on a bounded position.
+    // This is the proven Mouse-mode diagonal jitter cadence without its
+    // one-time settling move. Each outward delta is closed by its exact
+    // inverse while the generated stick layer remains neutral.
     expect_no_gamepad_output(0);
-    expect_mouse_report(0, 4, -4, 0);
+    expect_mouse_report(0, -3, 3, 0);
     expect_no_mouse_report(999);
-    expect_mouse_report(1000, -8, 0, 0);
-    expect_mouse_report(2000, 0, 8, 0);
-    expect_mouse_report(3000, 8, 0, 0);
-    expect_mouse_report(4000, -4, 0, 0);
-    expect_no_mouse_report(5000);
-
-    // The 10 and 11 ms streams then fire independently. Physical look remains
-    // outside this generated layer.
-    expect_mouse_report(10000, 4, -8, 0);
-    expect_mouse_report(11000, -8, 0, 0);
-    expect_no_gamepad_output(11000);
+    expect_mouse_report(1000, 3, -3, 0);
+    expect_no_mouse_report(2999);
+    expect_mouse_report(3000, -4, 4, 0);
+    expect_mouse_report(4000, 4, -4, 0);
+    expect_no_mouse_report(6999);
+    expect_mouse_report(7000, -5, 5, 0);
+    expect_no_gamepad_output(7000);
 }
 
-void test_steam_mouse_pattern_long_hold_stays_bounded_and_returns_to_center()
+void test_joystick_hid_mouse_pattern_long_hold_stays_bounded_and_returns_to_center()
 {
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
-    assert(apex_runtime_apply_parameter(27, "steam_mouse"));
+    assert(apex_runtime_apply_parameter(27, "hid_mouse"));
     assert(apex_runtime_apply_parameter(28, "7"));
     assert(apex_runtime_apply_parameter(29, "2"));
     assert(apex_runtime_apply_parameter(30, "100"));
@@ -542,15 +540,15 @@ void test_steam_mouse_pattern_long_hold_stays_bounded_and_returns_to_center()
         if (apex_runtime_take_scheduled_mouse_output(now_us, &output)) {
             total_x += output.x;
             total_y += output.y;
-            assert(total_x >= -7 && total_x <= 7);
-            assert(total_y >= -7 && total_y <= 7);
+            assert(total_x >= -8 && total_x <= 8);
+            assert(total_y >= -8 && total_y <= 8);
             ++reports;
         }
     }
     assert(reports > 100);
 
-    // Releasing ADS returns the current bounded virtual position to the exact
-    // center before any new pattern can start.
+    // Releasing ADS mid-pair returns the generated relative position to the
+    // exact center before any new pattern can start.
     physical_mouse_joystick(1, 0, 0, 0, 1000001);
     ApexMouseOutput neutral = {};
     if (apex_runtime_take_scheduled_mouse_output(1000001, &neutral)) {
@@ -563,10 +561,12 @@ void test_steam_mouse_pattern_long_hold_stays_bounded_and_returns_to_center()
     expect_no_gamepad_output(1010000);
 }
 
-void test_steam_mouse_pattern_parameter_validation()
+void test_joystick_hid_mouse_pattern_parameter_validation()
 {
     reset_runtime_for_test();
     assert(!apex_runtime_apply_parameter(27, "unknown"));
+    assert(apex_runtime_apply_parameter(27, "hid_mouse"));
+    // Preserve existing controller storage while migrating the UI label.
     assert(apex_runtime_apply_parameter(27, "steam_mouse"));
     assert(apex_runtime_apply_parameter(27, "radial_stick"));
     assert(!apex_runtime_apply_parameter(28, "0"));
@@ -664,9 +664,9 @@ int main()
     test_joystick_jitter_has_frame_dwell_and_gate_release();
     test_joystick_jitter_long_hold_never_accumulates_center_drift();
     test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone();
-    test_steam_mouse_pattern_uses_vdf_rates_without_stick_overlay();
-    test_steam_mouse_pattern_long_hold_stays_bounded_and_returns_to_center();
-    test_steam_mouse_pattern_parameter_validation();
+    test_joystick_hid_mouse_pattern_matches_mouse_jitter_without_stick_overlay();
+    test_joystick_hid_mouse_pattern_long_hold_stays_bounded_and_returns_to_center();
+    test_joystick_hid_mouse_pattern_parameter_validation();
     test_joystick_keyboard_edges_expose_mapped_target_bits();
     test_joystick_cancel_and_reset_publish_neutral_generated_layer();
     test_joystick_mode_does_not_start_mouse_only_armor_sequence();

@@ -52,7 +52,7 @@ fn capslock_physical_hid_edge_is_matched_inside_the_controller() {
 }
 
 #[test]
-fn joystick_apex_can_layer_the_vdf_mouse_pattern_without_replacing_physical_look() {
+fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
     let header = std::fs::read_to_string(
         "firmware/esp32s3_controller/main/apex_runtime.hpp",
     )
@@ -82,10 +82,10 @@ fn joystick_apex_can_layer_the_vdf_mouse_pattern_without_replacing_physical_look
     assert!(!gamepad.contains("output->mouse_x, output->mouse_y"));
     assert!(gamepad.contains("pm_gamepad_radial_compose"));
     assert!(main.contains("gamepad_runtime_set_apex_layer"));
-    assert!(apex.contains("JITTER_STEAM_BASE_INTERVAL_MS"));
-    assert!(apex.contains("10, 11, 12, 13, 34"));
-    assert!(apex.contains("take_due_steam_mouse_delta"));
-    assert!(apex.contains("queue_steam_neutral"));
+    assert!(apex.contains("take_due_joystick_hid_mouse_delta"));
+    assert!(apex.contains("queue_joystick_hid_mouse_neutral"));
+    assert!(!apex.contains("JITTER_STEAM_BASE_INTERVAL_MS"));
+    assert!(!apex.contains("take_due_steam_mouse_delta"));
 
     let scheduled = main
         .split("ApexMouseOutput apex_output = {};")
@@ -106,6 +106,18 @@ fn joystick_apex_can_layer_the_vdf_mouse_pattern_without_replacing_physical_look
     assert!(apex_mouse_sender.contains("send_mouse_packet_unchecked"));
     assert!(apex_mouse_sender.contains("send_mouse_packet(event)"));
     assert!(main.matches("send_apex_mouse_packet").count() >= 3);
+
+    let button_composer = main
+        .split("static uint8_t compose_apex_mouse_buttons")
+        .nth(1)
+        .and_then(|tail| tail.split("static void send_apex_mouse_packet").next())
+        .expect("Apex mouse button composition should be explicit");
+    assert!(button_composer.contains("joystick_mode"));
+    assert!(button_composer.contains("generated_buttons"));
+    assert!(button_composer.contains("physical_buttons | generated_buttons"));
+    assert!(scheduled.contains("compose_apex_mouse_buttons"));
+    assert!(main.matches("release_downstream_hid_mouse_buttons").count() >= 2);
+    assert!(main.contains("downstream_hid_mouse_neutral_requested.exchange"));
 }
 
 #[test]
