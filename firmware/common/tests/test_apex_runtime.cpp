@@ -502,23 +502,29 @@ void test_steam_mouse_pattern_uses_vdf_rates_without_stick_overlay()
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
     assert(apex_runtime_apply_parameter(27, "steam_mouse"));
+    assert(apex_runtime_apply_parameter(28, "4"));
     physical_mouse_joystick(3, 0, 0, 0, 0);
 
-    // All five VDF channels start together. Their four diagonal vectors
-    // cancel, leaving the fifth (0,+amplitude) compensation channel.
+    // The five VDF channels name positions around the center. The relative
+    // bridge emits only target-minus-previous while the stick layer stays
+    // neutral, so input coalescing still lands on a bounded position.
     expect_no_gamepad_output(0);
-    expect_mouse_report(0, 0, 4, 0);
+    expect_mouse_report(0, 4, -4, 0);
     expect_no_mouse_report(999);
-    expect_mouse_report(1000, 0, -4, 0);
+    expect_mouse_report(1000, -8, 0, 0);
+    expect_mouse_report(2000, 0, 8, 0);
+    expect_mouse_report(3000, 8, 0, 0);
+    expect_mouse_report(4000, -4, 0, 0);
+    expect_no_mouse_report(5000);
 
-    // The 10 ms stream then fires independently and is closed exactly one
-    // millisecond later. Physical look remains outside this generated layer.
-    expect_mouse_report(10000, 4, -4, 0);
-    expect_mouse_report(11000, -4, 4, 0);
+    // The 10 and 11 ms streams then fire independently. Physical look remains
+    // outside this generated layer.
+    expect_mouse_report(10000, 4, -8, 0);
+    expect_mouse_report(11000, -8, 0, 0);
     expect_no_gamepad_output(11000);
 }
 
-void test_steam_mouse_pattern_long_hold_and_mid_pulse_release_return_to_center()
+void test_steam_mouse_pattern_long_hold_stays_bounded_and_returns_to_center()
 {
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
@@ -536,13 +542,15 @@ void test_steam_mouse_pattern_long_hold_and_mid_pulse_release_return_to_center()
         if (apex_runtime_take_scheduled_mouse_output(now_us, &output)) {
             total_x += output.x;
             total_y += output.y;
+            assert(total_x >= -7 && total_x <= 7);
+            assert(total_y >= -7 && total_y <= 7);
             ++reports;
         }
     }
     assert(reports > 100);
 
-    // Releasing ADS while an outward pulse may be pending queues its inverse
-    // before any new pattern can start.
+    // Releasing ADS returns the current bounded virtual position to the exact
+    // center before any new pattern can start.
     physical_mouse_joystick(1, 0, 0, 0, 1000001);
     ApexMouseOutput neutral = {};
     if (apex_runtime_take_scheduled_mouse_output(1000001, &neutral)) {
@@ -657,7 +665,7 @@ int main()
     test_joystick_jitter_long_hold_never_accumulates_center_drift();
     test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone();
     test_steam_mouse_pattern_uses_vdf_rates_without_stick_overlay();
-    test_steam_mouse_pattern_long_hold_and_mid_pulse_release_return_to_center();
+    test_steam_mouse_pattern_long_hold_stays_bounded_and_returns_to_center();
     test_steam_mouse_pattern_parameter_validation();
     test_joystick_keyboard_edges_expose_mapped_target_bits();
     test_joystick_cancel_and_reset_publish_neutral_generated_layer();

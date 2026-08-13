@@ -94,7 +94,7 @@ impl Default for ApexSettings {
             jitter_radial_size_percent: 100,
             jitter_radial_inner_percent: 50,
             gamepad_jitter_mode: ApexGamepadJitterMode::default(),
-            steam_mouse_amplitude: 4,
+            steam_mouse_amplitude: 10,
             steam_mouse_pulse_ms: 1,
             steam_rate_scale_percent: 100,
         }

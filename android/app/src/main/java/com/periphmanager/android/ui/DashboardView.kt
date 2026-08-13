@@ -539,7 +539,7 @@ class DashboardView(context: Context) : View(context) {
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Steam mouse amplitude (counts, 1-40)", "c1.f28", 1.0)
         row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Steam pulse / exact return (ms, 1-10)", "c1.f29", 1.0)
+        settingRow(canvas, padding, row, cardWidth, "Steam minimum position dwell (ms, 1-10)", "c1.f29", 1.0)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Steam rate scale (%, 50-400)", "c1.f30", 5.0)
         row += dp(42f)

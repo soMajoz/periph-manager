@@ -23,7 +23,7 @@ static const apex_parameter_definition_t DEFINITIONS[] = {
     {25u, "apex_jitter_radial_size_percent", "100"},
     {26u, "apex_jitter_radial_inner_percent", "50"},
     {27u, "apex_gamepad_jitter_mode", "steam_mouse"},
-    {28u, "apex_steam_mouse_amplitude", "4"},
+    {28u, "apex_steam_mouse_amplitude", "10"},
     {29u, "apex_steam_mouse_pulse_ms", "1"},
     {30u, "apex_steam_rate_scale_percent", "100"},
 };

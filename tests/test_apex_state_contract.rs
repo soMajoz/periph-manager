@@ -19,7 +19,7 @@ fn apex_defaults_do_not_construct_a_rust_profile_or_tremor() {
     assert_eq!(settings.jitter_radial_size_percent, 100);
     assert_eq!(settings.jitter_radial_inner_percent, 50);
     assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::SteamMouse);
-    assert_eq!(settings.steam_mouse_amplitude, 4);
+    assert_eq!(settings.steam_mouse_amplitude, 10);
     assert_eq!(settings.steam_mouse_pulse_ms, 1);
     assert_eq!(settings.steam_rate_scale_percent, 100);
     assert_eq!(settings.x1_bind, "Mouse 4");

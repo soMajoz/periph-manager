@@ -1062,7 +1062,7 @@ impl PeriphDashboard {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Pulse / exact return (ms)").size(13.5).strong().color(TEXT));
+            ui.label(RichText::new("Minimum position dwell (ms)").size(13.5).strong().color(TEXT));
             if ui
                 .add(
                     egui::DragValue::new(&mut settings.steam_mouse_pulse_ms)

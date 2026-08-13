@@ -53,7 +53,7 @@ static void test_complete_effective_catalog(void)
     assert(strcmp(jitter_mode->storage_key, "apex_gamepad_jitter_mode") == 0);
     assert(strcmp(jitter_mode->default_value, "steam_mouse") == 0);
     assert(steam_amplitude != NULL);
-    assert(strcmp(steam_amplitude->default_value, "4") == 0);
+    assert(strcmp(steam_amplitude->default_value, "10") == 0);
     assert(steam_pulse != NULL);
     assert(strcmp(steam_pulse->default_value, "1") == 0);
     assert(steam_rate != NULL);

@@ -1907,8 +1907,8 @@ static void mouse_uart_task(void *)
                     gamepad_runtime_on_apex_output(release);
                 }
             }
-            // Steam-pattern joystick mode can have one outstanding relative
-            // mouse pulse. Context exit must publish its exact inverse too.
+            // Steam-pattern joystick mode tracks a bounded virtual mouse
+            // position. Context exit must publish its return to center too.
             ApexMouseOutput release = {};
             if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
                 const uint8_t physical_buttons =

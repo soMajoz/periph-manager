@@ -104,7 +104,7 @@ struct ApexState {
     uint8_t gamepad_jitter_radial_size_percent = 100;
     uint8_t gamepad_jitter_radial_inner_percent = 50;
     uint8_t gamepad_jitter_mode = JITTER_GAMEPAD_MODE_STEAM_MOUSE;
-    uint8_t steam_mouse_amplitude = 4;
+    uint8_t steam_mouse_amplitude = 10;
     uint8_t steam_mouse_pulse_ms = 1;
     uint16_t steam_rate_scale_percent = 100;
     uint8_t resolution = 0;
@@ -123,10 +123,9 @@ struct ApexState {
     uint32_t gamepad_jitter_sequence = JITTER_GAMEPAD_SEQUENCE_SEED;
     bool gamepad_output_pending = false;
     int64_t steam_next_fire_us[JITTER_STEAM_CHANNEL_COUNT] = {};
-    int16_t steam_outward_x = 0;
-    int16_t steam_outward_y = 0;
-    int64_t steam_return_due_us = 0;
-    bool steam_return_pending = false;
+    int16_t steam_position_x = 0;
+    int16_t steam_position_y = 0;
+    int64_t steam_next_position_us = 0;
     int16_t steam_neutral_x = 0;
     int16_t steam_neutral_y = 0;
     bool steam_neutral_pending = false;
@@ -231,23 +230,22 @@ bool steam_mouse_mode()
 
 void queue_steam_neutral()
 {
-    if (!state.steam_return_pending) return;
+    if (state.steam_position_x == 0 && state.steam_position_y == 0) return;
     state.steam_neutral_x = clamp_i16(
-        static_cast<int32_t>(state.steam_neutral_x) - state.steam_outward_x);
+        static_cast<int32_t>(state.steam_neutral_x) - state.steam_position_x);
     state.steam_neutral_y = clamp_i16(
-        static_cast<int32_t>(state.steam_neutral_y) - state.steam_outward_y);
+        static_cast<int32_t>(state.steam_neutral_y) - state.steam_position_y);
     state.steam_neutral_pending =
         state.steam_neutral_x != 0 || state.steam_neutral_y != 0;
-    state.steam_return_pending = false;
-    state.steam_outward_x = 0;
-    state.steam_outward_y = 0;
-    state.steam_return_due_us = 0;
+    state.steam_position_x = 0;
+    state.steam_position_y = 0;
+    state.steam_next_position_us = 0;
 }
 
 void reset_jitter_schedule()
 {
-    // A relative Steam pulse must always be closed by its exact inverse, even
-    // when ADS/fire is released or the input mode changes mid-pulse.
+    // The relative bridge tracks a bounded virtual Steam position. Always
+    // return that position to the exact center when the gate or mode changes.
     queue_steam_neutral();
     state.jitter_engaged = false;
     state.jitter_step = 0;
@@ -276,6 +274,7 @@ void engage_jitter(int64_t now_us)
          ++channel) {
         state.steam_next_fire_us[channel] = now_us;
     }
+    state.steam_next_position_us = now_us;
 }
 
 uint32_t keyboard_gamepad_target_bits()
@@ -443,43 +442,51 @@ void advance_steam_channel(size_t channel, int64_t now_us)
 bool take_due_steam_mouse_delta(int64_t now_us, int16_t *x, int16_t *y)
 {
     if (x == nullptr || y == nullptr || !state.jitter_engaged ||
-        !jitter_gate_active() || !steam_mouse_mode()) {
+        !jitter_gate_active() || !steam_mouse_mode() ||
+        now_us < state.steam_next_position_us) {
         return false;
     }
-    if (state.steam_return_pending) {
-        if (now_us < state.steam_return_due_us) return false;
-        *x = static_cast<int16_t>(-state.steam_outward_x);
-        *y = static_cast<int16_t>(-state.steam_outward_y);
-        state.steam_outward_x = 0;
-        state.steam_outward_y = 0;
-        state.steam_return_due_us = 0;
-        state.steam_return_pending = false;
+
+    // MOUSE_POSITION in the supplied VDF names bounded positions around the
+    // aim center, not additive motion. The bridge exposes a relative HID
+    // mouse, so emit target-minus-previous: Windows may coalesce reports, but
+    // their sum still lands on the latest bounded target instead of cancelling
+    // every command with an immediate inverse.
+    for (size_t attempt = 0; attempt < JITTER_STEAM_CHANNEL_COUNT; ++attempt) {
+        size_t selected = JITTER_STEAM_CHANNEL_COUNT;
+        int64_t earliest_us = INT64_MAX;
+        for (size_t channel = 0; channel < JITTER_STEAM_CHANNEL_COUNT;
+             ++channel) {
+            if (state.steam_next_fire_us[channel] <= now_us &&
+                state.steam_next_fire_us[channel] < earliest_us) {
+                selected = channel;
+                earliest_us = state.steam_next_fire_us[channel];
+            }
+        }
+        if (selected == JITTER_STEAM_CHANNEL_COUNT) return false;
+
+        const int16_t target_x = static_cast<int16_t>(
+            static_cast<int16_t>(JITTER_STEAM_X[selected]) *
+            state.steam_mouse_amplitude);
+        const int16_t target_y = static_cast<int16_t>(
+            static_cast<int16_t>(JITTER_STEAM_Y[selected]) *
+            state.steam_mouse_amplitude);
+        advance_steam_channel(selected, now_us);
+        const int16_t delta_x = static_cast<int16_t>(
+            target_x - state.steam_position_x);
+        const int16_t delta_y = static_cast<int16_t>(
+            target_y - state.steam_position_y);
+        state.steam_position_x = target_x;
+        state.steam_position_y = target_y;
+        if (delta_x == 0 && delta_y == 0) continue;
+
+        state.steam_next_position_us = now_us +
+            static_cast<int64_t>(state.steam_mouse_pulse_ms) * 1000;
+        *x = delta_x;
+        *y = delta_y;
         return true;
     }
-
-    int32_t combined_x = 0;
-    int32_t combined_y = 0;
-    bool due = false;
-    for (size_t channel = 0; channel < JITTER_STEAM_CHANNEL_COUNT;
-         ++channel) {
-        if (now_us < state.steam_next_fire_us[channel]) continue;
-        due = true;
-        combined_x += static_cast<int32_t>(JITTER_STEAM_X[channel]) *
-                      state.steam_mouse_amplitude;
-        combined_y += static_cast<int32_t>(JITTER_STEAM_Y[channel]) *
-                      state.steam_mouse_amplitude;
-        advance_steam_channel(channel, now_us);
-    }
-    if (!due || (combined_x == 0 && combined_y == 0)) return false;
-
-    state.steam_outward_x = clamp_i16(combined_x);
-    state.steam_outward_y = clamp_i16(combined_y);
-    state.steam_return_due_us = now_us +
-        static_cast<int64_t>(state.steam_mouse_pulse_ms) * 1000;
-    state.steam_return_pending = true;
-    *x = state.steam_outward_x;
-    *y = state.steam_outward_y;
-    return true;
+    return false;
 }
 
 uint8_t phase_for_action(KeyboardAction action)
@@ -753,11 +760,11 @@ void apex_runtime_reset()
         (keyboard_gamepad_target_bits() != 0U ||
          state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0);
     const bool steam_release_needed = runtime_initialized &&
-                                      state.steam_return_pending;
+        (state.steam_position_x != 0 || state.steam_position_y != 0);
     const int16_t steam_release_x = steam_release_needed
-        ? static_cast<int16_t>(-state.steam_outward_x) : 0;
+        ? static_cast<int16_t>(-state.steam_position_x) : 0;
     const int16_t steam_release_y = steam_release_needed
-        ? static_cast<int16_t>(-state.steam_outward_y) : 0;
+        ? static_cast<int16_t>(-state.steam_position_y) : 0;
     state = ApexState{};
     runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
