@@ -392,32 +392,66 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     physical_mouse_joystick(3, 4, -2, 0, 0);
     // Joystick mode emits a bounded generated-stick layer. It remains
     // independent from the physical mouse vector until RP2040 composition.
+    constexpr int16_t kAxis = 3072;
+    constexpr int16_t kDiagonal = 2172;
+    const int16_t expected[][2] = {
+        {-kAxis, 0}, {kAxis, 0},
+        {-kDiagonal, -kDiagonal}, {kDiagonal, kDiagonal},
+        {0, -kAxis}, {0, kAxis},
+        {kDiagonal, -kDiagonal}, {-kDiagonal, kDiagonal},
+        {kAxis, 0}, {-kAxis, 0},
+        {kDiagonal, kDiagonal}, {-kDiagonal, -kDiagonal},
+        {0, kAxis}, {0, -kAxis},
+        {-kDiagonal, kDiagonal}, {kDiagonal, -kDiagonal},
+    };
     int32_t integrated_x = 0;
     int32_t integrated_y = 0;
-    const int64_t times_us[] = {0, 2000, 4000, 6000};
-    const int16_t expected[] = {-3072, 3072, -3072, 3072};
-    for (size_t index = 0; index < 4; ++index) {
+    int32_t position_x = 0;
+    int32_t position_y = 0;
+    int32_t minimum_position_x = 0;
+    int32_t maximum_position_x = 0;
+    int32_t minimum_position_y = 0;
+    int32_t maximum_position_y = 0;
+    for (size_t index = 0; index < sizeof(expected) / sizeof(expected[0]);
+         ++index) {
+        const int64_t now_us = static_cast<int64_t>(index) * 2000;
         ApexGamepadOutput output = {};
-        assert(apex_runtime_take_gamepad_output(times_us[index], &output));
+        assert(apex_runtime_take_gamepad_output(now_us, &output));
         assert(output.pending);
-        assert(output.right_x == expected[index]);
-        assert(output.right_y == 0);
+        assert(output.right_x == expected[index][0]);
+        assert(output.right_y == expected[index][1]);
         integrated_x += output.right_x;
         integrated_y += output.right_y;
-        if (index + 1U < 4U) {
-            expect_no_gamepad_output(times_us[index] + 1999);
+        position_x += output.right_x;
+        position_y += output.right_y;
+        if (position_x < minimum_position_x) minimum_position_x = position_x;
+        if (position_x > maximum_position_x) maximum_position_x = position_x;
+        if (position_y < minimum_position_y) minimum_position_y = position_y;
+        if (position_y > maximum_position_y) maximum_position_y = position_y;
+        if ((index & 1U) != 0U) {
+            // Every outward velocity gets its exact inverse before changing
+            // angle, so the aim returns home at most every four milliseconds.
+            assert(position_x == 0);
+            assert(position_y == 0);
+        }
+        if (index + 1U < sizeof(expected) / sizeof(expected[0])) {
+            expect_no_gamepad_output(now_us + 1999);
         }
     }
     // A complete velocity cycle must integrate exactly back to its starting
     // aim point on both axes. No random amplitude or neutral gap may bias it.
     assert(integrated_x == 0);
     assert(integrated_y == 0);
+    assert(position_x == 0);
+    assert(position_y == 0);
+    assert(minimum_position_x == -maximum_position_x);
+    assert(minimum_position_y == -maximum_position_y);
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.
-    physical_mouse_joystick(1, 9, 7, 0, 6001);
-    expect_gamepad_output(6001, 0, 0, 0);
-    expect_no_gamepad_output(7000);
+    physical_mouse_joystick(1, 9, 7, 0, 30001);
+    expect_gamepad_output(30001, 0, 0, 0);
+    expect_no_gamepad_output(31000);
 }
 
 void test_joystick_keyboard_edges_expose_mapped_target_bits()

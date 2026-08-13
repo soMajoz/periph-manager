@@ -34,17 +34,24 @@ void compose_left_stick_physical_priority(
     int16_t *out_y)
 {
     /* Generated movement sequences supplement real input; they must never
-     * add the same direction twice. In particular physical W+A plus a
-     * generated W used to become a strongly forward-biased vector after the
-     * radial clamp. Select the physical value on every occupied axis and use
-     * generated movement only where the user is neutral. This also lets S
-     * cancel/override a generated W immediately. */
+     * add the same direction twice. Select the physical value on every
+     * occupied axis and use generated movement only where the user is
+     * neutral. Keyboard movement is intentionally square-gated: W+A/W+D
+     * must keep a full lateral component during an air strafe. The previous
+     * radial normalization reduced both axes to about 70.7 percent. Mouse
+     * menu movement has already been radially bounded by its translator. */
     const int16_t selected_x = physical->left_x != 0
         ? physical->left_x : generated->left_x;
     const int16_t selected_y = physical->left_y != 0
         ? physical->left_y : generated->left_y;
-    pm_gamepad_radial_compose(
-        selected_x, selected_y, 0, 0, radial_max, out_x, out_y);
+    const int32_t limit = static_cast<int32_t>(radial_max);
+    const auto clamp_axis = [limit](int16_t value) {
+        if (value > limit) return static_cast<int16_t>(limit);
+        if (value < -limit) return static_cast<int16_t>(-limit);
+        return value;
+    };
+    *out_x = clamp_axis(selected_x);
+    *out_y = clamp_axis(selected_y);
 }
 
 void compose_symmetric_right_stick_overlay(

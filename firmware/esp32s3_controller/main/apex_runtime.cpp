@@ -39,10 +39,26 @@ constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
 constexpr int64_t JITTER_GAMEPAD_DWELL_US = 2000;
 /* A relative mouse delta is an instantaneous displacement, but an XInput
- * stick value is angular velocity. Use a constant bipolar velocity with no
- * random amplitude and no idle gap: it keeps recoil smoothing engaged for
- * the full spray while its shorter dwell halves the visible excursion. */
+ * stick value is angular velocity. Walk eight evenly spaced directions and
+ * immediately apply the exact inverse of every direction. Each 4 ms pair
+ * therefore returns the camera to its starting point while the directions
+ * form an isotropic micro-rosette instead of a left/right oscillation. */
 constexpr int16_t JITTER_GAMEPAD_STICK_AMPLITUDE = 3072;
+constexpr int16_t JITTER_GAMEPAD_DIAGONAL_AMPLITUDE = 2172;
+constexpr int16_t JITTER_GAMEPAD_DIRECTIONS[][2] = {
+    {-JITTER_GAMEPAD_STICK_AMPLITUDE, 0},
+    {-JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
+      JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
+    {0, JITTER_GAMEPAD_STICK_AMPLITUDE},
+    {JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
+     JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
+    {JITTER_GAMEPAD_STICK_AMPLITUDE, 0},
+    {JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
+     -JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
+    {0, -JITTER_GAMEPAD_STICK_AMPLITUDE},
+    {-JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
+     -JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
+};
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -71,6 +87,7 @@ struct ApexState {
     uint8_t resolution = 0;
     bool jitter_engaged = false;
     uint8_t jitter_step = 0;
+    uint8_t gamepad_jitter_phase = 0;
     uint8_t jitter_cadence_index = 0;
     int16_t jitter_amplitude = 3;
     int64_t next_jitter_us = 0;
@@ -169,6 +186,7 @@ void reset_jitter_schedule()
 {
     state.jitter_engaged = false;
     state.jitter_step = 0;
+    state.gamepad_jitter_phase = 0;
     state.next_jitter_us = 0;
     if (state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0) {
         state.gamepad_jitter_x = 0;
@@ -230,15 +248,18 @@ bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
         !jitter_gate_active() || now_us < state.next_jitter_us) {
         return false;
     }
-    if (state.jitter_step == 1U) {
-        *x = -JITTER_GAMEPAD_STICK_AMPLITUDE;
-        *y = 0;
-        state.jitter_step = 2U;
-    } else {
-        *x = JITTER_GAMEPAD_STICK_AMPLITUDE;
-        *y = 0;
-        state.jitter_step = 1U;
-    }
+    constexpr uint8_t direction_count = static_cast<uint8_t>(
+        sizeof(JITTER_GAMEPAD_DIRECTIONS) /
+        sizeof(JITTER_GAMEPAD_DIRECTIONS[0]));
+    constexpr uint8_t phase_count = direction_count * 2U;
+    const uint8_t direction = state.gamepad_jitter_phase / 2U;
+    const int16_t sign = (state.gamepad_jitter_phase & 1U) == 0U ? 1 : -1;
+    *x = static_cast<int16_t>(
+        JITTER_GAMEPAD_DIRECTIONS[direction][0] * sign);
+    *y = static_cast<int16_t>(
+        JITTER_GAMEPAD_DIRECTIONS[direction][1] * sign);
+    state.gamepad_jitter_phase = static_cast<uint8_t>(
+        (state.gamepad_jitter_phase + 1U) % phase_count);
     state.next_jitter_us = now_us + JITTER_GAMEPAD_DWELL_US;
     return true;
 }
@@ -610,7 +631,8 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
             // Relative mouse mode starts with its tiny one-count settling
             // move. On a velocity-controlled stick that pulse would become a
             // visible one-way camera step, so begin with the balanced pair.
-            state.jitter_step = joystick_output ? 1 : 0;
+            state.jitter_step = 0;
+            state.gamepad_jitter_phase = 0;
             state.next_jitter_us = state.last_now_us;
         }
         if (!joystick_output) {
@@ -811,7 +833,7 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     } else {
         if (!state.jitter_engaged) {
             state.jitter_engaged = true;
-            state.jitter_step = 1;
+            state.gamepad_jitter_phase = 0;
             state.next_jitter_us = now_us;
         }
         int16_t next_x = 0;

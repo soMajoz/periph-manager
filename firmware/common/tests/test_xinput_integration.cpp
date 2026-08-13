@@ -273,6 +273,51 @@ void test_held_w_is_refreshed_before_rp_stale_timeout()
     assert(harness.last_report.left_y == 0);
 }
 
+void test_physical_launch_sequence_keeps_full_air_strafe_axes()
+{
+    TwoChipHarness harness = {};
+    pm_hid_keyboard_report_t keyboard = {};
+    ApexGamepadOutput generated = {};
+
+    init_harness(&harness, true);
+    drain_esp(&harness);
+
+    // Launch: hold sprint+forward and tap crouch+jump together.
+    keyboard.bytes[0] = 0x03U; // Left Ctrl + Left Shift.
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
+    keyboard.bytes[3] = PM_GAMEPAD_SOURCE_KEY_SPACE;
+    (void)gamepad_runtime_on_keyboard(&harness.esp, &keyboard, false);
+    drain_esp(&harness);
+    assert(harness.last_report.left_y == INT16_MAX);
+    assert((harness.last_report.buttons1 & PM_GAMEPAD_B1_LEFT_STICK) != 0U);
+    assert((harness.last_report.buttons2 & PM_GAMEPAD_B2_A) != 0U);
+    assert((harness.last_report.buttons2 & PM_GAMEPAD_B2_B) != 0U);
+
+    // Airborne: crouch+jump are released; W+A must retain the full lateral
+    // axis instead of being reduced by an unnecessary circular stick clamp.
+    memset(&keyboard, 0, sizeof(keyboard));
+    keyboard.bytes[0] = 0x02U; // Left Shift remains held.
+    keyboard.bytes[2] = PM_GAMEPAD_SOURCE_KEY_W;
+    keyboard.bytes[3] = PM_GAMEPAD_SOURCE_KEY_A;
+    (void)gamepad_runtime_on_keyboard(&harness.esp, &keyboard, false);
+    // The movement macro may still hold its generated W phase while the
+    // player starts steering. It must not weaken or overwrite physical A/D.
+    generated.pending = true;
+    generated.target_bits = APEX_GAMEPAD_TARGET_W;
+    (void)gamepad_runtime_set_apex_layer(&harness.esp, &generated);
+    drain_esp(&harness);
+    assert(harness.last_report.left_x == -INT16_MAX);
+    assert(harness.last_report.left_y == INT16_MAX);
+    assert((harness.last_report.buttons2 &
+            (PM_GAMEPAD_B2_A | PM_GAMEPAD_B2_B)) == 0U);
+
+    keyboard.bytes[3] = PM_GAMEPAD_SOURCE_KEY_D;
+    (void)gamepad_runtime_on_keyboard(&harness.esp, &keyboard, false);
+    drain_esp(&harness);
+    assert(harness.last_report.left_x == INT16_MAX);
+    assert(harness.last_report.left_y == INT16_MAX);
+}
+
 void test_one_hour_equivalent_deterministic_stress()
 {
     constexpr uint32_t kTicks = 3600000U;
@@ -417,6 +462,7 @@ int main()
     test_exact_cross_stack_sequence_and_recovery();
     test_corruption_reordering_wrap_resets_and_stale();
     test_held_w_is_refreshed_before_rp_stale_timeout();
+    test_physical_launch_sequence_keeps_full_air_strafe_axes();
     test_one_hour_equivalent_deterministic_stress();
     return 0;
 }
