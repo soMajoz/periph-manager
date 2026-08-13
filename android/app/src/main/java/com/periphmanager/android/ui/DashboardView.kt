@@ -537,11 +537,7 @@ class DashboardView(context: Context) : View(context) {
             },
         )
         row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "HID jitter center amplitude (counts, 1-40)", "c1.f28", 1.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "HID jitter dwell multiplier (ms, 1-10)", "c1.f29", 1.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "HID timing scale (%, lower is faster, 50-400)", "c1.f30", 5.0)
+        text(canvas, "HID uses exact Mouse jitter movement and timing", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
         row += dp(42f)

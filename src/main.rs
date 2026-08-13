@@ -1043,50 +1043,11 @@ impl PeriphDashboard {
                 });
         });
         ui.label(
-            RichText::new("HID MOUSE PATTERN · balanced Mouse-mode cadence")
+            RichText::new("HID MOUSE PATTERN · exact Mouse jitter movement and timing")
                 .size(10.0)
                 .strong()
                 .color(MUTED),
         );
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Center amplitude (counts)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.hid_mouse_amplitude)
-                        .range(1..=40)
-                        .speed(1),
-                )
-                .changed()
-            {
-                changed.push((28, settings.hid_mouse_amplitude.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Dwell multiplier (ms)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.hid_mouse_dwell_ms)
-                        .range(1..=10)
-                        .speed(1),
-                )
-                .changed()
-            {
-                changed.push((29, settings.hid_mouse_dwell_ms.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Timing scale % (lower = faster)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.hid_mouse_rate_scale_percent)
-                        .range(50..=400)
-                        .speed(5),
-                )
-                .changed()
-            {
-                changed.push((30, settings.hid_mouse_rate_scale_percent.to_string()));
-            }
-        });
         ui.label(
             RichText::new("RADIAL STICK · legacy comparison mode")
                 .size(10.0)

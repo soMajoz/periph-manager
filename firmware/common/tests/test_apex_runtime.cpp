@@ -502,34 +502,36 @@ void test_joystick_hid_mouse_pattern_matches_mouse_jitter_without_stick_overlay(
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
     assert(apex_runtime_apply_parameter(27, "hid_mouse"));
-    assert(apex_runtime_apply_parameter(28, "4"));
-    assert(apex_runtime_apply_parameter(29, "1"));
-    assert(apex_runtime_apply_parameter(30, "100"));
+    // Legacy HID tuning values must not alter the Mouse-mode movement. The
+    // Joystick HID route now emits the exact same deltas and timing.
+    assert(apex_runtime_apply_parameter(28, "40"));
+    assert(apex_runtime_apply_parameter(29, "10"));
+    assert(apex_runtime_apply_parameter(30, "400"));
     physical_mouse_joystick(3, 0, 0, 0, 0);
 
-    // This is the proven Mouse-mode diagonal jitter cadence without its
-    // one-time settling move. Each outward delta is closed by its exact
-    // inverse while the generated stick layer remains neutral.
+    // Byte-for-byte Mouse-mode sequence: the one-time settling move followed
+    // by the 3/4/5-count diagonal cadence with identical gaps.
     expect_no_gamepad_output(0);
-    expect_mouse_report(0, -3, 3, 0);
+    expect_mouse_report(0, 0, 1, 0);
     expect_no_mouse_report(999);
-    expect_mouse_report(1000, 3, -3, 0);
-    expect_no_mouse_report(2999);
-    expect_mouse_report(3000, -4, 4, 0);
-    expect_mouse_report(4000, 4, -4, 0);
-    expect_no_mouse_report(6999);
-    expect_mouse_report(7000, -5, 5, 0);
-    expect_no_gamepad_output(7000);
+    expect_mouse_report(1000, -3, 3, 0);
+    expect_mouse_report(2000, 3, -3, 0);
+    expect_no_mouse_report(3999);
+    expect_mouse_report(4000, -4, 4, 0);
+    expect_mouse_report(5000, 4, -4, 0);
+    expect_no_mouse_report(7999);
+    expect_mouse_report(8000, -5, 5, 0);
+    expect_no_gamepad_output(8000);
 }
 
-void test_joystick_hid_mouse_pattern_long_hold_stays_bounded_and_returns_to_center()
+void test_joystick_hid_mouse_pattern_does_not_add_release_compensation()
 {
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
     assert(apex_runtime_apply_parameter(27, "hid_mouse"));
-    assert(apex_runtime_apply_parameter(28, "7"));
-    assert(apex_runtime_apply_parameter(29, "2"));
-    assert(apex_runtime_apply_parameter(30, "100"));
+    assert(apex_runtime_apply_parameter(28, "40"));
+    assert(apex_runtime_apply_parameter(29, "10"));
+    assert(apex_runtime_apply_parameter(30, "400"));
     physical_mouse_joystick(3, 0, 0, 0, 0);
 
     int64_t total_x = 0;
@@ -540,23 +542,23 @@ void test_joystick_hid_mouse_pattern_long_hold_stays_bounded_and_returns_to_cent
         if (apex_runtime_take_scheduled_mouse_output(now_us, &output)) {
             total_x += output.x;
             total_y += output.y;
-            assert(total_x >= -8 && total_x <= 8);
-            assert(total_y >= -8 && total_y <= 8);
+            assert(total_x >= -5 && total_x <= 5);
+            assert(total_y >= -5 && total_y <= 6);
             ++reports;
         }
     }
     assert(reports > 100);
 
-    // Releasing ADS mid-pair returns the generated relative position to the
-    // exact center before any new pattern can start.
+    const int64_t held_x = total_x;
+    const int64_t held_y = total_y;
+    assert(held_x != 0 || held_y != 0);
+
+    // Mouse jitter emits no synthetic return-to-center packet on release, so
+    // the Joystick HID route must not add one either.
     physical_mouse_joystick(1, 0, 0, 0, 1000001);
-    ApexMouseOutput neutral = {};
-    if (apex_runtime_take_scheduled_mouse_output(1000001, &neutral)) {
-        total_x += neutral.x;
-        total_y += neutral.y;
-    }
-    assert(total_x == 0);
-    assert(total_y == 0);
+    expect_no_mouse_report(1000001);
+    assert(total_x == held_x);
+    assert(total_y == held_y);
     expect_no_mouse_report(1010000);
     expect_no_gamepad_output(1010000);
 }
@@ -665,7 +667,7 @@ int main()
     test_joystick_jitter_long_hold_never_accumulates_center_drift();
     test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone();
     test_joystick_hid_mouse_pattern_matches_mouse_jitter_without_stick_overlay();
-    test_joystick_hid_mouse_pattern_long_hold_stays_bounded_and_returns_to_center();
+    test_joystick_hid_mouse_pattern_does_not_add_release_compensation();
     test_joystick_hid_mouse_pattern_parameter_validation();
     test_joystick_keyboard_edges_expose_mapped_target_bits();
     test_joystick_cancel_and_reset_publish_neutral_generated_layer();

@@ -108,11 +108,6 @@ struct ApexState {
     int16_t gamepad_jitter_pair_y = 0;
     uint32_t gamepad_jitter_sequence = JITTER_GAMEPAD_SEQUENCE_SEED;
     bool gamepad_output_pending = false;
-    int16_t hid_mouse_balance_x = 0;
-    int16_t hid_mouse_balance_y = 0;
-    int16_t hid_mouse_neutral_x = 0;
-    int16_t hid_mouse_neutral_y = 0;
-    bool hid_mouse_neutral_pending = false;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
     uint8_t armor_step = 0;
@@ -199,42 +194,14 @@ bool jitter_gate_active()
            state.keyboard_action != ACTION_ARMOR_TAB;
 }
 
-int16_t clamp_i16(int32_t value)
-{
-    if (value > INT16_MAX) return INT16_MAX;
-    if (value < INT16_MIN) return INT16_MIN;
-    return static_cast<int16_t>(value);
-}
-
 bool joystick_hid_mouse_mode()
 {
     return state.joystick_output &&
            state.gamepad_jitter_mode == JITTER_GAMEPAD_MODE_HID_MOUSE;
 }
 
-void queue_joystick_hid_mouse_neutral()
-{
-    if (state.hid_mouse_balance_x == 0 && state.hid_mouse_balance_y == 0) {
-        return;
-    }
-    state.hid_mouse_neutral_x = clamp_i16(
-        static_cast<int32_t>(state.hid_mouse_neutral_x) -
-        state.hid_mouse_balance_x);
-    state.hid_mouse_neutral_y = clamp_i16(
-        static_cast<int32_t>(state.hid_mouse_neutral_y) -
-        state.hid_mouse_balance_y);
-    state.hid_mouse_neutral_pending =
-        state.hid_mouse_neutral_x != 0 || state.hid_mouse_neutral_y != 0;
-    state.hid_mouse_balance_x = 0;
-    state.hid_mouse_balance_y = 0;
-}
-
 void reset_jitter_schedule()
 {
-    // Joystick HID jitter reuses the proven Mouse-mode paired pattern. If the
-    // gate closes between the two halves, publish the outstanding inverse so
-    // the generated layer still returns to its exact starting point.
-    queue_joystick_hid_mouse_neutral();
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.gamepad_jitter_phase = 0;
@@ -252,9 +219,9 @@ void engage_jitter(int64_t now_us)
 {
     if (state.jitter_engaged) return;
     state.jitter_engaged = true;
-    // Mouse mode keeps its byte-for-byte existing one-time settling step.
-    // Joystick HID mode starts directly with the balanced diagonal pair.
-    state.jitter_step = joystick_hid_mouse_mode() ? 1U : 0U;
+    // Mouse and Joystick HID modes share one movement sequence. Only the
+    // downstream route differs.
+    state.jitter_step = 0U;
     state.gamepad_jitter_phase = 0;
     state.gamepad_jitter_pair_x = 0;
     state.gamepad_jitter_pair_y = 0;
@@ -305,52 +272,6 @@ bool take_due_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
         state.next_jitter_us = now_us +
             static_cast<int64_t>(1u + state.jitter_cadence_index % 4u) * 1000;
     }
-    return true;
-}
-
-int64_t joystick_hid_mouse_delay_us(uint8_t base_ms)
-{
-    const uint32_t scaled_ms =
-        (static_cast<uint32_t>(base_ms) * state.hid_mouse_dwell_ms *
-         state.hid_mouse_rate_scale_percent + 50U) / 100U;
-    return static_cast<int64_t>(scaled_ms == 0 ? 1U : scaled_ms) * 1000;
-}
-
-bool take_due_joystick_hid_mouse_delta(int64_t now_us,
-                                       int16_t *x, int16_t *y)
-{
-    if (x == nullptr || y == nullptr || !state.jitter_engaged ||
-        !jitter_gate_active() || !joystick_hid_mouse_mode() ||
-        now_us < state.next_jitter_us) {
-        return false;
-    }
-
-    if (state.jitter_step == 1U) {
-        const int32_t varied =
-            static_cast<int32_t>(state.hid_mouse_amplitude) - 1 +
-            static_cast<int32_t>(state.jitter_cadence_index % 3U);
-        state.jitter_amplitude = static_cast<int16_t>(
-            varied < JITTER_HID_MOUSE_AMPLITUDE_MIN
-                ? JITTER_HID_MOUSE_AMPLITUDE_MIN
-                : (varied > JITTER_HID_MOUSE_AMPLITUDE_MAX
-                       ? JITTER_HID_MOUSE_AMPLITUDE_MAX : varied));
-        *x = static_cast<int16_t>(-state.jitter_amplitude);
-        *y = state.jitter_amplitude;
-        state.jitter_step = 2U;
-        state.next_jitter_us = now_us + joystick_hid_mouse_delay_us(1U);
-    } else {
-        *x = state.jitter_amplitude;
-        *y = static_cast<int16_t>(-state.jitter_amplitude);
-        state.jitter_step = 1U;
-        ++state.jitter_cadence_index;
-        state.next_jitter_us = now_us + joystick_hid_mouse_delay_us(
-            static_cast<uint8_t>(1U + state.jitter_cadence_index % 4U));
-    }
-
-    state.hid_mouse_balance_x = clamp_i16(
-        static_cast<int32_t>(state.hid_mouse_balance_x) + *x);
-    state.hid_mouse_balance_y = clamp_i16(
-        static_cast<int32_t>(state.hid_mouse_balance_y) + *y);
     return true;
 }
 
@@ -720,12 +641,6 @@ void apex_runtime_reset()
     const bool gamepad_release_needed = runtime_initialized &&
         (keyboard_gamepad_target_bits() != 0U ||
          state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0);
-    const bool hid_mouse_release_needed = runtime_initialized &&
-        (state.hid_mouse_balance_x != 0 || state.hid_mouse_balance_y != 0);
-    const int16_t hid_mouse_release_x = hid_mouse_release_needed
-        ? static_cast<int16_t>(-state.hid_mouse_balance_x) : 0;
-    const int16_t hid_mouse_release_y = hid_mouse_release_needed
-        ? static_cast<int16_t>(-state.hid_mouse_balance_y) : 0;
     state = ApexState{};
     runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
@@ -739,11 +654,6 @@ void apex_runtime_reset()
     if (mouse_release_needed) {
         state.mouse_release_pending = true;
         state.mouse_release_due_us = 0;
-    }
-    if (hid_mouse_release_needed) {
-        state.hid_mouse_neutral_x = hid_mouse_release_x;
-        state.hid_mouse_neutral_y = hid_mouse_release_y;
-        state.hid_mouse_neutral_pending = true;
     }
     if (gamepad_release_needed) state.gamepad_output_pending = true;
     mark_changed();
@@ -1055,14 +965,6 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
     output->x = 0;
     output->y = 0;
     output->generated_buttons = state.generated_mouse_buttons;
-    if (state.hid_mouse_neutral_pending) {
-        output->x = state.hid_mouse_neutral_x;
-        output->y = state.hid_mouse_neutral_y;
-        state.hid_mouse_neutral_x = 0;
-        state.hid_mouse_neutral_y = 0;
-        state.hid_mouse_neutral_pending = false;
-        return true;
-    }
     if (state.mouse_release_pending && now_us >= state.mouse_release_due_us) {
         state.mouse_release_pending = false;
         output->generated_buttons = 0;
@@ -1103,8 +1005,7 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
     }
     engage_jitter(now_us);
     if (joystick_hid_mouse_mode()) {
-        return take_due_joystick_hid_mouse_delta(
-            now_us, &output->x, &output->y);
+        return take_due_jitter_delta(now_us, &output->x, &output->y);
     }
     if (state.joystick_output) return false;
     if (state.jitter_scheduler_seen_generation != state.physical_mouse_generation) {
