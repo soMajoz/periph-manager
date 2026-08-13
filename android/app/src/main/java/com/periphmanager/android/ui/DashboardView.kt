@@ -489,7 +489,7 @@ class DashboardView(context: Context) : View(context) {
         y += liveHeight + dp(10f)
 
         val compactRows = 16
-        val settingRows = 9
+        val settingRows = 12
         val actionsHeight = dp(72f + compactRows * 38f + settingRows * 42f)
         card(canvas, padding, y, cardWidth, actionsHeight)
         sectionTitle(canvas, "APEX ACTIONS", padding + dp(14f), y + dp(25f))
@@ -537,7 +537,13 @@ class DashboardView(context: Context) : View(context) {
             },
         )
         row += dp(42f)
-        text(canvas, "Mouse jitter HID movements beside joystick XInput look", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
+        text(canvas, "Controller-synced HID movements beside joystick XInput look", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "HID amplitude (counts, 1-40)", "c1.f28", 1.0)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Direction dwell (4 ms frames, 1-10)", "c1.f29", 1.0)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Timing scale (%, 50-400)", "c1.f30", 5.0)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
         row += dp(42f)

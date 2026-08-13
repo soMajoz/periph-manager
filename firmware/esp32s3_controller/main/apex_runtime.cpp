@@ -37,6 +37,7 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
+constexpr int64_t JITTER_GAMEPAD_HID_FRAME_US = 4000;
 constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MIN = 256;
 constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MAX = 16384;
 constexpr uint16_t JITTER_GAMEPAD_DIRECTION_MS_MIN = 4;
@@ -50,8 +51,8 @@ constexpr uint8_t JITTER_GAMEPAD_MODE_RADIAL_STICK = 0;
 constexpr uint8_t JITTER_GAMEPAD_MODE_HID_MOUSE = 1;
 constexpr uint8_t JITTER_HID_MOUSE_AMPLITUDE_MIN = 1;
 constexpr uint8_t JITTER_HID_MOUSE_AMPLITUDE_MAX = 40;
-constexpr uint8_t JITTER_HID_MOUSE_DWELL_MS_MIN = 1;
-constexpr uint8_t JITTER_HID_MOUSE_DWELL_MS_MAX = 10;
+constexpr uint8_t JITTER_HID_MOUSE_DWELL_FRAMES_MIN = 1;
+constexpr uint8_t JITTER_HID_MOUSE_DWELL_FRAMES_MAX = 10;
 constexpr uint16_t JITTER_HID_MOUSE_RATE_SCALE_PERCENT_MIN = 50;
 constexpr uint16_t JITTER_HID_MOUSE_RATE_SCALE_PERCENT_MAX = 400;
 /* XInput stick values are angular velocities. Each pseudo-random point in the
@@ -91,11 +92,13 @@ struct ApexState {
     uint8_t gamepad_jitter_radial_inner_percent = 50;
     uint8_t gamepad_jitter_mode = JITTER_GAMEPAD_MODE_HID_MOUSE;
     uint8_t hid_mouse_amplitude = 4;
-    uint8_t hid_mouse_dwell_ms = 1;
+    uint8_t hid_mouse_dwell_frames = 1;
     uint16_t hid_mouse_rate_scale_percent = 100;
     uint8_t resolution = 0;
     bool jitter_engaged = false;
     uint8_t jitter_step = 0;
+    uint8_t gamepad_hid_mouse_phase = 0;
+    bool gamepad_hid_mouse_neutral_pending = false;
     uint8_t gamepad_jitter_phase = 0;
     uint8_t jitter_cadence_index = 0;
     int16_t jitter_amplitude = 3;
@@ -202,8 +205,15 @@ bool joystick_hid_mouse_mode()
 
 void reset_jitter_schedule()
 {
+    if (state.jitter_engaged && joystick_hid_mouse_mode()) {
+        // If Apex turns mixed HID deltas into a held controller-look state,
+        // a zero report releases that state without applying an inverse delta
+        // over the player's simultaneous physical aim.
+        state.gamepad_hid_mouse_neutral_pending = true;
+    }
     state.jitter_engaged = false;
     state.jitter_step = 0;
+    state.gamepad_hid_mouse_phase = 0;
     state.gamepad_jitter_phase = 0;
     state.gamepad_jitter_pair_x = 0;
     state.gamepad_jitter_pair_y = 0;
@@ -219,10 +229,10 @@ void engage_jitter(int64_t now_us)
 {
     if (state.jitter_engaged) return;
     state.jitter_engaged = true;
-    // Joystick HID reuses the cyclic Mouse jitter pair, but not Mouse mode's
-    // one-time settling count: that unpaired count would permanently shift the
-    // generated center. Mouse mode itself remains byte-for-byte unchanged.
-    state.jitter_step = joystick_hid_mouse_mode() ? 1U : 0U;
+    // Mouse mode retains its established one-count settling move and cadence.
+    // Gamepad HID owns a separate controller-frame scheduler below.
+    state.jitter_step = 0U;
+    state.gamepad_hid_mouse_phase = 0U;
     state.gamepad_jitter_phase = 0;
     state.gamepad_jitter_pair_x = 0;
     state.gamepad_jitter_pair_y = 0;
@@ -273,6 +283,40 @@ bool take_due_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
         state.next_jitter_us = now_us +
             static_cast<int64_t>(1u + state.jitter_cadence_index % 4u) * 1000;
     }
+    return true;
+}
+
+int64_t gamepad_hid_mouse_direction_us()
+{
+    uint32_t frames =
+        (static_cast<uint32_t>(state.hid_mouse_dwell_frames) *
+         state.hid_mouse_rate_scale_percent + 99U) / 100U;
+    if (frames == 0U) frames = 1U;
+    return static_cast<int64_t>(frames) * JITTER_GAMEPAD_HID_FRAME_US;
+}
+
+bool take_due_gamepad_hid_mouse_delta(int64_t now_us,
+                                      int16_t *x, int16_t *y)
+{
+    if (x == nullptr || y == nullptr || !state.jitter_engaged ||
+        !jitter_gate_active() || !joystick_hid_mouse_mode() ||
+        now_us < state.next_jitter_us) {
+        return false;
+    }
+
+    const int16_t amplitude = state.hid_mouse_amplitude;
+    if (state.gamepad_hid_mouse_phase == 0U) {
+        *x = static_cast<int16_t>(-amplitude);
+        *y = amplitude;
+    } else {
+        *x = amplitude;
+        *y = static_cast<int16_t>(-amplitude);
+    }
+    state.gamepad_hid_mouse_phase ^= 1U;
+    // Both halves have exactly the same lifetime and there is no variable
+    // post-pair gap. This prevents 1000/250 Hz aliasing from holding one
+    // diagonal longer if Apex treats the mixed HID stream as stick state.
+    state.next_jitter_us = now_us + gamepad_hid_mouse_direction_us();
     return true;
 }
 
@@ -639,6 +683,8 @@ void apex_runtime_reset()
     const bool release_needed = runtime_initialized && !state.keys_released;
     const bool mouse_release_needed = runtime_initialized &&
                                       state.generated_mouse_buttons != 0;
+    const bool gamepad_hid_mouse_neutral_needed = runtime_initialized &&
+        state.jitter_engaged && joystick_hid_mouse_mode();
     const bool gamepad_release_needed = runtime_initialized &&
         (keyboard_gamepad_target_bits() != 0U ||
          state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0);
@@ -655,6 +701,9 @@ void apex_runtime_reset()
     if (mouse_release_needed) {
         state.mouse_release_pending = true;
         state.mouse_release_due_us = 0;
+    }
+    if (gamepad_hid_mouse_neutral_needed) {
+        state.gamepad_hid_mouse_neutral_pending = true;
     }
     if (gamepad_release_needed) state.gamepad_output_pending = true;
     mark_changed();
@@ -768,13 +817,14 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
         }
         case 29: {
             char *end = nullptr;
-            const long dwell_ms = strtol(value, &end, 10);
+            const long dwell_frames = strtol(value, &end, 10);
             if (end == value || *end != '\0' ||
-                dwell_ms < JITTER_HID_MOUSE_DWELL_MS_MIN ||
-                dwell_ms > JITTER_HID_MOUSE_DWELL_MS_MAX) {
+                dwell_frames < JITTER_HID_MOUSE_DWELL_FRAMES_MIN ||
+                dwell_frames > JITTER_HID_MOUSE_DWELL_FRAMES_MAX) {
                 return false;
             }
-            state.hid_mouse_dwell_ms = static_cast<uint8_t>(dwell_ms);
+            state.hid_mouse_dwell_frames =
+                static_cast<uint8_t>(dwell_frames);
             if (state.joystick_output) reset_jitter_schedule();
             break;
         }
@@ -806,9 +856,14 @@ void apex_runtime_set_joystick_output(bool enabled, int64_t now_us)
 {
     if (now_us >= 0) state.last_now_us = now_us;
     if (state.joystick_output == enabled) return;
+    const bool gamepad_hid_mouse_neutral_needed =
+        state.jitter_engaged && joystick_hid_mouse_mode();
     state.joystick_output = enabled;
     if (enabled) cancel_armor(state.last_now_us);
     reset_jitter_schedule();
+    if (gamepad_hid_mouse_neutral_needed) {
+        state.gamepad_hid_mouse_neutral_pending = true;
+    }
 }
 
 void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
@@ -971,6 +1026,10 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
         output->generated_buttons = 0;
         return true;
     }
+    if (state.gamepad_hid_mouse_neutral_pending) {
+        state.gamepad_hid_mouse_neutral_pending = false;
+        return true;
+    }
     if (state.armor_active) {
         if (now_us < state.next_armor_us) return false;
         const uint8_t step = state.armor_step;
@@ -1006,7 +1065,8 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
     }
     engage_jitter(now_us);
     if (joystick_hid_mouse_mode()) {
-        return take_due_jitter_delta(now_us, &output->x, &output->y);
+        return take_due_gamepad_hid_mouse_delta(
+            now_us, &output->x, &output->y);
     }
     if (state.joystick_output) return false;
     if (state.jitter_scheduler_seen_generation != state.physical_mouse_generation) {

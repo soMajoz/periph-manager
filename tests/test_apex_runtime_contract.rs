@@ -82,13 +82,20 @@ fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
     assert!(!gamepad.contains("output->mouse_x, output->mouse_y"));
     assert!(gamepad.contains("pm_gamepad_radial_compose"));
     assert!(main.contains("gamepad_runtime_set_apex_layer"));
-    assert!(!apex.contains("take_due_joystick_hid_mouse_delta"));
+    assert!(apex.contains("JITTER_GAMEPAD_HID_FRAME_US = 4000"));
+    assert!(apex.contains("take_due_gamepad_hid_mouse_delta"));
     let hid_route = apex
         .split("if (joystick_hid_mouse_mode())")
         .nth(1)
         .and_then(|tail| tail.split("if (state.joystick_output)").next())
         .expect("Joystick HID jitter route should exist");
-    assert!(hid_route.contains("take_due_jitter_delta"));
+    assert!(hid_route.contains("take_due_gamepad_hid_mouse_delta"));
+    assert!(apex.contains("state.hid_mouse_amplitude"));
+    assert!(apex.contains("state.hid_mouse_dwell_frames"));
+    assert!(apex.contains("state.hid_mouse_rate_scale_percent"));
+    assert!(apex.contains("state.gamepad_hid_mouse_neutral_pending"));
+    assert!(apex.contains("return take_due_jitter_delta(now_us"),
+            "Mouse mode must retain its independent proven jitter scheduler");
     assert!(!apex.contains("queue_joystick_hid_mouse_neutral"));
     assert!(!apex.contains("hid_mouse_balance_"));
     assert!(!apex.contains("JITTER_STEAM_BASE_INTERVAL_MS"));
