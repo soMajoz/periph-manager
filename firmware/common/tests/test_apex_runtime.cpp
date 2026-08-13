@@ -390,68 +390,85 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     assert(apex_runtime_apply_parameter(7, "1"));
 
     physical_mouse_joystick(3, 4, -2, 0, 0);
-    // Joystick mode emits a bounded generated-stick layer. It remains
-    // independent from the physical mouse vector until RP2040 composition.
-    constexpr int16_t kAxis = 3072;
-    constexpr int16_t kDiagonal = 2172;
+    // Joystick mode mirrors the proven Mouse-mode diagonal outward/return
+    // effect. Every phase is held for one complete 4 ms controller frame and
+    // every pair is an exact inverse with no neutral gap while LMB+RMB remain
+    // held. Pair order alternates so a fixed-rate game sampler cannot always
+    // favor the same first direction.
+    constexpr int16_t kThreeCounts = 3072;
+    constexpr int16_t kFourCounts = 4096;
+    constexpr int16_t kFiveCounts = 5120;
     const int16_t expected[][2] = {
-        {-kAxis, 0}, {kAxis, 0},
-        {-kDiagonal, -kDiagonal}, {kDiagonal, kDiagonal},
-        {0, -kAxis}, {0, kAxis},
-        {kDiagonal, -kDiagonal}, {-kDiagonal, kDiagonal},
-        {kAxis, 0}, {-kAxis, 0},
-        {kDiagonal, kDiagonal}, {-kDiagonal, -kDiagonal},
-        {0, kAxis}, {0, -kAxis},
-        {-kDiagonal, kDiagonal}, {kDiagonal, -kDiagonal},
+        {-kThreeCounts, -kThreeCounts},
+        {kThreeCounts, kThreeCounts},
+        {kFourCounts, kFourCounts},
+        {-kFourCounts, -kFourCounts},
+        {-kFiveCounts, -kFiveCounts},
+        {kFiveCounts, kFiveCounts},
+        {kThreeCounts, kThreeCounts},
+        {-kThreeCounts, -kThreeCounts},
+        {-kFourCounts, -kFourCounts},
+        {kFourCounts, kFourCounts},
+        {kFiveCounts, kFiveCounts},
+        {-kFiveCounts, -kFiveCounts},
     };
     int32_t integrated_x = 0;
     int32_t integrated_y = 0;
-    int32_t position_x = 0;
-    int32_t position_y = 0;
-    int32_t minimum_position_x = 0;
-    int32_t maximum_position_x = 0;
-    int32_t minimum_position_y = 0;
-    int32_t maximum_position_y = 0;
     for (size_t index = 0; index < sizeof(expected) / sizeof(expected[0]);
          ++index) {
-        const int64_t now_us = static_cast<int64_t>(index) * 2000;
+        const int64_t now_us = static_cast<int64_t>(index) * 4000;
         ApexGamepadOutput output = {};
         assert(apex_runtime_take_gamepad_output(now_us, &output));
         assert(output.pending);
         assert(output.right_x == expected[index][0]);
         assert(output.right_y == expected[index][1]);
+        assert(output.right_x != 0 && output.right_y != 0);
         integrated_x += output.right_x;
         integrated_y += output.right_y;
-        position_x += output.right_x;
-        position_y += output.right_y;
-        if (position_x < minimum_position_x) minimum_position_x = position_x;
-        if (position_x > maximum_position_x) maximum_position_x = position_x;
-        if (position_y < minimum_position_y) minimum_position_y = position_y;
-        if (position_y > maximum_position_y) maximum_position_y = position_y;
         if ((index & 1U) != 0U) {
-            // Every outward velocity gets its exact inverse before changing
-            // angle, so the aim returns home at most every four milliseconds.
-            assert(position_x == 0);
-            assert(position_y == 0);
+            assert(integrated_x == 0);
+            assert(integrated_y == 0);
         }
         if (index + 1U < sizeof(expected) / sizeof(expected[0])) {
-            expect_no_gamepad_output(now_us + 1999);
+            expect_no_gamepad_output(now_us + 3999);
         }
     }
-    // A complete velocity cycle must integrate exactly back to its starting
-    // aim point on both axes. No random amplitude or neutral gap may bias it.
-    assert(integrated_x == 0);
-    assert(integrated_y == 0);
-    assert(position_x == 0);
-    assert(position_y == 0);
-    assert(minimum_position_x == -maximum_position_x);
-    assert(minimum_position_y == -maximum_position_y);
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.
-    physical_mouse_joystick(1, 9, 7, 0, 30001);
-    expect_gamepad_output(30001, 0, 0, 0);
-    expect_no_gamepad_output(31000);
+    physical_mouse_joystick(1, 9, 7, 0, 44001);
+    expect_gamepad_output(44001, 0, 0, 0);
+    expect_no_gamepad_output(48000);
+}
+
+void test_joystick_jitter_long_hold_never_accumulates_center_drift()
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(7, "1"));
+    physical_mouse_joystick(3, 0, 0, 0, 0);
+
+    constexpr size_t kPairs = 1000;
+    for (size_t pair = 0; pair < kPairs; ++pair) {
+        const int64_t outward_us = static_cast<int64_t>(pair) * 8000;
+        ApexGamepadOutput outward = {};
+        ApexGamepadOutput returning = {};
+        assert(apex_runtime_take_gamepad_output(outward_us, &outward));
+        assert(outward.pending);
+        assert(outward.right_x != 0 && outward.right_x == outward.right_y);
+        expect_no_gamepad_output(outward_us + 3999);
+
+        assert(apex_runtime_take_gamepad_output(
+            outward_us + 4000, &returning));
+        assert(returning.pending);
+        assert(returning.right_x == -outward.right_x);
+        assert(returning.right_y == -outward.right_y);
+        expect_no_gamepad_output(outward_us + 7999);
+    }
+
+    physical_mouse_joystick(1, 0, 0, 0,
+                            static_cast<int64_t>(kPairs) * 8000);
+    expect_gamepad_output(static_cast<int64_t>(kPairs) * 8000,
+                          0, 0, 0);
 }
 
 void test_joystick_keyboard_edges_expose_mapped_target_bits()
@@ -536,6 +553,7 @@ int main()
     test_reset_releases_generated_mouse_button();
     test_disconnect_cancel_releases_generated_keyboard_state();
     test_joystick_jitter_has_frame_dwell_and_gate_release();
+    test_joystick_jitter_long_hold_never_accumulates_center_drift();
     test_joystick_keyboard_edges_expose_mapped_target_bits();
     test_joystick_cancel_and_reset_publish_neutral_generated_layer();
     test_joystick_mode_does_not_start_mouse_only_armor_sequence();

@@ -38,7 +38,7 @@ enum ApexGamepadTargetBits : uint32_t {
 
 struct ApexGamepadOutput {
     // Absolute generated right-stick jitter. Physical relative mouse look is
-    // transported independently and composed on the RP2040.
+    // translated independently and composed by gamepad_runtime before D5.
     int16_t right_x;
     int16_t right_y;
     uint32_t target_bits;

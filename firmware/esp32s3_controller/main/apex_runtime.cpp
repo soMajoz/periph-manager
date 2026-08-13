@@ -37,28 +37,14 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
-constexpr int64_t JITTER_GAMEPAD_DWELL_US = 2000;
+constexpr int64_t JITTER_GAMEPAD_DWELL_US = 4000;
 /* A relative mouse delta is an instantaneous displacement, but an XInput
- * stick value is angular velocity. Walk eight evenly spaced directions and
- * immediately apply the exact inverse of every direction. Each 4 ms pair
- * therefore returns the camera to its starting point while the directions
- * form an isotropic micro-rosette instead of a left/right oscillation. */
-constexpr int16_t JITTER_GAMEPAD_STICK_AMPLITUDE = 3072;
-constexpr int16_t JITTER_GAMEPAD_DIAGONAL_AMPLITUDE = 2172;
-constexpr int16_t JITTER_GAMEPAD_DIRECTIONS[][2] = {
-    {-JITTER_GAMEPAD_STICK_AMPLITUDE, 0},
-    {-JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
-      JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
-    {0, JITTER_GAMEPAD_STICK_AMPLITUDE},
-    {JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
-     JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
-    {JITTER_GAMEPAD_STICK_AMPLITUDE, 0},
-    {JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
-     -JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
-    {0, -JITTER_GAMEPAD_STICK_AMPLITUDE},
-    {-JITTER_GAMEPAD_DIAGONAL_AMPLITUDE,
-     -JITTER_GAMEPAD_DIAGONAL_AMPLITUDE},
-};
+ * stick value is angular velocity. Mirror the proven Mouse-mode 3/4/5-count
+ * diagonal outward/return pattern with a controller-sized unit. Hold every
+ * phase for one complete 4 ms controller frame, never insert a neutral gap
+ * while the gate is held, and alternate pair order to avoid favoring one
+ * direction when the game samples at a fixed cadence. */
+constexpr int16_t JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT = 1024;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -88,6 +74,7 @@ struct ApexState {
     bool jitter_engaged = false;
     uint8_t jitter_step = 0;
     uint8_t gamepad_jitter_phase = 0;
+    uint8_t gamepad_jitter_pair_index = 0;
     uint8_t jitter_cadence_index = 0;
     int16_t jitter_amplitude = 3;
     int64_t next_jitter_us = 0;
@@ -187,6 +174,7 @@ void reset_jitter_schedule()
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.gamepad_jitter_phase = 0;
+    state.gamepad_jitter_pair_index = 0;
     state.next_jitter_us = 0;
     if (state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0) {
         state.gamepad_jitter_x = 0;
@@ -248,18 +236,17 @@ bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
         !jitter_gate_active() || now_us < state.next_jitter_us) {
         return false;
     }
-    constexpr uint8_t direction_count = static_cast<uint8_t>(
-        sizeof(JITTER_GAMEPAD_DIRECTIONS) /
-        sizeof(JITTER_GAMEPAD_DIRECTIONS[0]));
-    constexpr uint8_t phase_count = direction_count * 2U;
-    const uint8_t direction = state.gamepad_jitter_phase / 2U;
-    const int16_t sign = (state.gamepad_jitter_phase & 1U) == 0U ? 1 : -1;
-    *x = static_cast<int16_t>(
-        JITTER_GAMEPAD_DIRECTIONS[direction][0] * sign);
-    *y = static_cast<int16_t>(
-        JITTER_GAMEPAD_DIRECTIONS[direction][1] * sign);
-    state.gamepad_jitter_phase = static_cast<uint8_t>(
-        (state.gamepad_jitter_phase + 1U) % phase_count);
+    const int16_t amplitude = static_cast<int16_t>(
+        (3U + state.gamepad_jitter_pair_index % 3U) *
+        JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT);
+    int16_t sign = (state.gamepad_jitter_pair_index & 1U) == 0U ? -1 : 1;
+    if (state.gamepad_jitter_phase != 0U) sign = static_cast<int16_t>(-sign);
+    *x = static_cast<int16_t>(sign * amplitude);
+    *y = static_cast<int16_t>(-*x);
+    state.gamepad_jitter_phase ^= 1U;
+    if (state.gamepad_jitter_phase == 0U) {
+        ++state.gamepad_jitter_pair_index;
+    }
     state.next_jitter_us = now_us + JITTER_GAMEPAD_DWELL_US;
     return true;
 }
@@ -633,6 +620,7 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
             // visible one-way camera step, so begin with the balanced pair.
             state.jitter_step = 0;
             state.gamepad_jitter_phase = 0;
+            state.gamepad_jitter_pair_index = 0;
             state.next_jitter_us = state.last_now_us;
         }
         if (!joystick_output) {
@@ -834,6 +822,7 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
         if (!state.jitter_engaged) {
             state.jitter_engaged = true;
             state.gamepad_jitter_phase = 0;
+            state.gamepad_jitter_pair_index = 0;
             state.next_jitter_us = now_us;
         }
         int16_t next_x = 0;

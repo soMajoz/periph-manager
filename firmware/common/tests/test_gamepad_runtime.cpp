@@ -466,38 +466,42 @@ static void test_translated_mouse_and_apex_jitter_are_composed_each_frame(void) 
 static void test_jitter_stays_centered_near_physical_stick_boundary(void) {
     gamepad_runtime_t runtime = {};
     gamepad_runtime_tx_frame_t output;
-    pm_gamepad_state_t positive;
-    pm_gamepad_state_t negative;
 
     gamepad_runtime_init(&runtime, true);
     drain_joystick_transition(&runtime);
     runtime.physical_look_x = 32000;
     runtime.physical_look_y = 0;
 
-    ApexGamepadOutput jitter = {};
-    jitter.right_x = 3072;
-    jitter.right_y = 3072;
-    jitter.pending = true;
-    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-    output = take_output(&runtime);
-    positive = decode_gamepad(output);
-    complete(&runtime, output);
+    const int16_t amplitudes[] = {3072, 4096, 5120};
+    for (const int16_t amplitude : amplitudes) {
+        pm_gamepad_state_t positive;
+        pm_gamepad_state_t negative;
+        ApexGamepadOutput jitter = {};
+        jitter.right_x = amplitude;
+        jitter.right_y = amplitude;
+        jitter.pending = true;
+        assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
+        output = take_output(&runtime);
+        positive = decode_gamepad(output);
+        complete(&runtime, output);
 
-    jitter.right_x = -3072;
-    jitter.right_y = -3072;
-    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-    output = take_output(&runtime);
-    negative = decode_gamepad(output);
-    complete(&runtime, output);
+        jitter.right_x = static_cast<int16_t>(-amplitude);
+        jitter.right_y = static_cast<int16_t>(-amplitude);
+        assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
+        output = take_output(&runtime);
+        negative = decode_gamepad(output);
+        complete(&runtime, output);
 
-    // Clipping only the outward half creates drift. Both fitted phases must
-    // remain centered around the user's physical look vector instead.
-    const int32_t center_x =
-        static_cast<int32_t>(positive.right_x) + negative.right_x;
-    const int32_t center_y =
-        static_cast<int32_t>(positive.right_y) + negative.right_y;
-    assert(center_x >= 63998 && center_x <= 64002);
-    assert(center_y >= -2 && center_y <= 2);
+        // Clipping only the outward half creates drift. Both fitted phases
+        // must remain centered around the user's physical look vector at
+        // every amplitude used by the continuous jitter cycle.
+        const int32_t center_x =
+            static_cast<int32_t>(positive.right_x) + negative.right_x;
+        const int32_t center_y =
+            static_cast<int32_t>(positive.right_y) + negative.right_y;
+        assert(center_x >= 63998 && center_x <= 64002);
+        assert(center_y >= -2 && center_y <= 2);
+    }
 }
 
 int main() {
