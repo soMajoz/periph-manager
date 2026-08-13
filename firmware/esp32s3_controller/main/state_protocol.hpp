@@ -42,6 +42,8 @@ struct HostBridgeStatus {
     uint8_t startup_recovery_phase;
     uint8_t startup_recovery_attempt_count;
     uint32_t startup_recovery_failure_count;
+    uint32_t runtime_root_recovery_count;
+    uint32_t root_port_power_off_count;
     uint8_t usb_preinit_line_state;
     bool dedicated_hid_tx_to_rp_ready;
     bool dedicated_hid_link_ready;

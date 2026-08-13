@@ -277,6 +277,11 @@ static std::atomic<uint8_t> usb_startup_recovery_phase{
     USB_STARTUP_RECOVERY_WAITING_FOR_TARGETS};
 static std::atomic<uint8_t> usb_startup_recovery_attempt_count{0};
 static std::atomic<uint32_t> usb_startup_recovery_failure_count{0};
+// A runtime recovery deliberately removes power from every downstream USB
+// peripheral. Keep separate counters so a simultaneous keyboard/mouse outage
+// can be distinguished from a board brownout on the next H snapshot.
+static std::atomic<uint32_t> runtime_root_recovery_count{0};
+static std::atomic<uint32_t> root_port_power_off_count{0};
 // Bit 0 = D- (GPIO19), bit 1 = D+ (GPIO20), bit 7 = GPIO sampling failure.
 // Captured immediately before the USB PHY takes ownership of the pins.
 static std::atomic<uint8_t> usb_preinit_line_state{0x80};
@@ -1901,17 +1906,18 @@ static void mouse_uart_task(void *)
                 if (apex_runtime_take_gamepad_output(now_us, &release)) {
                     gamepad_runtime_on_apex_output(release);
                 }
-            } else {
-                ApexMouseOutput release = {};
-                if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
-                    const uint8_t physical_buttons =
-                        current_physical_buttons.load(std::memory_order_relaxed);
-                    send_mouse_packet({MOUSE_EVENT_REPORT,
-                                       static_cast<uint8_t>(physical_buttons |
-                                                            release.generated_buttons),
-                                       release.x, release.y, 0, 0,
-                                       MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
-                }
+            }
+            // Steam-pattern joystick mode can have one outstanding relative
+            // mouse pulse. Context exit must publish its exact inverse too.
+            ApexMouseOutput release = {};
+            if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
+                const uint8_t physical_buttons =
+                    current_physical_buttons.load(std::memory_order_relaxed);
+                send_mouse_packet({MOUSE_EVENT_REPORT,
+                                   static_cast<uint8_t>(physical_buttons |
+                                                        release.generated_buttons),
+                                   release.x, release.y, 0, 0,
+                                   MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
             }
         }
         apex_was_active = apex_active;
@@ -1935,10 +1941,11 @@ static void mouse_uart_task(void *)
                                                      &gamepad_output)) {
                     gamepad_runtime_on_apex_output(gamepad_output);
                 }
-            } else {
-                has_macro_event = apex_runtime_take_scheduled_mouse_output(
-                    now_us, &apex_output);
             }
+            // Mouse mode keeps its existing scheduler. Joystick mode returns
+            // false for radial-stick jitter and emits only for Steam pattern.
+            has_macro_event = apex_runtime_take_scheduled_mouse_output(
+                now_us, &apex_output);
         } else {
             has_macro_event = profile_runtime_take_due(
                 now_us, &macro_x, &macro_y);
@@ -2652,6 +2659,9 @@ static void service_usb_startup_recovery()
     if (action != USB_STARTUP_RECOVERY_ACTION_NONE) {
         const bool enable = action == USB_STARTUP_RECOVERY_ACTION_POWER_ON;
         const esp_err_t result = usb_host_lib_set_root_port_power(enable);
+        if (!enable && result == ESP_OK) {
+            saturating_increment(root_port_power_off_count);
+        }
         usb_startup_recovery_action_result(
             &usb_startup_recovery, action, result == ESP_OK, now,
             static_cast<uint32_t>(pdMS_TO_TICKS(USB_STARTUP_ENUMERATION_TIMEOUT_MS)),
@@ -2666,6 +2676,7 @@ static void service_runtime_root_recovery_request()
                                                     std::memory_order_acq_rel)) {
         return;
     }
+    saturating_increment(runtime_root_recovery_count);
     // NimBLE is deliberately removed before the USB root port is recycled;
     // endpoint/control-pipe recovery therefore gets all internal memory and
     // cannot be delayed by radio work.
@@ -3235,6 +3246,10 @@ HostBridgeStatus host_bridge_status()
             usb_startup_recovery_attempt_count.load(std::memory_order_relaxed),
         .startup_recovery_failure_count =
             usb_startup_recovery_failure_count.load(std::memory_order_relaxed),
+        .runtime_root_recovery_count =
+            runtime_root_recovery_count.load(std::memory_order_relaxed),
+        .root_port_power_off_count =
+            root_port_power_off_count.load(std::memory_order_relaxed),
         .usb_preinit_line_state =
             usb_preinit_line_state.load(std::memory_order_acquire),
         .dedicated_hid_tx_to_rp_ready =

@@ -33,7 +33,7 @@ use eframe::egui::{
 };
 use parking_lot::Mutex;
 
-use apex_state::{ApexResolution, ApexSettings};
+use apex_state::{ApexGamepadJitterMode, ApexResolution, ApexSettings};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
 use context_selection::{Completion, SelectionCoordinator, SelectionTicket};
@@ -1010,6 +1010,87 @@ impl PeriphDashboard {
         ui.label(
             RichText::new("Applied only in JOYSTICK input mode")
                 .size(10.5)
+                .color(MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Pattern").size(13.5).strong().color(TEXT));
+            egui::ComboBox::from_id_source("apex_gamepad_jitter_mode")
+                .selected_text(match settings.gamepad_jitter_mode {
+                    ApexGamepadJitterMode::SteamMouse => "Steam mouse pattern",
+                    ApexGamepadJitterMode::RadialStick => "Radial stick (legacy)",
+                })
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(
+                            &mut settings.gamepad_jitter_mode,
+                            ApexGamepadJitterMode::SteamMouse,
+                            "Steam mouse pattern",
+                        )
+                        .changed()
+                    {
+                        changed.push((27, "steam_mouse".to_string()));
+                    }
+                    if ui
+                        .selectable_value(
+                            &mut settings.gamepad_jitter_mode,
+                            ApexGamepadJitterMode::RadialStick,
+                            "Radial stick (legacy)",
+                        )
+                        .changed()
+                    {
+                        changed.push((27, "radial_stick".to_string()));
+                    }
+                });
+        });
+        ui.label(
+            RichText::new("STEAM MOUSE PATTERN · five asynchronous VDF rates")
+                .size(10.0)
+                .strong()
+                .color(MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Mouse amplitude (counts)").size(13.5).strong().color(TEXT));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.steam_mouse_amplitude)
+                        .range(1..=40)
+                        .speed(1),
+                )
+                .changed()
+            {
+                changed.push((28, settings.steam_mouse_amplitude.to_string()));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Pulse / exact return (ms)").size(13.5).strong().color(TEXT));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.steam_mouse_pulse_ms)
+                        .range(1..=10)
+                        .speed(1),
+                )
+                .changed()
+            {
+                changed.push((29, settings.steam_mouse_pulse_ms.to_string()));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Rate scale (%)").size(13.5).strong().color(TEXT));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.steam_rate_scale_percent)
+                        .range(50..=400)
+                        .speed(5),
+                )
+                .changed()
+            {
+                changed.push((30, settings.steam_rate_scale_percent.to_string()));
+            }
+        });
+        ui.label(
+            RichText::new("RADIAL STICK · legacy comparison mode")
+                .size(10.0)
+                .strong()
                 .color(MUTED),
         );
         ui.horizontal(|ui| {

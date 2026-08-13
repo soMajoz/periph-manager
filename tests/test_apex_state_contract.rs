@@ -1,4 +1,4 @@
-use periph_manager::apex_state::{ApexResolution, ApexSettings};
+use periph_manager::apex_state::{ApexGamepadJitterMode, ApexResolution, ApexSettings};
 use periph_manager::device_state::DeviceArchiveV2;
 use periph_manager::game_context::ProtocolContext;
 
@@ -18,6 +18,10 @@ fn apex_defaults_do_not_construct_a_rust_profile_or_tremor() {
     assert_eq!(settings.jitter_direction_ms, 20);
     assert_eq!(settings.jitter_radial_size_percent, 100);
     assert_eq!(settings.jitter_radial_inner_percent, 50);
+    assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::SteamMouse);
+    assert_eq!(settings.steam_mouse_amplitude, 4);
+    assert_eq!(settings.steam_mouse_pulse_ms, 1);
+    assert_eq!(settings.steam_rate_scale_percent, 100);
     assert_eq!(settings.x1_bind, "Mouse 4");
     assert_eq!(settings.x2_bind, "Mouse 5");
 }
@@ -64,14 +68,26 @@ fn neutral_apex_parameter_validation_rejects_invalid_controller_values() {
     assert!(!settings.apply_neutral_parameter("c1.f24", "81"));
     assert!(!settings.apply_neutral_parameter("c1.f25", "4"));
     assert!(!settings.apply_neutral_parameter("c1.f26", "96"));
+    assert!(!settings.apply_neutral_parameter("c1.f27", "unknown"));
+    assert!(!settings.apply_neutral_parameter("c1.f28", "0"));
+    assert!(!settings.apply_neutral_parameter("c1.f29", "11"));
+    assert!(!settings.apply_neutral_parameter("c1.f30", "401"));
     assert!(settings.apply_neutral_parameter("c1.f23", "4096"));
     assert!(settings.apply_neutral_parameter("c1.f24", "12"));
     assert!(settings.apply_neutral_parameter("c1.f25", "60"));
     assert!(settings.apply_neutral_parameter("c1.f26", "70"));
+    assert!(settings.apply_neutral_parameter("c1.f27", "radial_stick"));
+    assert!(settings.apply_neutral_parameter("c1.f28", "9"));
+    assert!(settings.apply_neutral_parameter("c1.f29", "3"));
+    assert!(settings.apply_neutral_parameter("c1.f30", "150"));
     assert_eq!(settings.jitter_stick_amplitude, 4_096);
     assert_eq!(settings.jitter_direction_ms, 12);
     assert_eq!(settings.jitter_radial_size_percent, 60);
     assert_eq!(settings.jitter_radial_inner_percent, 70);
+    assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::RadialStick);
+    assert_eq!(settings.steam_mouse_amplitude, 9);
+    assert_eq!(settings.steam_mouse_pulse_ms, 3);
+    assert_eq!(settings.steam_rate_scale_percent, 150);
 }
 
 #[test]

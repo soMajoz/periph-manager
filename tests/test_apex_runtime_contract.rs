@@ -52,7 +52,7 @@ fn capslock_physical_hid_edge_is_matched_inside_the_controller() {
 }
 
 #[test]
-fn joystick_apex_uses_one_generated_xinput_layer_without_mouse_fallback() {
+fn joystick_apex_can_layer_the_vdf_mouse_pattern_without_replacing_physical_look() {
     let header = std::fs::read_to_string(
         "firmware/esp32s3_controller/main/apex_runtime.hpp",
     )
@@ -82,6 +82,10 @@ fn joystick_apex_uses_one_generated_xinput_layer_without_mouse_fallback() {
     assert!(!gamepad.contains("output->mouse_x, output->mouse_y"));
     assert!(gamepad.contains("pm_gamepad_radial_compose"));
     assert!(main.contains("gamepad_runtime_set_apex_layer"));
+    assert!(apex.contains("JITTER_STEAM_BASE_INTERVAL_MS"));
+    assert!(apex.contains("10, 11, 12, 13, 34"));
+    assert!(apex.contains("take_due_steam_mouse_delta"));
+    assert!(apex.contains("queue_steam_neutral"));
 
     let scheduled = main
         .split("ApexMouseOutput apex_output = {};")
@@ -92,4 +96,23 @@ fn joystick_apex_uses_one_generated_xinput_layer_without_mouse_fallback() {
     assert!(scheduled.contains("apex_runtime_take_gamepad_output"));
     assert!(scheduled.contains("apex_runtime_take_scheduled_mouse_output"));
     assert!(scheduled.contains("send_mouse_packet"));
+}
+
+#[test]
+fn usb_host_status_distinguishes_runtime_root_power_cycles_from_board_resets() {
+    let main = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/main.cpp",
+    )
+    .expect("controller main should be readable");
+    let protocol = std::fs::read_to_string(
+        "firmware/esp32s3_controller/main/state_protocol.cpp",
+    )
+    .expect("state protocol should be readable");
+
+    assert!(main.contains("runtime_root_recovery_count"));
+    assert!(main.contains("root_port_power_off_count"));
+    assert!(main.contains("usb_host_lib_set_root_port_power(enable)"));
+    assert!(protocol.contains("runtime_root_recovery=%"));
+    assert!(protocol.contains("root_power_off=%"));
+    assert!(protocol.contains("reset_reason=%"));
 }

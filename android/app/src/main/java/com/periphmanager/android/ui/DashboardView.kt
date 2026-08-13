@@ -489,7 +489,7 @@ class DashboardView(context: Context) : View(context) {
         y += liveHeight + dp(10f)
 
         val compactRows = 16
-        val settingRows = 5
+        val settingRows = 9
         val actionsHeight = dp(72f + compactRows * 38f + settingRows * 42f)
         card(canvas, padding, y, cardWidth, actionsHeight)
         sectionTitle(canvas, "APEX ACTIONS", padding + dp(14f), y + dp(25f))
@@ -517,6 +517,32 @@ class DashboardView(context: Context) : View(context) {
             activeCheckboxRow(canvas, padding, row, label, key)
             row += dp(38f)
         }
+        val jitterMode = snapshot.params["c1.f27"]
+        text(canvas, "Joystick jitter pattern", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
+        button(
+            canvas,
+            RectF(padding + cardWidth - dp(190f), row + dp(4f), padding + cardWidth - dp(12f), row + dp(34f)),
+            when (jitterMode) {
+                "steam_mouse" -> "Steam mouse pattern"
+                "radial_stick" -> "Radial stick (legacy)"
+                else -> jitterMode ?: "вЂ”"
+            },
+            jitterMode?.let {
+                Action.ChooseParam(
+                    "c1.f27",
+                    "Joystick jitter pattern",
+                    it,
+                    listOf("steam_mouse", "radial_stick"),
+                )
+            },
+        )
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Steam mouse amplitude (counts, 1-40)", "c1.f28", 1.0)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Steam pulse / exact return (ms, 1-10)", "c1.f29", 1.0)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Steam rate scale (%, 50-400)", "c1.f30", 5.0)
+        row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Jitter direction duration (ms, 4-80)", "c1.f24", 1.0)
@@ -724,7 +750,8 @@ class DashboardView(context: Context) : View(context) {
         if (key == "sensitivity" || key == "ads_sensitivity" || key == "fov" ||
             key == "humanizer_strength" || key == "hipfire_mult" ||
             key == "stp_crouch" || key == "stp_stand" || key == "c1.f21" ||
-            key == "c1.f23" || key == "c1.f24" || key == "c1.f25" || key == "c1.f26"
+            key == "c1.f23" || key == "c1.f24" || key == "c1.f25" || key == "c1.f26" ||
+            key == "c1.f28" || key == "c1.f29" || key == "c1.f30"
         ) {
             val controllerValue = snapshot.params[key]
             val displayValue = controllerValue?.let { displayParam(key) } ?: "—"

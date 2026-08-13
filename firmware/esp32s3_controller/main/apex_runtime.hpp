@@ -37,8 +37,9 @@ enum ApexGamepadTargetBits : uint32_t {
 };
 
 struct ApexGamepadOutput {
-    // Absolute generated right-stick jitter. Physical relative mouse look is
-    // translated independently and composed by gamepad_runtime before D5.
+    // Optional radial right-stick layer. Steam mouse-pattern mode leaves this
+    // layer neutral, so physical relative mouse look remains fully controlled
+    // by gamepad_runtime while separate relative HID pulses are emitted.
     int16_t right_x;
     int16_t right_y;
     uint32_t target_bits;

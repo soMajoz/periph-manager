@@ -2211,7 +2211,8 @@ void send_host_status()
                    " mouse_reports=%" PRIu32 " mouse_q_drop=%" PRIu32
                    " keyboard_q_drop=%" PRIu32 " mouse_q_high=%" PRIu32 " keyboard_q_high=%" PRIu32
                    " unsupported_reports=%" PRIu32 " unsupported_ifaces=%" PRIu32 " max_age_us=%" PRIu32
-                   " boot_recovery=%u boot_retries=%u boot_recovery_fail=%" PRIu32 " usb_preinit=%u"
+                   " boot_recovery=%u boot_retries=%u boot_recovery_fail=%" PRIu32
+                   " runtime_root_recovery=%" PRIu32 " root_power_off=%" PRIu32 " usb_preinit=%u"
                    " hid_tx_ready=%u hid_link_ready=%u hid_probe_attempts=%" PRIu32
                    " kbd_led=%u kbd_led_out=%u kbd_led_rx=%" PRIu32 " kbd_led_ok=%" PRIu32 " kbd_led_fail=%" PRIu32
                    " heap_int=%" PRIu32 " heap_int_largest=%" PRIu32
@@ -2243,6 +2244,8 @@ void send_host_status()
                    status.unsupported_report_count, status.unsupported_interface_count,
                    status.maximum_report_age_us, status.startup_recovery_phase,
                    status.startup_recovery_attempt_count, status.startup_recovery_failure_count,
+                   status.runtime_root_recovery_count,
+                   status.root_port_power_off_count,
                    status.usb_preinit_line_state,
                    status.dedicated_hid_tx_to_rp_ready ? 1u : 0u,
                    status.dedicated_hid_link_ready ? 1u : 0u,

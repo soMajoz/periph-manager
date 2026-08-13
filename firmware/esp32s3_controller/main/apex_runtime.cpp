@@ -46,6 +46,28 @@ constexpr uint8_t JITTER_GAMEPAD_RADIAL_SIZE_PERCENT_MAX = 100;
 constexpr uint8_t JITTER_GAMEPAD_RADIAL_INNER_PERCENT_MAX = 95;
 constexpr int16_t JITTER_GAMEPAD_SAMPLE_RADIUS = 127;
 constexpr uint32_t JITTER_GAMEPAD_SEQUENCE_SEED = 0x6D2B79F5u;
+constexpr uint8_t JITTER_GAMEPAD_MODE_RADIAL_STICK = 0;
+constexpr uint8_t JITTER_GAMEPAD_MODE_STEAM_MOUSE = 1;
+constexpr uint8_t JITTER_STEAM_MOUSE_AMPLITUDE_MIN = 1;
+constexpr uint8_t JITTER_STEAM_MOUSE_AMPLITUDE_MAX = 40;
+constexpr uint8_t JITTER_STEAM_MOUSE_PULSE_MS_MIN = 1;
+constexpr uint8_t JITTER_STEAM_MOUSE_PULSE_MS_MAX = 10;
+constexpr uint16_t JITTER_STEAM_RATE_SCALE_PERCENT_MIN = 50;
+constexpr uint16_t JITTER_STEAM_RATE_SCALE_PERCENT_MAX = 400;
+constexpr size_t JITTER_STEAM_CHANNEL_COUNT = 5;
+constexpr int8_t JITTER_STEAM_X[JITTER_STEAM_CHANNEL_COUNT] = {
+    1, -1, -1, 1, 0,
+};
+constexpr int8_t JITTER_STEAM_Y[JITTER_STEAM_CHANNEL_COUNT] = {
+    -1, -1, 1, 1, 1,
+};
+// These are the five deliberately different Hold-to-Repeat rates from the
+// supplied Steam controllerconfig.vdf. Treat them as relative millisecond
+// periods; the UI exposes a common scale because Steam's internal rate unit is
+// not a relative-HID time unit.
+constexpr uint16_t JITTER_STEAM_BASE_INTERVAL_MS[JITTER_STEAM_CHANNEL_COUNT] = {
+    10, 11, 12, 13, 34,
+};
 /* XInput stick values are angular velocities. Each pseudo-random point in the
  * configured circle therefore remains active for one direction dwell and is
  * followed by its exact inverse for the same dwell. The camera returns to the
@@ -81,6 +103,10 @@ struct ApexState {
     uint16_t gamepad_jitter_direction_ms = 20;
     uint8_t gamepad_jitter_radial_size_percent = 100;
     uint8_t gamepad_jitter_radial_inner_percent = 50;
+    uint8_t gamepad_jitter_mode = JITTER_GAMEPAD_MODE_STEAM_MOUSE;
+    uint8_t steam_mouse_amplitude = 4;
+    uint8_t steam_mouse_pulse_ms = 1;
+    uint16_t steam_rate_scale_percent = 100;
     uint8_t resolution = 0;
     bool jitter_engaged = false;
     uint8_t jitter_step = 0;
@@ -96,6 +122,14 @@ struct ApexState {
     int16_t gamepad_jitter_pair_y = 0;
     uint32_t gamepad_jitter_sequence = JITTER_GAMEPAD_SEQUENCE_SEED;
     bool gamepad_output_pending = false;
+    int64_t steam_next_fire_us[JITTER_STEAM_CHANNEL_COUNT] = {};
+    int16_t steam_outward_x = 0;
+    int16_t steam_outward_y = 0;
+    int64_t steam_return_due_us = 0;
+    bool steam_return_pending = false;
+    int16_t steam_neutral_x = 0;
+    int16_t steam_neutral_y = 0;
+    bool steam_neutral_pending = false;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
     uint8_t armor_step = 0;
@@ -182,18 +216,65 @@ bool jitter_gate_active()
            state.keyboard_action != ACTION_ARMOR_TAB;
 }
 
+int16_t clamp_i16(int32_t value)
+{
+    if (value > INT16_MAX) return INT16_MAX;
+    if (value < INT16_MIN) return INT16_MIN;
+    return static_cast<int16_t>(value);
+}
+
+bool steam_mouse_mode()
+{
+    return state.joystick_output &&
+           state.gamepad_jitter_mode == JITTER_GAMEPAD_MODE_STEAM_MOUSE;
+}
+
+void queue_steam_neutral()
+{
+    if (!state.steam_return_pending) return;
+    state.steam_neutral_x = clamp_i16(
+        static_cast<int32_t>(state.steam_neutral_x) - state.steam_outward_x);
+    state.steam_neutral_y = clamp_i16(
+        static_cast<int32_t>(state.steam_neutral_y) - state.steam_outward_y);
+    state.steam_neutral_pending =
+        state.steam_neutral_x != 0 || state.steam_neutral_y != 0;
+    state.steam_return_pending = false;
+    state.steam_outward_x = 0;
+    state.steam_outward_y = 0;
+    state.steam_return_due_us = 0;
+}
+
 void reset_jitter_schedule()
 {
+    // A relative Steam pulse must always be closed by its exact inverse, even
+    // when ADS/fire is released or the input mode changes mid-pulse.
+    queue_steam_neutral();
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.gamepad_jitter_phase = 0;
     state.gamepad_jitter_pair_x = 0;
     state.gamepad_jitter_pair_y = 0;
     state.next_jitter_us = 0;
+    memset(state.steam_next_fire_us, 0, sizeof(state.steam_next_fire_us));
     if (state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0) {
         state.gamepad_jitter_x = 0;
         state.gamepad_jitter_y = 0;
         state.gamepad_output_pending = true;
+    }
+}
+
+void engage_jitter(int64_t now_us)
+{
+    if (state.jitter_engaged) return;
+    state.jitter_engaged = true;
+    state.jitter_step = 0;
+    state.gamepad_jitter_phase = 0;
+    state.gamepad_jitter_pair_x = 0;
+    state.gamepad_jitter_pair_y = 0;
+    state.next_jitter_us = now_us;
+    for (size_t channel = 0; channel < JITTER_STEAM_CHANNEL_COUNT;
+         ++channel) {
+        state.steam_next_fire_us[channel] = now_us;
     }
 }
 
@@ -337,6 +418,67 @@ bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
     state.gamepad_jitter_phase ^= 1U;
     state.next_jitter_us = now_us +
         static_cast<int64_t>(state.gamepad_jitter_direction_ms) * 1000;
+    return true;
+}
+
+int64_t steam_interval_us(size_t channel)
+{
+    const uint32_t scaled_ms =
+        (static_cast<uint32_t>(JITTER_STEAM_BASE_INTERVAL_MS[channel]) *
+         state.steam_rate_scale_percent + 50U) / 100U;
+    return static_cast<int64_t>(scaled_ms == 0 ? 1U : scaled_ms) * 1000;
+}
+
+void advance_steam_channel(size_t channel, int64_t now_us)
+{
+    const int64_t interval_us = steam_interval_us(channel);
+    int64_t next_us = state.steam_next_fire_us[channel] + interval_us;
+    if (next_us <= now_us) {
+        const int64_t missed = (now_us - next_us) / interval_us + 1;
+        next_us += missed * interval_us;
+    }
+    state.steam_next_fire_us[channel] = next_us;
+}
+
+bool take_due_steam_mouse_delta(int64_t now_us, int16_t *x, int16_t *y)
+{
+    if (x == nullptr || y == nullptr || !state.jitter_engaged ||
+        !jitter_gate_active() || !steam_mouse_mode()) {
+        return false;
+    }
+    if (state.steam_return_pending) {
+        if (now_us < state.steam_return_due_us) return false;
+        *x = static_cast<int16_t>(-state.steam_outward_x);
+        *y = static_cast<int16_t>(-state.steam_outward_y);
+        state.steam_outward_x = 0;
+        state.steam_outward_y = 0;
+        state.steam_return_due_us = 0;
+        state.steam_return_pending = false;
+        return true;
+    }
+
+    int32_t combined_x = 0;
+    int32_t combined_y = 0;
+    bool due = false;
+    for (size_t channel = 0; channel < JITTER_STEAM_CHANNEL_COUNT;
+         ++channel) {
+        if (now_us < state.steam_next_fire_us[channel]) continue;
+        due = true;
+        combined_x += static_cast<int32_t>(JITTER_STEAM_X[channel]) *
+                      state.steam_mouse_amplitude;
+        combined_y += static_cast<int32_t>(JITTER_STEAM_Y[channel]) *
+                      state.steam_mouse_amplitude;
+        advance_steam_channel(channel, now_us);
+    }
+    if (!due || (combined_x == 0 && combined_y == 0)) return false;
+
+    state.steam_outward_x = clamp_i16(combined_x);
+    state.steam_outward_y = clamp_i16(combined_y);
+    state.steam_return_due_us = now_us +
+        static_cast<int64_t>(state.steam_mouse_pulse_ms) * 1000;
+    state.steam_return_pending = true;
+    *x = state.steam_outward_x;
+    *y = state.steam_outward_y;
     return true;
 }
 
@@ -610,6 +752,12 @@ void apex_runtime_reset()
     const bool gamepad_release_needed = runtime_initialized &&
         (keyboard_gamepad_target_bits() != 0U ||
          state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0);
+    const bool steam_release_needed = runtime_initialized &&
+                                      state.steam_return_pending;
+    const int16_t steam_release_x = steam_release_needed
+        ? static_cast<int16_t>(-state.steam_outward_x) : 0;
+    const int16_t steam_release_y = steam_release_needed
+        ? static_cast<int16_t>(-state.steam_outward_y) : 0;
     state = ApexState{};
     runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
@@ -623,6 +771,11 @@ void apex_runtime_reset()
     if (mouse_release_needed) {
         state.mouse_release_pending = true;
         state.mouse_release_due_us = 0;
+    }
+    if (steam_release_needed) {
+        state.steam_neutral_x = steam_release_x;
+        state.steam_neutral_y = steam_release_y;
+        state.steam_neutral_pending = true;
     }
     if (gamepad_release_needed) state.gamepad_output_pending = true;
     mark_changed();
@@ -710,6 +863,54 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
             if (state.joystick_output) reset_jitter_schedule();
             break;
         }
+        case 27:
+            if (strcmp(value, "radial_stick") == 0 || strcmp(value, "0") == 0) {
+                state.gamepad_jitter_mode = JITTER_GAMEPAD_MODE_RADIAL_STICK;
+            } else if (strcmp(value, "steam_mouse") == 0 ||
+                       strcmp(value, "1") == 0) {
+                state.gamepad_jitter_mode = JITTER_GAMEPAD_MODE_STEAM_MOUSE;
+            } else {
+                return false;
+            }
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        case 28: {
+            char *end = nullptr;
+            const long amplitude = strtol(value, &end, 10);
+            if (end == value || *end != '\0' ||
+                amplitude < JITTER_STEAM_MOUSE_AMPLITUDE_MIN ||
+                amplitude > JITTER_STEAM_MOUSE_AMPLITUDE_MAX) {
+                return false;
+            }
+            state.steam_mouse_amplitude = static_cast<uint8_t>(amplitude);
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        }
+        case 29: {
+            char *end = nullptr;
+            const long pulse_ms = strtol(value, &end, 10);
+            if (end == value || *end != '\0' ||
+                pulse_ms < JITTER_STEAM_MOUSE_PULSE_MS_MIN ||
+                pulse_ms > JITTER_STEAM_MOUSE_PULSE_MS_MAX) {
+                return false;
+            }
+            state.steam_mouse_pulse_ms = static_cast<uint8_t>(pulse_ms);
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        }
+        case 30: {
+            char *end = nullptr;
+            const long rate_scale = strtol(value, &end, 10);
+            if (end == value || *end != '\0' ||
+                rate_scale < JITTER_STEAM_RATE_SCALE_PERCENT_MIN ||
+                rate_scale > JITTER_STEAM_RATE_SCALE_PERCENT_MAX) {
+                return false;
+            }
+            state.steam_rate_scale_percent =
+                static_cast<uint16_t>(rate_scale);
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        }
         case 12: case 13: case 14: case 15: case 16:
         case 17: case 18: case 19: case 20:
             copy_binding(static_cast<size_t>(field_id - 12), value);
@@ -753,17 +954,7 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
     if (!jitter_gate_active()) {
         reset_jitter_schedule();
     } else {
-        if (!state.jitter_engaged) {
-            state.jitter_engaged = true;
-            // Relative mouse mode starts with its tiny one-count settling
-            // move. On a velocity-controlled stick that pulse would become a
-            // visible one-way camera step, so begin with the balanced pair.
-            state.jitter_step = 0;
-            state.gamepad_jitter_phase = 0;
-            state.gamepad_jitter_pair_x = 0;
-            state.gamepad_jitter_pair_y = 0;
-            state.next_jitter_us = state.last_now_us;
-        }
+        engage_jitter(state.last_now_us);
         if (!joystick_output) {
             (void)take_due_jitter_delta(state.last_now_us,
                                         &jitter_x, &jitter_y);
@@ -895,6 +1086,14 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
     output->x = 0;
     output->y = 0;
     output->generated_buttons = state.generated_mouse_buttons;
+    if (state.steam_neutral_pending) {
+        output->x = state.steam_neutral_x;
+        output->y = state.steam_neutral_y;
+        state.steam_neutral_x = 0;
+        state.steam_neutral_y = 0;
+        state.steam_neutral_pending = false;
+        return true;
+    }
     if (state.mouse_release_pending && now_us >= state.mouse_release_due_us) {
         state.mouse_release_pending = false;
         output->generated_buttons = 0;
@@ -933,7 +1132,11 @@ bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
         reset_jitter_schedule();
         return false;
     }
-    if (!state.jitter_engaged) return false;
+    engage_jitter(now_us);
+    if (steam_mouse_mode()) {
+        return take_due_steam_mouse_delta(now_us, &output->x, &output->y);
+    }
+    if (state.joystick_output) return false;
     if (state.jitter_scheduler_seen_generation != state.physical_mouse_generation) {
         // The physical report path already had first chance to carry a due
         // delta. Skip this scheduler pass so a 1000 Hz mouse never receives a
@@ -960,18 +1163,19 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     if (!jitter_gate_active()) {
         reset_jitter_schedule();
     } else {
-        if (!state.jitter_engaged) {
-            state.jitter_engaged = true;
-            state.gamepad_jitter_phase = 0;
-            state.gamepad_jitter_pair_x = 0;
-            state.gamepad_jitter_pair_y = 0;
-            state.next_jitter_us = now_us;
-        }
-        int16_t next_x = 0;
-        int16_t next_y = 0;
-        if (take_due_gamepad_jitter_delta(now_us, &next_x, &next_y)) {
-            state.gamepad_jitter_x = next_x;
-            state.gamepad_jitter_y = next_y;
+        engage_jitter(now_us);
+        if (state.gamepad_jitter_mode == JITTER_GAMEPAD_MODE_RADIAL_STICK) {
+            int16_t next_x = 0;
+            int16_t next_y = 0;
+            if (take_due_gamepad_jitter_delta(now_us, &next_x, &next_y)) {
+                state.gamepad_jitter_x = next_x;
+                state.gamepad_jitter_y = next_y;
+                changed = true;
+            }
+        } else if (state.gamepad_jitter_x != 0 ||
+                   state.gamepad_jitter_y != 0) {
+            state.gamepad_jitter_x = 0;
+            state.gamepad_jitter_y = 0;
             changed = true;
         }
     }
@@ -982,9 +1186,10 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     }
     if (!changed) return false;
 
-    /* Keep generated jitter as its own layer. gamepad_runtime composes each
-     * phase with the current translated physical look vector, so user motion
-     * remains authoritative without freezing either source. */
+    /* Radial mode keeps generated stick motion as its own layer. Steam mode
+     * deliberately publishes a neutral stick layer and routes its pattern as
+     * separate relative mouse reports, just like the supplied VDF combines
+     * XInput controls with mouse-position activators. */
     output->right_x = state.gamepad_jitter_x;
     output->right_y = static_cast<int16_t>(-state.gamepad_jitter_y);
     output->target_bits = keyboard_gamepad_target_bits();

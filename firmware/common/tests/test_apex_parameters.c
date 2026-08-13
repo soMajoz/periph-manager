@@ -6,7 +6,7 @@
 
 static void test_complete_effective_catalog(void)
 {
-    assert(apex_parameter_count() == 21u);
+    assert(apex_parameter_count() == 25u);
 
     const apex_parameter_definition_t *first = apex_parameter_find(6u);
     const apex_parameter_definition_t *x1 = apex_parameter_find(12u);
@@ -16,6 +16,10 @@ static void test_complete_effective_catalog(void)
     const apex_parameter_definition_t *jitter_direction = apex_parameter_find(24u);
     const apex_parameter_definition_t *jitter_radial_size = apex_parameter_find(25u);
     const apex_parameter_definition_t *jitter_radial_inner = apex_parameter_find(26u);
+    const apex_parameter_definition_t *jitter_mode = apex_parameter_find(27u);
+    const apex_parameter_definition_t *steam_amplitude = apex_parameter_find(28u);
+    const apex_parameter_definition_t *steam_pulse = apex_parameter_find(29u);
+    const apex_parameter_definition_t *steam_rate = apex_parameter_find(30u);
 
     assert(first != NULL);
     assert(strcmp(first->storage_key, "apex_e_action") == 0);
@@ -45,8 +49,17 @@ static void test_complete_effective_catalog(void)
     assert(strcmp(jitter_radial_inner->storage_key,
                   "apex_jitter_radial_inner_percent") == 0);
     assert(strcmp(jitter_radial_inner->default_value, "50") == 0);
+    assert(jitter_mode != NULL);
+    assert(strcmp(jitter_mode->storage_key, "apex_gamepad_jitter_mode") == 0);
+    assert(strcmp(jitter_mode->default_value, "steam_mouse") == 0);
+    assert(steam_amplitude != NULL);
+    assert(strcmp(steam_amplitude->default_value, "4") == 0);
+    assert(steam_pulse != NULL);
+    assert(strcmp(steam_pulse->default_value, "1") == 0);
+    assert(steam_rate != NULL);
+    assert(strcmp(steam_rate->default_value, "100") == 0);
     assert(apex_parameter_find(5u) == NULL);
-    assert(apex_parameter_find(27u) == NULL);
+    assert(apex_parameter_find(31u) == NULL);
 }
 
 static void test_catalog_is_unique_and_ascending(void)
