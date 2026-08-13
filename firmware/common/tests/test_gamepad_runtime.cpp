@@ -472,7 +472,7 @@ static void test_jitter_stays_centered_near_physical_stick_boundary(void) {
     runtime.physical_look_x = 32000;
     runtime.physical_look_y = 0;
 
-    const int16_t amplitudes[] = {12288};
+    const int16_t amplitudes[] = {8192};
     for (const int16_t amplitude : amplitudes) {
         pm_gamepad_state_t positive;
         pm_gamepad_state_t negative;

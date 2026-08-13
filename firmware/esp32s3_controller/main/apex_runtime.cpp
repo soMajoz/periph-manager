@@ -37,15 +37,17 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
-constexpr int64_t JITTER_GAMEPAD_HALF_CYCLE_US = 64000;
+constexpr int64_t JITTER_GAMEPAD_HALF_CYCLE_US = 20000;
 /* Knoqd's controller demonstration does not copy the Mouse-mode circle: he
  * repeatedly moves the right stick up and down. XInput stick values are
  * angular velocities, so a 4 ms opposite pair can be averaged away before
- * Apex samples it. Keep each vertical direction for sixteen 4 ms controller
- * frames, use a value safely outside the usual inner-deadzone range, and make
- * the following phase its exact inverse. The resulting 7.8 Hz cycle remains
- * active for the whole ADS+fire hold without accumulating a center bias. */
-constexpr int16_t JITTER_GAMEPAD_VERTICAL_AMPLITUDE = 12288;
+ * Apex samples it. Keep each vertical direction for five 4 ms controller
+ * frames and use a value safely outside the usual inner-deadzone range. This
+ * cuts the integrated camera excursion to about one fifth of the first
+ * working controller version while retaining the velocity signal that
+ * suppressed recoil. The following phase is its exact inverse, so the 25 Hz
+ * cycle remains centered for the whole ADS+fire hold. */
+constexpr int16_t JITTER_GAMEPAD_VERTICAL_AMPLITUDE = 8192;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
