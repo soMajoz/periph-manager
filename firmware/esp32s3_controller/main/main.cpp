@@ -1999,8 +1999,8 @@ static void mouse_uart_task(void *)
                     gamepad_runtime_on_apex_output(gamepad_output);
                 }
             }
-            // Mouse mode keeps its existing scheduler. Joystick mode returns
-            // false for radial-stick jitter and emits only for Steam pattern.
+            // Mouse mode keeps its existing HID scheduler. Joystick jitter is
+            // owned by ApexGamepadOutput and never enters this HID path.
             has_macro_event = apex_runtime_take_scheduled_mouse_output(
                 now_us, &apex_output);
         } else {

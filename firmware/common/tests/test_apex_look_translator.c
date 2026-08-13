@@ -138,6 +138,28 @@ static void test_diagonal_output_stays_inside_the_stick_circle(void) {
     assert(squared <= (int64_t)INT16_MAX * INT16_MAX);
 }
 
+static void test_generated_mouse_pulses_preserve_relative_distance(void) {
+    int16_t outward_x = 0;
+    int16_t outward_y = 0;
+    int16_t inverse_x = 0;
+    int16_t inverse_y = 0;
+    int64_t area_x;
+    int64_t area_y;
+
+    assert(apex_look_delta_to_stick(
+        -3, 3, 1000U, 1280U, &outward_x, &outward_y));
+    assert(apex_look_delta_to_stick(
+        3, -3, 3000U, 1280U, &inverse_x, &inverse_y));
+    assert(outward_x < 0 && outward_y < 0);
+    assert(inverse_x > 0 && inverse_y > 0);
+    /* A longer-held inverse uses proportionally less stick. Integrated
+     * controller motion therefore matches the two relative mouse deltas. */
+    area_x = (int64_t)outward_x * 1000 + (int64_t)inverse_x * 3000;
+    area_y = (int64_t)outward_y * 1000 + (int64_t)inverse_y * 3000;
+    assert(area_x >= -4000 && area_x <= 4000);
+    assert(area_y >= -4000 && area_y <= 4000);
+}
+
 int main(void) {
     test_one_count_uses_native_apex_sensitivity();
     test_total_motion_is_independent_of_report_bursting();
@@ -146,5 +168,6 @@ int main(void) {
     test_direction_reversal_does_not_keep_old_motion();
     test_turn_cap_drops_overflow_instead_of_creating_tail();
     test_diagonal_output_stays_inside_the_stick_circle();
+    test_generated_mouse_pulses_preserve_relative_distance();
     return 0;
 }

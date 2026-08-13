@@ -13,6 +13,7 @@ enum {
     APEX_MOUSE_MDEG_PER_COUNT_AT_SENS_1 = 22,
     APEX_LOOK_FRAME_US = APEX_LOOK_FRAME_MS * 1000,
     APEX_RESIDUE_LIMIT_Q8_MDEG = 64,
+    APEX_GENERATED_MOUSE_DELTA_MAX = 127,
     /* 500000 mdeg/s * 4 ms * 256 Q8 = 512000. */
     APEX_MAX_FRAME_MOTION_Q8_MDEG = 512000,
 };
@@ -130,6 +131,58 @@ void apex_look_translator_add(apex_look_translator_t *translator,
         translator->pending_x, mouse_x);
     translator->pending_y = saturating_add_i32(
         translator->pending_y, mouse_y);
+}
+
+bool apex_look_delta_to_stick(int32_t mouse_x, int32_t mouse_y,
+                              uint32_t hold_us,
+                              uint16_t native_sensitivity_q8_8,
+                              int16_t *stick_x, int16_t *stick_y) {
+    int64_t motion_x;
+    int64_t motion_y;
+    uint64_t motion_magnitude;
+    uint64_t duration_q8_us;
+    uint64_t saturation_motion;
+    uint32_t speed_magnitude;
+    uint32_t stick_magnitude;
+
+    if (stick_x == NULL || stick_y == NULL || hold_us == 0U ||
+        mouse_x < -APEX_GENERATED_MOUSE_DELTA_MAX ||
+        mouse_x > APEX_GENERATED_MOUSE_DELTA_MAX ||
+        mouse_y < -APEX_GENERATED_MOUSE_DELTA_MAX ||
+        mouse_y > APEX_GENERATED_MOUSE_DELTA_MAX ||
+        native_sensitivity_q8_8 == 0U) {
+        return false;
+    }
+    motion_x = (int64_t)mouse_x * native_sensitivity_q8_8 *
+               APEX_MOUSE_MDEG_PER_COUNT_AT_SENS_1;
+    /* USB mouse Y is positive down; Xbox look Y is positive up. */
+    motion_y = -(int64_t)mouse_y * native_sensitivity_q8_8 *
+               APEX_MOUSE_MDEG_PER_COUNT_AT_SENS_1;
+    if (motion_x == 0 && motion_y == 0) {
+        *stick_x = 0;
+        *stick_y = 0;
+        return true;
+    }
+    motion_magnitude = integer_sqrt_u64(
+        (uint64_t)(motion_x * motion_x) +
+        (uint64_t)(motion_y * motion_y));
+    duration_q8_us = (uint64_t)256U * hold_us;
+    saturation_motion =
+        ((uint64_t)APEX_ALC_MAX_SPEED_MDEG_S * duration_q8_us +
+         UINT64_C(999999)) / UINT64_C(1000000);
+    if (motion_magnitude >= saturation_motion) {
+        stick_magnitude = INT16_MAX;
+    } else {
+        speed_magnitude = (uint32_t)(
+            (motion_magnitude * UINT64_C(1000000) +
+             duration_q8_us / 2U) / duration_q8_us);
+        stick_magnitude = inverse_speed_lut(speed_magnitude);
+    }
+    *stick_x = (int16_t)((motion_x * stick_magnitude) /
+                         (int64_t)motion_magnitude);
+    *stick_y = (int16_t)((motion_y * stick_magnitude) /
+                         (int64_t)motion_magnitude);
+    return true;
 }
 
 bool apex_look_translator_service(apex_look_translator_t *translator,

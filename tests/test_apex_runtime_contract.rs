@@ -52,7 +52,7 @@ fn capslock_physical_hid_edge_is_matched_inside_the_controller() {
 }
 
 #[test]
-fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
+fn joystick_apex_routes_mouse_jitter_through_xinput_without_replacing_physical_look() {
     let header = std::fs::read_to_string(
         "firmware/esp32s3_controller/main/apex_runtime.hpp",
     )
@@ -83,12 +83,15 @@ fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
     assert!(gamepad.contains("pm_gamepad_radial_compose"));
     assert!(main.contains("gamepad_runtime_set_apex_layer"));
     assert!(!apex.contains("take_due_joystick_hid_mouse_delta"));
-    let hid_route = apex
-        .split("if (joystick_hid_mouse_mode())")
+    assert!(header.contains("mouse_jitter_x"));
+    assert!(header.contains("mouse_jitter_hold_us"));
+    assert!(apex.contains("if (state.joystick_output) return false;"));
+    let gamepad_route = apex
+        .split("bool apex_runtime_take_gamepad_output")
         .nth(1)
-        .and_then(|tail| tail.split("if (state.joystick_output)").next())
-        .expect("Joystick HID jitter route should exist");
-    assert!(hid_route.contains("take_due_jitter_delta"));
+        .expect("Joystick jitter must be owned by gamepad output");
+    assert!(gamepad_route.contains("take_due_jitter_delta"));
+    assert!(gamepad.contains("apex_look_delta_to_stick"));
     assert!(!apex.contains("queue_joystick_hid_mouse_neutral"));
     assert!(!apex.contains("hid_mouse_balance_"));
     assert!(!apex.contains("JITTER_STEAM_BASE_INTERVAL_MS"));

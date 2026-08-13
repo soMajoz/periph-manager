@@ -33,6 +33,14 @@ bool apex_look_translator_service(apex_look_translator_t *translator,
                                   uint32_t now_ms,
                                   uint16_t native_sensitivity_q8_8,
                                   int16_t *stick_x, int16_t *stick_y);
+// Converts one relative mouse delta into the right-stick velocity that covers
+// the same calibrated angular distance during hold_us. This stateless path is
+// used for generated jitter so opposite relative deltas remain distinct
+// controller phases instead of cancelling in the physical 4 ms accumulator.
+bool apex_look_delta_to_stick(int32_t mouse_x, int32_t mouse_y,
+                              uint32_t hold_us,
+                              uint16_t native_sensitivity_q8_8,
+                              int16_t *stick_x, int16_t *stick_y);
 
 #ifdef __cplusplus
 }

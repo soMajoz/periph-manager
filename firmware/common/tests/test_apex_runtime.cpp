@@ -121,6 +121,19 @@ void expect_no_gamepad_output(int64_t now_us)
     assert(!output.pending);
 }
 
+void expect_gamepad_mouse_jitter(int64_t now_us, int16_t x, int16_t y,
+                                 uint32_t hold_us)
+{
+    ApexGamepadOutput output = {};
+    assert(apex_runtime_take_gamepad_output(now_us, &output));
+    assert(output.pending);
+    assert(output.right_x == 0);
+    assert(output.right_y == 0);
+    assert(output.mouse_jitter_x == x);
+    assert(output.mouse_jitter_y == y);
+    assert(output.mouse_jitter_hold_us == hold_us);
+}
+
 void start_armor_at_30_ms(const char *resolution)
 {
     reset_runtime_for_test();
@@ -497,7 +510,7 @@ void test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone()
     physical_mouse(3, 0, 0, 0, 13002, -3, 3);
 }
 
-void test_joystick_hid_mouse_pattern_matches_mouse_jitter_without_stick_overlay()
+void test_joystick_mouse_pattern_matches_mouse_jitter_through_xinput()
 {
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
@@ -509,22 +522,22 @@ void test_joystick_hid_mouse_pattern_matches_mouse_jitter_without_stick_overlay(
     assert(apex_runtime_apply_parameter(30, "400"));
     physical_mouse_joystick(3, 0, 0, 0, 0);
 
-    // Byte-for-byte Mouse-mode sequence: the one-time settling move followed
-    // by the 3/4/5-count diagonal cadence with identical gaps.
-    expect_no_gamepad_output(0);
-    expect_mouse_report(0, 0, 1, 0);
-    expect_no_mouse_report(999);
-    expect_mouse_report(1000, -3, 3, 0);
-    expect_mouse_report(2000, 3, -3, 0);
-    expect_no_mouse_report(3999);
-    expect_mouse_report(4000, -4, 4, 0);
-    expect_mouse_report(5000, 4, -4, 0);
-    expect_no_mouse_report(7999);
-    expect_mouse_report(8000, -5, 5, 0);
-    expect_no_gamepad_output(8000);
+    // Byte-for-byte Mouse-mode movement sequence at the supported XInput
+    // cadence. No HID mouse reports are emitted.
+    expect_gamepad_mouse_jitter(0, 0, 1, 4000);
+    expect_no_mouse_report(0);
+    expect_no_gamepad_output(3999);
+    expect_gamepad_mouse_jitter(4000, -3, 3, 4000);
+    expect_gamepad_mouse_jitter(8000, 3, -3, 4000);
+    expect_no_gamepad_output(11999);
+    expect_gamepad_mouse_jitter(12000, -4, 4, 4000);
+    expect_gamepad_mouse_jitter(16000, 4, -4, 4000);
+    expect_no_gamepad_output(19999);
+    expect_gamepad_mouse_jitter(20000, -5, 5, 4000);
+    expect_no_mouse_report(20000);
 }
 
-void test_joystick_hid_mouse_pattern_does_not_add_release_compensation()
+void test_joystick_mouse_pattern_does_not_add_release_compensation()
 {
     reset_runtime_for_test();
     assert(apex_runtime_apply_parameter(7, "1"));
@@ -538,14 +551,15 @@ void test_joystick_hid_mouse_pattern_does_not_add_release_compensation()
     int64_t total_y = 0;
     size_t reports = 0;
     for (int64_t now_us = 0; now_us <= 1000000; now_us += 1000) {
-        ApexMouseOutput output = {};
-        if (apex_runtime_take_scheduled_mouse_output(now_us, &output)) {
-            total_x += output.x;
-            total_y += output.y;
+        ApexGamepadOutput output = {};
+        if (apex_runtime_take_gamepad_output(now_us, &output)) {
+            total_x += output.mouse_jitter_x;
+            total_y += output.mouse_jitter_y;
             assert(total_x >= -5 && total_x <= 5);
             assert(total_y >= -5 && total_y <= 6);
             ++reports;
         }
+        expect_no_mouse_report(now_us);
     }
     assert(reports > 100);
 
@@ -556,6 +570,12 @@ void test_joystick_hid_mouse_pattern_does_not_add_release_compensation()
     // Mouse jitter emits no synthetic return-to-center packet on release, so
     // the Joystick HID route must not add one either.
     physical_mouse_joystick(1, 0, 0, 0, 1000001);
+    ApexGamepadOutput released = {};
+    assert(apex_runtime_take_gamepad_output(1000001, &released));
+    assert(released.pending);
+    assert(released.mouse_jitter_x == 0);
+    assert(released.mouse_jitter_y == 0);
+    assert(released.mouse_jitter_hold_us == 0U);
     expect_no_mouse_report(1000001);
     assert(total_x == held_x);
     assert(total_y == held_y);
@@ -563,7 +583,7 @@ void test_joystick_hid_mouse_pattern_does_not_add_release_compensation()
     expect_no_gamepad_output(1010000);
 }
 
-void test_joystick_hid_mouse_pattern_parameter_validation()
+void test_joystick_mouse_pattern_parameter_validation()
 {
     reset_runtime_for_test();
     assert(!apex_runtime_apply_parameter(27, "unknown"));
@@ -666,9 +686,9 @@ int main()
     test_joystick_jitter_has_frame_dwell_and_gate_release();
     test_joystick_jitter_long_hold_never_accumulates_center_drift();
     test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone();
-    test_joystick_hid_mouse_pattern_matches_mouse_jitter_without_stick_overlay();
-    test_joystick_hid_mouse_pattern_does_not_add_release_compensation();
-    test_joystick_hid_mouse_pattern_parameter_validation();
+    test_joystick_mouse_pattern_matches_mouse_jitter_through_xinput();
+    test_joystick_mouse_pattern_does_not_add_release_compensation();
+    test_joystick_mouse_pattern_parameter_validation();
     test_joystick_keyboard_edges_expose_mapped_target_bits();
     test_joystick_cancel_and_reset_publish_neutral_generated_layer();
     test_joystick_mode_does_not_start_mouse_only_armor_sequence();

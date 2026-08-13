@@ -1016,7 +1016,7 @@ impl PeriphDashboard {
             ui.label(RichText::new("Pattern").size(13.5).strong().color(TEXT));
             egui::ComboBox::from_id_source("apex_gamepad_jitter_mode")
                 .selected_text(match settings.gamepad_jitter_mode {
-                    ApexGamepadJitterMode::HidMouse => "Mouse jitter (HID)",
+                    ApexGamepadJitterMode::HidMouse => "Mouse jitter (XInput)",
                     ApexGamepadJitterMode::RadialStick => "Radial stick (legacy)",
                 })
                 .show_ui(ui, |ui| {
@@ -1024,7 +1024,7 @@ impl PeriphDashboard {
                         .selectable_value(
                             &mut settings.gamepad_jitter_mode,
                             ApexGamepadJitterMode::HidMouse,
-                            "Mouse jitter (HID)",
+                            "Mouse jitter (XInput)",
                         )
                         .changed()
                     {
@@ -1043,7 +1043,7 @@ impl PeriphDashboard {
                 });
         });
         ui.label(
-            RichText::new("HID MOUSE PATTERN · exact Mouse jitter movement and timing")
+            RichText::new("XINPUT PATTERN · Mouse jitter movement at controller cadence")
                 .size(10.0)
                 .strong()
                 .color(MUTED),
