@@ -310,6 +310,8 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             "hipfire_mult" -> 0.1..3.0
             "stp_crouch", "stp_stand" -> 0.0..100.0
             "c1.f21" -> 1.0..1000.0
+            "c1.f23" -> 256.0..16384.0
+            "c1.f24" -> 4.0..80.0
             else -> null
         }
         if (numericRange == null) {

@@ -1000,6 +1000,44 @@ impl PeriphDashboard {
                 changed.push((field_id, if *value { "1" } else { "0" }.to_string()));
             }
         }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("JOYSTICK JITTER TUNING")
+                .size(10.0)
+                .strong()
+                .color(MUTED),
+        );
+        ui.label(
+            RichText::new("Applied only in JOYSTICK input mode")
+                .size(10.5)
+                .color(MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Stick amplitude").size(13.5).strong().color(TEXT));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.jitter_stick_amplitude)
+                        .range(256..=16_384)
+                        .speed(256),
+                )
+                .changed()
+            {
+                changed.push((23, settings.jitter_stick_amplitude.to_string()));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Direction duration (ms)").size(13.5).strong().color(TEXT));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.jitter_direction_ms)
+                        .range(4..=80)
+                        .speed(1),
+                )
+                .changed()
+            {
+                changed.push((24, settings.jitter_direction_ms.to_string()));
+            }
+        });
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Armor idle window (ms)")

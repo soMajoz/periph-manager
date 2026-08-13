@@ -6,12 +6,14 @@
 
 static void test_complete_effective_catalog(void)
 {
-    assert(apex_parameter_count() == 17u);
+    assert(apex_parameter_count() == 19u);
 
     const apex_parameter_definition_t *first = apex_parameter_find(6u);
     const apex_parameter_definition_t *x1 = apex_parameter_find(12u);
     const apex_parameter_definition_t *wheel = apex_parameter_find(20u);
     const apex_parameter_definition_t *resolution = apex_parameter_find(22u);
+    const apex_parameter_definition_t *jitter_amplitude = apex_parameter_find(23u);
+    const apex_parameter_definition_t *jitter_direction = apex_parameter_find(24u);
 
     assert(first != NULL);
     assert(strcmp(first->storage_key, "apex_e_action") == 0);
@@ -25,8 +27,16 @@ static void test_complete_effective_catalog(void)
     assert(resolution != NULL);
     assert(strcmp(resolution->storage_key, "apex_resolution") == 0);
     assert(strcmp(resolution->default_value, "1920x1080") == 0);
+    assert(jitter_amplitude != NULL);
+    assert(strcmp(jitter_amplitude->storage_key,
+                  "apex_jitter_stick_amplitude") == 0);
+    assert(strcmp(jitter_amplitude->default_value, "8192") == 0);
+    assert(jitter_direction != NULL);
+    assert(strcmp(jitter_direction->storage_key,
+                  "apex_jitter_direction_ms") == 0);
+    assert(strcmp(jitter_direction->default_value, "20") == 0);
     assert(apex_parameter_find(5u) == NULL);
-    assert(apex_parameter_find(23u) == NULL);
+    assert(apex_parameter_find(25u) == NULL);
 }
 
 static void test_catalog_is_unique_and_ascending(void)

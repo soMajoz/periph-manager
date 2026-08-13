@@ -46,6 +46,8 @@ pub struct ApexSettings {
     pub w_bind: String,
     pub wheel_up_bind: String,
     pub armor_idle_ms: u32,
+    pub jitter_stick_amplitude: u32,
+    pub jitter_direction_ms: u32,
 }
 
 impl Default for ApexSettings {
@@ -69,6 +71,8 @@ impl Default for ApexSettings {
             w_bind: "W".to_string(),
             wheel_up_bind: "Wheel Up".to_string(),
             armor_idle_ms: 20,
+            jitter_stick_amplitude: 8_192,
+            jitter_direction_ms: 20,
         }
     }
 }
@@ -128,6 +132,20 @@ impl ApexSettings {
                     _ => return false,
                 };
             }
+            23 => {
+                let Ok(amplitude) = value.parse::<u32>() else { return false };
+                if !(256..=16_384).contains(&amplitude) {
+                    return false;
+                }
+                self.jitter_stick_amplitude = amplitude;
+            }
+            24 => {
+                let Ok(direction_ms) = value.parse::<u32>() else { return false };
+                if !(4..=80).contains(&direction_ms) {
+                    return false;
+                }
+                self.jitter_direction_ms = direction_ms;
+            }
             _ => return false,
         }
         true
@@ -135,6 +153,8 @@ impl ApexSettings {
 
     pub fn sanitize(&mut self) {
         self.armor_idle_ms = self.armor_idle_ms.clamp(1, 1_000);
+        self.jitter_stick_amplitude = self.jitter_stick_amplitude.clamp(256, 16_384);
+        self.jitter_direction_ms = self.jitter_direction_ms.clamp(4, 80);
         for bind in [
             &mut self.x1_bind,
             &mut self.x2_bind,

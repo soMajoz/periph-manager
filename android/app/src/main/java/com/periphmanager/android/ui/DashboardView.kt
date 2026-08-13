@@ -488,7 +488,7 @@ class DashboardView(context: Context) : View(context) {
         text(canvas, if (live?.keysReleased == false) "GENERATED KEYS ACTIVE" else "KEYS RELEASED", padding + dp(14f), y + dp(145f), 11f, if (live?.keysReleased == false) ACCENT else GREEN, true)
         y += liveHeight + dp(10f)
 
-        val rows = 17
+        val rows = 19
         val actionsHeight = dp(72f + rows * 38f)
         card(canvas, padding, y, cardWidth, actionsHeight)
         sectionTitle(canvas, "APEX ACTIONS", padding + dp(14f), y + dp(25f))
@@ -516,6 +516,10 @@ class DashboardView(context: Context) : View(context) {
             activeCheckboxRow(canvas, padding, row, label, key)
             row += dp(38f)
         }
+        settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Jitter direction duration (ms, 4-80)", "c1.f24", 1.0)
+        row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Armor idle window (ms)", "c1.f21", 1.0)
         row += dp(42f)
         for ((key, label) in listOf(
@@ -714,7 +718,8 @@ class DashboardView(context: Context) : View(context) {
         text(canvas, label, x + dp(14f), top + dp(21f), 13f, TEXT, false)
         if (key == "sensitivity" || key == "ads_sensitivity" || key == "fov" ||
             key == "humanizer_strength" || key == "hipfire_mult" ||
-            key == "stp_crouch" || key == "stp_stand" || key == "c1.f21"
+            key == "stp_crouch" || key == "stp_stand" || key == "c1.f21" ||
+            key == "c1.f23" || key == "c1.f24"
         ) {
             val controllerValue = snapshot.params[key]
             val displayValue = controllerValue?.let { displayParam(key) } ?: "—"

@@ -14,6 +14,8 @@ fn apex_defaults_do_not_construct_a_rust_profile_or_tremor() {
     let settings = ApexSettings::default();
     assert_eq!(settings.resolution, ApexResolution::R1920x1080);
     assert!(!settings.jitter_enabled);
+    assert_eq!(settings.jitter_stick_amplitude, 8_192);
+    assert_eq!(settings.jitter_direction_ms, 20);
     assert_eq!(settings.x1_bind, "Mouse 4");
     assert_eq!(settings.x2_bind, "Mouse 5");
 }
@@ -56,6 +58,12 @@ fn neutral_apex_parameter_validation_rejects_invalid_controller_values() {
     assert_eq!(settings.armor_idle_ms, 20);
     assert!(!settings.apply_neutral_parameter("c1.f22", "3840x2160"));
     assert_eq!(settings.resolution, ApexResolution::R1920x1080);
+    assert!(!settings.apply_neutral_parameter("c1.f23", "255"));
+    assert!(!settings.apply_neutral_parameter("c1.f24", "81"));
+    assert!(settings.apply_neutral_parameter("c1.f23", "4096"));
+    assert!(settings.apply_neutral_parameter("c1.f24", "12"));
+    assert_eq!(settings.jitter_stick_amplitude, 4_096);
+    assert_eq!(settings.jitter_direction_ms, 12);
 }
 
 #[test]

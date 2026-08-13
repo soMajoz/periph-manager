@@ -37,17 +37,18 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
-constexpr int64_t JITTER_GAMEPAD_HALF_CYCLE_US = 20000;
+constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MIN = 256;
+constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MAX = 16384;
+constexpr uint16_t JITTER_GAMEPAD_DIRECTION_MS_MIN = 4;
+constexpr uint16_t JITTER_GAMEPAD_DIRECTION_MS_MAX = 80;
 /* Knoqd's controller demonstration does not copy the Mouse-mode circle: he
  * repeatedly moves the right stick up and down. XInput stick values are
  * angular velocities, so a 4 ms opposite pair can be averaged away before
- * Apex samples it. Keep each vertical direction for five 4 ms controller
- * frames and use a value safely outside the usual inner-deadzone range. This
- * cuts the integrated camera excursion to about one fifth of the first
- * working controller version while retaining the velocity signal that
- * suppressed recoil. The following phase is its exact inverse, so the 25 Hz
- * cycle remains centered for the whole ADS+fire hold. */
-constexpr int16_t JITTER_GAMEPAD_VERTICAL_AMPLITUDE = 8192;
+ * Apex samples it. The controller-owned amplitude and direction dwell are
+ * tunable hot parameters; defaults hold each direction for five 4 ms frames
+ * at 25 percent stick. Every following phase remains the exact inverse, so
+ * changing either value cannot introduce center drift. Mouse-mode jitter does
+ * not read these controller-only fields. */
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -73,6 +74,8 @@ struct ApexState {
     bool e_action_held = false;
     bool movement_held = false;
     uint16_t armor_idle_ms = 20;
+    uint16_t gamepad_jitter_amplitude = 8192;
+    uint16_t gamepad_jitter_direction_ms = 20;
     uint8_t resolution = 0;
     bool jitter_engaged = false;
     uint8_t jitter_step = 0;
@@ -239,10 +242,12 @@ bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
     }
     *x = 0;
     *y = state.gamepad_jitter_phase == 0U
-        ? JITTER_GAMEPAD_VERTICAL_AMPLITUDE
-        : static_cast<int16_t>(-JITTER_GAMEPAD_VERTICAL_AMPLITUDE);
+        ? static_cast<int16_t>(state.gamepad_jitter_amplitude)
+        : static_cast<int16_t>(-static_cast<int16_t>(
+            state.gamepad_jitter_amplitude));
     state.gamepad_jitter_phase ^= 1U;
-    state.next_jitter_us = now_us + JITTER_GAMEPAD_HALF_CYCLE_US;
+    state.next_jitter_us = now_us +
+        static_cast<int64_t>(state.gamepad_jitter_direction_ms) * 1000;
     return true;
 }
 
@@ -565,6 +570,32 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
             else if (strcmp(value, "2560x1440") == 0) state.resolution = 1;
             else return false;
             break;
+        case 23: {
+            char *end = nullptr;
+            const long amplitude = strtol(value, &end, 10);
+            if (end == value || *end != '\0' ||
+                amplitude < JITTER_GAMEPAD_AMPLITUDE_MIN ||
+                amplitude > JITTER_GAMEPAD_AMPLITUDE_MAX) {
+                return false;
+            }
+            state.gamepad_jitter_amplitude =
+                static_cast<uint16_t>(amplitude);
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        }
+        case 24: {
+            char *end = nullptr;
+            const long direction_ms = strtol(value, &end, 10);
+            if (end == value || *end != '\0' ||
+                direction_ms < JITTER_GAMEPAD_DIRECTION_MS_MIN ||
+                direction_ms > JITTER_GAMEPAD_DIRECTION_MS_MAX) {
+                return false;
+            }
+            state.gamepad_jitter_direction_ms =
+                static_cast<uint16_t>(direction_ms);
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        }
         case 12: case 13: case 14: case 15: case 16:
         case 17: case 18: case 19: case 20:
             copy_binding(static_cast<size_t>(field_id - 12), value);

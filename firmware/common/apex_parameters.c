@@ -18,6 +18,8 @@ static const apex_parameter_definition_t DEFINITIONS[] = {
     {20u, "apex_wheel", "Wheel Up"},
     {21u, "apex_armor_idle", "20"},
     {22u, "apex_resolution", "1920x1080"},
+    {23u, "apex_jitter_stick_amplitude", "8192"},
+    {24u, "apex_jitter_direction_ms", "20"},
 };
 
 size_t apex_parameter_count(void)

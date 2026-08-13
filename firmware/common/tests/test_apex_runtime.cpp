@@ -463,6 +463,30 @@ void test_joystick_jitter_long_hold_never_accumulates_center_drift()
                           0, 0, 0);
 }
 
+void test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone()
+{
+    reset_runtime_for_test();
+    assert(apex_runtime_apply_parameter(7, "1"));
+    assert(!apex_runtime_apply_parameter(23, "255"));
+    assert(!apex_runtime_apply_parameter(23, "16385"));
+    assert(!apex_runtime_apply_parameter(24, "3"));
+    assert(!apex_runtime_apply_parameter(24, "81"));
+    assert(apex_runtime_apply_parameter(23, "4096"));
+    assert(apex_runtime_apply_parameter(24, "12"));
+
+    physical_mouse_joystick(3, 0, 0, 0, 0);
+    expect_gamepad_output(0, 0, -4096, 0);
+    expect_no_gamepad_output(11999);
+    expect_gamepad_output(12000, 0, 4096, 0);
+
+    // Switching back to Mouse mode resets the generated stick layer. The
+    // Mouse-mode one-count settling move and 3-count diagonal pattern remain
+    // byte-for-byte unchanged by the controller tuning fields.
+    physical_mouse(0, 0, 0, 0, 12001, 0, 0);
+    physical_mouse(3, 0, 0, 0, 12002, 0, 1);
+    physical_mouse(3, 0, 0, 0, 13002, -3, 3);
+}
+
 void test_joystick_keyboard_edges_expose_mapped_target_bits()
 {
     reset_runtime_for_test();
@@ -546,6 +570,7 @@ int main()
     test_disconnect_cancel_releases_generated_keyboard_state();
     test_joystick_jitter_has_frame_dwell_and_gate_release();
     test_joystick_jitter_long_hold_never_accumulates_center_drift();
+    test_joystick_jitter_tuning_applies_live_and_leaves_mouse_pattern_alone();
     test_joystick_keyboard_edges_expose_mapped_target_bits();
     test_joystick_cancel_and_reset_publish_neutral_generated_layer();
     test_joystick_mode_does_not_start_mouse_only_armor_sequence();
