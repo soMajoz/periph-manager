@@ -80,6 +80,7 @@ struct ApexState {
     bool jitter_engaged = false;
     uint8_t jitter_step = 0;
     uint8_t gamepad_jitter_phase = 0;
+    uint8_t gamepad_jitter_pair_index = 0;
     uint8_t jitter_cadence_index = 0;
     int16_t jitter_amplitude = 3;
     int64_t next_jitter_us = 0;
@@ -179,6 +180,7 @@ void reset_jitter_schedule()
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.gamepad_jitter_phase = 0;
+    state.gamepad_jitter_pair_index = 0;
     state.next_jitter_us = 0;
     if (state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0) {
         state.gamepad_jitter_x = 0;
@@ -241,11 +243,18 @@ bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
         return false;
     }
     *x = 0;
-    *y = state.gamepad_jitter_phase == 0U
-        ? static_cast<int16_t>(state.gamepad_jitter_amplitude)
-        : static_cast<int16_t>(-static_cast<int16_t>(
-            state.gamepad_jitter_amplitude));
+    int16_t direction = (state.gamepad_jitter_pair_index & 1U) == 0U
+        ? 1
+        : -1;
+    if (state.gamepad_jitter_phase != 0U) {
+        direction = static_cast<int16_t>(-direction);
+    }
+    *y = static_cast<int16_t>(static_cast<int32_t>(direction) *
+                              state.gamepad_jitter_amplitude);
     state.gamepad_jitter_phase ^= 1U;
+    if (state.gamepad_jitter_phase == 0U) {
+        ++state.gamepad_jitter_pair_index;
+    }
     state.next_jitter_us = now_us +
         static_cast<int64_t>(state.gamepad_jitter_direction_ms) * 1000;
     return true;
@@ -646,6 +655,7 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
             // visible one-way camera step, so begin with the balanced pair.
             state.jitter_step = 0;
             state.gamepad_jitter_phase = 0;
+            state.gamepad_jitter_pair_index = 0;
             state.next_jitter_us = state.last_now_us;
         }
         if (!joystick_output) {
@@ -847,6 +857,7 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
         if (!state.jitter_engaged) {
             state.jitter_engaged = true;
             state.gamepad_jitter_phase = 0;
+            state.gamepad_jitter_pair_index = 0;
             state.next_jitter_us = now_us;
         }
         int16_t next_x = 0;

@@ -393,12 +393,15 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     // The controller technique is a vertical right-stick spam, not the
     // Mouse-mode diagonal circle. Each direction must survive five 4 ms
     // controller frames so Apex observes it, then the exact inverse phase
-    // keeps the integrated center at zero.
+    // returns to center. Consecutive pairs begin in opposite directions so
+    // the aim visits both sides of that center instead of floating on one.
     constexpr int16_t kVerticalAmplitude = 8192;
     constexpr int64_t kHalfCycleUs = 20000;
     const int16_t expected_y[] = {
         -kVerticalAmplitude, kVerticalAmplitude,
+        kVerticalAmplitude, -kVerticalAmplitude,
         -kVerticalAmplitude, kVerticalAmplitude,
+        kVerticalAmplitude, -kVerticalAmplitude,
     };
     int32_t integrated_x = 0;
     int32_t integrated_y = 0;
@@ -416,6 +419,8 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
         if ((index & 1U) != 0U) {
             assert(integrated_x == 0);
             assert(integrated_y == 0);
+        } else {
+            assert(integrated_y == expected_y[index]);
         }
         if (index + 1U < sizeof(expected_y) / sizeof(expected_y[0])) {
             expect_no_gamepad_output(now_us + kHalfCycleUs - 1);
@@ -441,12 +446,15 @@ void test_joystick_jitter_long_hold_never_accumulates_center_drift()
     constexpr size_t kPairs = 1000;
     for (size_t pair = 0; pair < kPairs; ++pair) {
         const int64_t outward_us = static_cast<int64_t>(pair) * 40000;
+        const int16_t expected_outward_y = (pair & 1U) == 0U
+            ? -8192
+            : 8192;
         ApexGamepadOutput outward = {};
         ApexGamepadOutput returning = {};
         assert(apex_runtime_take_gamepad_output(outward_us, &outward));
         assert(outward.pending);
         assert(outward.right_x == 0);
-        assert(outward.right_y == -8192);
+        assert(outward.right_y == expected_outward_y);
         expect_no_gamepad_output(outward_us + 19999);
 
         assert(apex_runtime_take_gamepad_output(
