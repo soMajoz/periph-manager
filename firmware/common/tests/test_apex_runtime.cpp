@@ -392,21 +392,32 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     physical_mouse_joystick(3, 4, -2, 0, 0);
     // Joystick mode emits a bounded generated-stick layer. It remains
     // independent from the physical mouse vector until RP2040 composition.
-    expect_gamepad_output(0, -1152, -1152, 0);
-    expect_no_gamepad_output(3999);
-    expect_gamepad_output(4000, 1152, 1152, 0);
-    expect_no_gamepad_output(7999);
-    expect_gamepad_output(8000, 0, 0, 0);
-    expect_no_gamepad_output(9999);
-    // The next pair begins in the opposite direction. This cancels any
-    // sub-frame timing bias over two cycles instead of accumulating drift.
-    expect_gamepad_output(10000, 1536, 1536, 0);
+    int32_t integrated_x = 0;
+    int32_t integrated_y = 0;
+    const int64_t times_us[] = {0, 2000, 4000, 6000};
+    const int16_t expected[] = {-3072, 3072, -3072, 3072};
+    for (size_t index = 0; index < 4; ++index) {
+        ApexGamepadOutput output = {};
+        assert(apex_runtime_take_gamepad_output(times_us[index], &output));
+        assert(output.pending);
+        assert(output.right_x == expected[index]);
+        assert(output.right_y == 0);
+        integrated_x += output.right_x;
+        integrated_y += output.right_y;
+        if (index + 1U < 4U) {
+            expect_no_gamepad_output(times_us[index] + 1999);
+        }
+    }
+    // A complete velocity cycle must integrate exactly back to its starting
+    // aim point on both axes. No random amplitude or neutral gap may bias it.
+    assert(integrated_x == 0);
+    assert(integrated_y == 0);
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.
-    physical_mouse_joystick(1, 9, 7, 0, 10001);
-    expect_gamepad_output(10001, 0, 0, 0);
-    expect_no_gamepad_output(11000);
+    physical_mouse_joystick(1, 9, 7, 0, 6001);
+    expect_gamepad_output(6001, 0, 0, 0);
+    expect_no_gamepad_output(7000);
 }
 
 void test_joystick_keyboard_edges_expose_mapped_target_bits()

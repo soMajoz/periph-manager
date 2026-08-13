@@ -37,14 +37,12 @@ constexpr int64_t GENERATED_KEY_DWELL_US = 4000;
 constexpr int64_t E_REPEAT_GAP_US = 5000;
 constexpr int64_t ARMOR_START_DELAY_US = 10000;
 constexpr int64_t JITTER_MIN_DELAY_US = 1000;
-constexpr int64_t JITTER_GAMEPAD_DWELL_US = 4000;
+constexpr int64_t JITTER_GAMEPAD_DWELL_US = 2000;
 /* A relative mouse delta is an instantaneous displacement, but an XInput
- * stick value is angular velocity held for a complete controller frame and
- * then processed by Apex response/aim-assist. A direct angular conversion
- * therefore produces a visibly oversized shake in game. Keep the controller
- * pattern in a conservative 1152..1920-unit band while preserving the same
- * balanced outward/return cadence as the mouse path. */
-constexpr int16_t JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT = 384;
+ * stick value is angular velocity. Use a constant bipolar velocity with no
+ * random amplitude and no idle gap: it keeps recoil smoothing engaged for
+ * the full spray while its shorter dwell halves the visible excursion. */
+constexpr int16_t JITTER_GAMEPAD_STICK_AMPLITUDE = 3072;
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -78,10 +76,8 @@ struct ApexState {
     int64_t next_jitter_us = 0;
     uint32_t physical_mouse_generation = 0;
     uint32_t jitter_scheduler_seen_generation = 0;
-    int16_t gamepad_mouse_x = 0;
-    int16_t gamepad_mouse_y = 0;
-    bool gamepad_jitter_neutral_pending = false;
-    int64_t gamepad_jitter_neutral_us = 0;
+    int16_t gamepad_jitter_x = 0;
+    int16_t gamepad_jitter_y = 0;
     bool gamepad_output_pending = false;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
@@ -174,11 +170,9 @@ void reset_jitter_schedule()
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.next_jitter_us = 0;
-    state.gamepad_jitter_neutral_pending = false;
-    state.gamepad_jitter_neutral_us = 0;
-    if (state.gamepad_mouse_x != 0 || state.gamepad_mouse_y != 0) {
-        state.gamepad_mouse_x = 0;
-        state.gamepad_mouse_y = 0;
+    if (state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0) {
+        state.gamepad_jitter_x = 0;
+        state.gamepad_jitter_y = 0;
         state.gamepad_output_pending = true;
     }
 }
@@ -236,23 +230,16 @@ bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
         !jitter_gate_active() || now_us < state.next_jitter_us) {
         return false;
     }
-    const int16_t direction =
-        (state.jitter_cadence_index & 1U) == 0U ? -1 : 1;
     if (state.jitter_step == 1U) {
-        state.jitter_amplitude = static_cast<int16_t>(3U +
-            state.jitter_cadence_index % 3U);
-        *x = static_cast<int16_t>(direction * state.jitter_amplitude);
-        *y = static_cast<int16_t>(-*x);
+        *x = -JITTER_GAMEPAD_STICK_AMPLITUDE;
+        *y = 0;
         state.jitter_step = 2U;
-        state.next_jitter_us = now_us + JITTER_GAMEPAD_DWELL_US;
     } else {
-        *x = static_cast<int16_t>(-direction * state.jitter_amplitude);
-        *y = static_cast<int16_t>(-*x);
+        *x = JITTER_GAMEPAD_STICK_AMPLITUDE;
+        *y = 0;
         state.jitter_step = 1U;
-        ++state.jitter_cadence_index;
-        state.next_jitter_us = now_us + JITTER_GAMEPAD_DWELL_US +
-            static_cast<int64_t>(1U + state.jitter_cadence_index % 4U) * 1000;
     }
+    state.next_jitter_us = now_us + JITTER_GAMEPAD_DWELL_US;
     return true;
 }
 
@@ -525,7 +512,7 @@ void apex_runtime_reset()
                                       state.generated_mouse_buttons != 0;
     const bool gamepad_release_needed = runtime_initialized &&
         (keyboard_gamepad_target_bits() != 0U ||
-         state.gamepad_mouse_x != 0 || state.gamepad_mouse_y != 0);
+         state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0);
     state = ApexState{};
     runtime_initialized = true;
     for (size_t index = 0; index < apex_parameter_count(); ++index) {
@@ -827,30 +814,12 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
             state.jitter_step = 1;
             state.next_jitter_us = now_us;
         }
-        if (state.gamepad_jitter_neutral_pending &&
-            now_us >= state.gamepad_jitter_neutral_us) {
-            state.gamepad_jitter_neutral_pending = false;
-            state.gamepad_mouse_x = 0;
-            state.gamepad_mouse_y = 0;
+        int16_t next_x = 0;
+        int16_t next_y = 0;
+        if (take_due_gamepad_jitter_delta(now_us, &next_x, &next_y)) {
+            state.gamepad_jitter_x = next_x;
+            state.gamepad_jitter_y = next_y;
             changed = true;
-        } else {
-            int16_t delta_x = 0;
-            int16_t delta_y = 0;
-            const uint8_t previous_step = state.jitter_step;
-            if (take_due_gamepad_jitter_delta(now_us, &delta_x, &delta_y)) {
-                state.gamepad_mouse_x = delta_x;
-                state.gamepad_mouse_y = delta_y;
-                // A mouse return delta is instantaneous. A stick return is a
-                // velocity and must be held for exactly the same 1 ms as the
-                // outward phase, then explicitly centered during the random
-                // inter-cycle pause to prevent integrated aim drift.
-                if (previous_step == 2U) {
-                    state.gamepad_jitter_neutral_pending = true;
-                    state.gamepad_jitter_neutral_us =
-                        now_us + JITTER_GAMEPAD_DWELL_US;
-                }
-                changed = true;
-            }
         }
     }
 
@@ -863,10 +832,8 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
     /* Keep generated jitter as its own layer. gamepad_runtime composes each
      * phase with the current translated physical look vector, so user motion
      * remains authoritative without freezing either source. */
-    output->right_x = static_cast<int16_t>(
-        state.gamepad_mouse_x * JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT);
-    output->right_y = static_cast<int16_t>(
-        -state.gamepad_mouse_y * JITTER_GAMEPAD_STICK_PER_MOUSE_COUNT);
+    output->right_x = state.gamepad_jitter_x;
+    output->right_y = static_cast<int16_t>(-state.gamepad_jitter_y);
     output->target_bits = keyboard_gamepad_target_bits();
     output->pending = true;
     return true;

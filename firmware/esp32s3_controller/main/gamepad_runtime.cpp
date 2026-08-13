@@ -47,6 +47,61 @@ void compose_left_stick_physical_priority(
         selected_x, selected_y, 0, 0, radial_max, out_x, out_y);
 }
 
+void compose_symmetric_right_stick_overlay(
+    int16_t physical_x,
+    int16_t physical_y,
+    int16_t overlay_x,
+    int16_t overlay_y,
+    uint16_t radial_max,
+    int16_t *out_x,
+    int16_t *out_y)
+{
+    int16_t base_x = 0;
+    int16_t base_y = 0;
+    pm_gamepad_radial_compose(
+        physical_x, physical_y, 0, 0, radial_max, &base_x, &base_y);
+    if ((overlay_x == 0 && overlay_y == 0) || radial_max == 0U) {
+        *out_x = base_x;
+        *out_y = base_y;
+        return;
+    }
+
+    /* A normal radial clamp clips the outward jitter phase harder than its
+     * opposite phase when the user is already moving the mouse. That creates
+     * a non-zero average velocity and walks the camera away from its center.
+     * Find one common Q15 scale that fits both +overlay and -overlay inside
+     * the stick circle; consecutive bipolar phases then stay exactly centered
+     * around physical input. */
+    const int64_t limit_sq =
+        static_cast<int64_t>(radial_max) * radial_max;
+    uint32_t low = 0U;
+    uint32_t high = 32768U;
+    while (low < high) {
+        const uint32_t candidate = (low + high + 1U) / 2U;
+        const int32_t scaled_x = static_cast<int32_t>(
+            static_cast<int64_t>(overlay_x) * candidate / 32768);
+        const int32_t scaled_y = static_cast<int32_t>(
+            static_cast<int64_t>(overlay_y) * candidate / 32768);
+        const int64_t plus_x = static_cast<int32_t>(base_x) + scaled_x;
+        const int64_t plus_y = static_cast<int32_t>(base_y) + scaled_y;
+        const int64_t minus_x = static_cast<int32_t>(base_x) - scaled_x;
+        const int64_t minus_y = static_cast<int32_t>(base_y) - scaled_y;
+        const bool fits = plus_x * plus_x + plus_y * plus_y <= limit_sq &&
+                          minus_x * minus_x + minus_y * minus_y <= limit_sq;
+        if (fits) {
+            low = candidate;
+        } else {
+            high = candidate - 1U;
+        }
+    }
+    const int32_t fitted_x = static_cast<int32_t>(
+        static_cast<int64_t>(overlay_x) * low / 32768);
+    const int32_t fitted_y = static_cast<int32_t>(
+        static_cast<int64_t>(overlay_y) * low / 32768);
+    *out_x = static_cast<int16_t>(static_cast<int32_t>(base_x) + fitted_x);
+    *out_y = static_cast<int16_t>(static_cast<int32_t>(base_y) + fitted_y);
+}
+
 void compose_from_physical(const gamepad_runtime_t *runtime,
                            const pm_gamepad_physical_t *input,
                            pm_gamepad_state_t *output)
@@ -97,7 +152,7 @@ void compose_from_physical(const gamepad_runtime_t *runtime,
         &physical, &runtime->generated,
         runtime->mapping.radial_max,
         &output->left_x, &output->left_y);
-    pm_gamepad_radial_compose(
+    compose_symmetric_right_stick_overlay(
         physical.right_x, physical.right_y,
         runtime->generated.right_x, runtime->generated.right_y,
         runtime->mapping.radial_max,
