@@ -48,6 +48,8 @@ pub struct ApexSettings {
     pub armor_idle_ms: u32,
     pub jitter_stick_amplitude: u32,
     pub jitter_direction_ms: u32,
+    pub jitter_radial_size_percent: u32,
+    pub jitter_radial_inner_percent: u32,
 }
 
 impl Default for ApexSettings {
@@ -73,6 +75,8 @@ impl Default for ApexSettings {
             armor_idle_ms: 20,
             jitter_stick_amplitude: 8_192,
             jitter_direction_ms: 20,
+            jitter_radial_size_percent: 100,
+            jitter_radial_inner_percent: 50,
         }
     }
 }
@@ -146,6 +150,20 @@ impl ApexSettings {
                 }
                 self.jitter_direction_ms = direction_ms;
             }
+            25 => {
+                let Ok(radial_size) = value.parse::<u32>() else { return false };
+                if !(5..=100).contains(&radial_size) {
+                    return false;
+                }
+                self.jitter_radial_size_percent = radial_size;
+            }
+            26 => {
+                let Ok(radial_inner) = value.parse::<u32>() else { return false };
+                if radial_inner > 95 {
+                    return false;
+                }
+                self.jitter_radial_inner_percent = radial_inner;
+            }
             _ => return false,
         }
         true
@@ -155,6 +173,8 @@ impl ApexSettings {
         self.armor_idle_ms = self.armor_idle_ms.clamp(1, 1_000);
         self.jitter_stick_amplitude = self.jitter_stick_amplitude.clamp(256, 16_384);
         self.jitter_direction_ms = self.jitter_direction_ms.clamp(4, 80);
+        self.jitter_radial_size_percent = self.jitter_radial_size_percent.clamp(5, 100);
+        self.jitter_radial_inner_percent = self.jitter_radial_inner_percent.min(95);
         for bind in [
             &mut self.x1_bind,
             &mut self.x2_bind,

@@ -488,8 +488,9 @@ class DashboardView(context: Context) : View(context) {
         text(canvas, if (live?.keysReleased == false) "GENERATED KEYS ACTIVE" else "KEYS RELEASED", padding + dp(14f), y + dp(145f), 11f, if (live?.keysReleased == false) ACCENT else GREEN, true)
         y += liveHeight + dp(10f)
 
-        val rows = 19
-        val actionsHeight = dp(72f + rows * 38f)
+        val compactRows = 16
+        val settingRows = 5
+        val actionsHeight = dp(72f + compactRows * 38f + settingRows * 42f)
         card(canvas, padding, y, cardWidth, actionsHeight)
         sectionTitle(canvas, "APEX ACTIONS", padding + dp(14f), y + dp(25f))
         text(canvas, "Controller-owned action switches and physical bindings", padding + dp(14f), y + dp(47f), 10f, MUTED, false)
@@ -519,6 +520,10 @@ class DashboardView(context: Context) : View(context) {
         settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Jitter direction duration (ms, 4-80)", "c1.f24", 1.0)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Jitter radial size (% of amplitude, 5-100)", "c1.f25", 1.0)
+        row += dp(42f)
+        settingRow(canvas, padding, row, cardWidth, "Jitter minimum radius (% of size, 0-95)", "c1.f26", 1.0)
         row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Armor idle window (ms)", "c1.f21", 1.0)
         row += dp(42f)
@@ -719,7 +724,7 @@ class DashboardView(context: Context) : View(context) {
         if (key == "sensitivity" || key == "ads_sensitivity" || key == "fov" ||
             key == "humanizer_strength" || key == "hipfire_mult" ||
             key == "stp_crouch" || key == "stp_stand" || key == "c1.f21" ||
-            key == "c1.f23" || key == "c1.f24"
+            key == "c1.f23" || key == "c1.f24" || key == "c1.f25" || key == "c1.f26"
         ) {
             val controllerValue = snapshot.params[key]
             val displayValue = controllerValue?.let { displayParam(key) } ?: "—"

@@ -16,6 +16,8 @@ fn apex_defaults_do_not_construct_a_rust_profile_or_tremor() {
     assert!(!settings.jitter_enabled);
     assert_eq!(settings.jitter_stick_amplitude, 8_192);
     assert_eq!(settings.jitter_direction_ms, 20);
+    assert_eq!(settings.jitter_radial_size_percent, 100);
+    assert_eq!(settings.jitter_radial_inner_percent, 50);
     assert_eq!(settings.x1_bind, "Mouse 4");
     assert_eq!(settings.x2_bind, "Mouse 5");
 }
@@ -60,10 +62,16 @@ fn neutral_apex_parameter_validation_rejects_invalid_controller_values() {
     assert_eq!(settings.resolution, ApexResolution::R1920x1080);
     assert!(!settings.apply_neutral_parameter("c1.f23", "255"));
     assert!(!settings.apply_neutral_parameter("c1.f24", "81"));
+    assert!(!settings.apply_neutral_parameter("c1.f25", "4"));
+    assert!(!settings.apply_neutral_parameter("c1.f26", "96"));
     assert!(settings.apply_neutral_parameter("c1.f23", "4096"));
     assert!(settings.apply_neutral_parameter("c1.f24", "12"));
+    assert!(settings.apply_neutral_parameter("c1.f25", "60"));
+    assert!(settings.apply_neutral_parameter("c1.f26", "70"));
     assert_eq!(settings.jitter_stick_amplitude, 4_096);
     assert_eq!(settings.jitter_direction_ms, 12);
+    assert_eq!(settings.jitter_radial_size_percent, 60);
+    assert_eq!(settings.jitter_radial_inner_percent, 70);
 }
 
 #[test]

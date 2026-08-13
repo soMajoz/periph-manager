@@ -1039,6 +1039,32 @@ impl PeriphDashboard {
             }
         });
         ui.horizontal(|ui| {
+            ui.label(RichText::new("Radial size (% of amplitude)").size(13.5).strong().color(TEXT));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.jitter_radial_size_percent)
+                        .range(5..=100)
+                        .speed(1),
+                )
+                .changed()
+            {
+                changed.push((25, settings.jitter_radial_size_percent.to_string()));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Minimum radius (% of size)").size(13.5).strong().color(TEXT));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.jitter_radial_inner_percent)
+                        .range(0..=95)
+                        .speed(1),
+                )
+                .changed()
+            {
+                changed.push((26, settings.jitter_radial_inner_percent.to_string()));
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Armor idle window (ms)")
                     .size(13.5)

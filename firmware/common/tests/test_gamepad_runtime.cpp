@@ -494,7 +494,7 @@ static void test_jitter_stays_centered_near_physical_stick_boundary(void) {
 
         // Clipping only the outward half creates drift. Both fitted phases
         // must remain centered around the user's physical look vector at
-        // the vertical amplitude used by the continuous jitter cycle.
+        // each component amplitude used by the continuous radial jitter.
         const int32_t center_x =
             static_cast<int32_t>(positive.right_x) + negative.right_x;
         const int32_t center_y =

@@ -6,7 +6,7 @@
 
 static void test_complete_effective_catalog(void)
 {
-    assert(apex_parameter_count() == 19u);
+    assert(apex_parameter_count() == 21u);
 
     const apex_parameter_definition_t *first = apex_parameter_find(6u);
     const apex_parameter_definition_t *x1 = apex_parameter_find(12u);
@@ -14,6 +14,8 @@ static void test_complete_effective_catalog(void)
     const apex_parameter_definition_t *resolution = apex_parameter_find(22u);
     const apex_parameter_definition_t *jitter_amplitude = apex_parameter_find(23u);
     const apex_parameter_definition_t *jitter_direction = apex_parameter_find(24u);
+    const apex_parameter_definition_t *jitter_radial_size = apex_parameter_find(25u);
+    const apex_parameter_definition_t *jitter_radial_inner = apex_parameter_find(26u);
 
     assert(first != NULL);
     assert(strcmp(first->storage_key, "apex_e_action") == 0);
@@ -35,8 +37,16 @@ static void test_complete_effective_catalog(void)
     assert(strcmp(jitter_direction->storage_key,
                   "apex_jitter_direction_ms") == 0);
     assert(strcmp(jitter_direction->default_value, "20") == 0);
+    assert(jitter_radial_size != NULL);
+    assert(strcmp(jitter_radial_size->storage_key,
+                  "apex_jitter_radial_size_percent") == 0);
+    assert(strcmp(jitter_radial_size->default_value, "100") == 0);
+    assert(jitter_radial_inner != NULL);
+    assert(strcmp(jitter_radial_inner->storage_key,
+                  "apex_jitter_radial_inner_percent") == 0);
+    assert(strcmp(jitter_radial_inner->default_value, "50") == 0);
     assert(apex_parameter_find(5u) == NULL);
-    assert(apex_parameter_find(25u) == NULL);
+    assert(apex_parameter_find(27u) == NULL);
 }
 
 static void test_catalog_is_unique_and_ascending(void)

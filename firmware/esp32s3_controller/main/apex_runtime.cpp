@@ -41,14 +41,17 @@ constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MIN = 256;
 constexpr uint16_t JITTER_GAMEPAD_AMPLITUDE_MAX = 16384;
 constexpr uint16_t JITTER_GAMEPAD_DIRECTION_MS_MIN = 4;
 constexpr uint16_t JITTER_GAMEPAD_DIRECTION_MS_MAX = 80;
-/* Knoqd's controller demonstration does not copy the Mouse-mode circle: he
- * repeatedly moves the right stick up and down. XInput stick values are
- * angular velocities, so a 4 ms opposite pair can be averaged away before
- * Apex samples it. The controller-owned amplitude and direction dwell are
- * tunable hot parameters; defaults hold each direction for five 4 ms frames
- * at 25 percent stick. Every following phase remains the exact inverse, so
- * changing either value cannot introduce center drift. Mouse-mode jitter does
- * not read these controller-only fields. */
+constexpr uint8_t JITTER_GAMEPAD_RADIAL_SIZE_PERCENT_MIN = 5;
+constexpr uint8_t JITTER_GAMEPAD_RADIAL_SIZE_PERCENT_MAX = 100;
+constexpr uint8_t JITTER_GAMEPAD_RADIAL_INNER_PERCENT_MAX = 95;
+constexpr int16_t JITTER_GAMEPAD_SAMPLE_RADIUS = 127;
+constexpr uint32_t JITTER_GAMEPAD_SEQUENCE_SEED = 0x6D2B79F5u;
+/* XInput stick values are angular velocities. Each pseudo-random point in the
+ * configured circle therefore remains active for one direction dwell and is
+ * followed by its exact inverse for the same dwell. The camera returns to the
+ * original center after every pair, while successive pairs cover different
+ * directions and radii. Mouse-mode jitter does not read these controller-only
+ * fields. */
 constexpr int16_t ARMOR_MOVE_X[] = {-580, 0, 0, 0};
 constexpr int16_t ARMOR_MOVE_Y[] = {14, 58, 108, 102};
 constexpr int64_t ARMOR_GAP_US[] = {13000, 14000, 15000, 16000};
@@ -76,11 +79,12 @@ struct ApexState {
     uint16_t armor_idle_ms = 20;
     uint16_t gamepad_jitter_amplitude = 8192;
     uint16_t gamepad_jitter_direction_ms = 20;
+    uint8_t gamepad_jitter_radial_size_percent = 100;
+    uint8_t gamepad_jitter_radial_inner_percent = 50;
     uint8_t resolution = 0;
     bool jitter_engaged = false;
     uint8_t jitter_step = 0;
     uint8_t gamepad_jitter_phase = 0;
-    uint8_t gamepad_jitter_pair_index = 0;
     uint8_t jitter_cadence_index = 0;
     int16_t jitter_amplitude = 3;
     int64_t next_jitter_us = 0;
@@ -88,6 +92,9 @@ struct ApexState {
     uint32_t jitter_scheduler_seen_generation = 0;
     int16_t gamepad_jitter_x = 0;
     int16_t gamepad_jitter_y = 0;
+    int16_t gamepad_jitter_pair_x = 0;
+    int16_t gamepad_jitter_pair_y = 0;
+    uint32_t gamepad_jitter_sequence = JITTER_GAMEPAD_SEQUENCE_SEED;
     bool gamepad_output_pending = false;
     int64_t last_nonzero_mouse_us = 0;
     bool armor_active = false;
@@ -180,7 +187,8 @@ void reset_jitter_schedule()
     state.jitter_engaged = false;
     state.jitter_step = 0;
     state.gamepad_jitter_phase = 0;
-    state.gamepad_jitter_pair_index = 0;
+    state.gamepad_jitter_pair_x = 0;
+    state.gamepad_jitter_pair_y = 0;
     state.next_jitter_us = 0;
     if (state.gamepad_jitter_x != 0 || state.gamepad_jitter_y != 0) {
         state.gamepad_jitter_x = 0;
@@ -236,25 +244,97 @@ bool take_due_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
     return true;
 }
 
+uint32_t next_gamepad_jitter_sequence_word()
+{
+    uint32_t word = state.gamepad_jitter_sequence;
+    word ^= word << 13U;
+    word ^= word >> 17U;
+    word ^= word << 5U;
+    state.gamepad_jitter_sequence = word;
+    return word;
+}
+
+int16_t decode_gamepad_jitter_sample(uint8_t raw)
+{
+    const int16_t sample = raw <= 127U
+        ? static_cast<int16_t>(raw)
+        : static_cast<int16_t>(static_cast<int16_t>(raw) - 256);
+    return sample == -128 ? -127 : sample;
+}
+
+int16_t scale_gamepad_jitter_sample(int16_t sample, uint16_t radius)
+{
+    int32_t scaled = static_cast<int32_t>(sample) * radius;
+    scaled += scaled >= 0 ? JITTER_GAMEPAD_SAMPLE_RADIUS / 2
+                          : -JITTER_GAMEPAD_SAMPLE_RADIUS / 2;
+    return static_cast<int16_t>(scaled / JITTER_GAMEPAD_SAMPLE_RADIUS);
+}
+
+void choose_gamepad_jitter_pair()
+{
+    const int16_t minimum_sample = static_cast<int16_t>(
+        (static_cast<uint16_t>(JITTER_GAMEPAD_SAMPLE_RADIUS) *
+         state.gamepad_jitter_radial_inner_percent + 99U) / 100U);
+    const int32_t minimum_squared =
+        static_cast<int32_t>(minimum_sample) * minimum_sample;
+    constexpr int32_t kMaximumSquared =
+        static_cast<int32_t>(JITTER_GAMEPAD_SAMPLE_RADIUS) *
+        JITTER_GAMEPAD_SAMPLE_RADIUS;
+
+    int16_t sample_x = JITTER_GAMEPAD_SAMPLE_RADIUS;
+    int16_t sample_y = 0;
+    bool accepted = false;
+    for (uint8_t attempt = 0; attempt < 32U; ++attempt) {
+        const uint32_t word = next_gamepad_jitter_sequence_word();
+        const int16_t candidate_x = decode_gamepad_jitter_sample(
+            static_cast<uint8_t>(word));
+        const int16_t candidate_y = decode_gamepad_jitter_sample(
+            static_cast<uint8_t>(word >> 8U));
+        const int32_t squared =
+            static_cast<int32_t>(candidate_x) * candidate_x +
+            static_cast<int32_t>(candidate_y) * candidate_y;
+        if (squared > 0 && squared <= kMaximumSquared &&
+            squared >= minimum_squared) {
+            sample_x = candidate_x;
+            sample_y = candidate_y;
+            accepted = true;
+            break;
+        }
+    }
+    if (!accepted) {
+        const uint32_t word = next_gamepad_jitter_sequence_word();
+        switch (word & 3U) {
+            case 0U: sample_x = JITTER_GAMEPAD_SAMPLE_RADIUS; sample_y = 0; break;
+            case 1U: sample_x = 0; sample_y = JITTER_GAMEPAD_SAMPLE_RADIUS; break;
+            case 2U: sample_x = -JITTER_GAMEPAD_SAMPLE_RADIUS; sample_y = 0; break;
+            default: sample_x = 0; sample_y = -JITTER_GAMEPAD_SAMPLE_RADIUS; break;
+        }
+    }
+
+    const uint16_t outer_radius = static_cast<uint16_t>(
+        (static_cast<uint32_t>(state.gamepad_jitter_amplitude) *
+         state.gamepad_jitter_radial_size_percent + 50U) / 100U);
+    state.gamepad_jitter_pair_x =
+        scale_gamepad_jitter_sample(sample_x, outer_radius);
+    state.gamepad_jitter_pair_y =
+        scale_gamepad_jitter_sample(sample_y, outer_radius);
+}
+
 bool take_due_gamepad_jitter_delta(int64_t now_us, int16_t *x, int16_t *y)
 {
     if (x == nullptr || y == nullptr || !state.jitter_engaged ||
         !jitter_gate_active() || now_us < state.next_jitter_us) {
         return false;
     }
-    *x = 0;
-    int16_t direction = (state.gamepad_jitter_pair_index & 1U) == 0U
-        ? 1
-        : -1;
-    if (state.gamepad_jitter_phase != 0U) {
-        direction = static_cast<int16_t>(-direction);
-    }
-    *y = static_cast<int16_t>(static_cast<int32_t>(direction) *
-                              state.gamepad_jitter_amplitude);
-    state.gamepad_jitter_phase ^= 1U;
     if (state.gamepad_jitter_phase == 0U) {
-        ++state.gamepad_jitter_pair_index;
+        choose_gamepad_jitter_pair();
+        *x = state.gamepad_jitter_pair_x;
+        *y = state.gamepad_jitter_pair_y;
+    } else {
+        *x = static_cast<int16_t>(-state.gamepad_jitter_pair_x);
+        *y = static_cast<int16_t>(-state.gamepad_jitter_pair_y);
     }
+    state.gamepad_jitter_phase ^= 1U;
     state.next_jitter_us = now_us +
         static_cast<int64_t>(state.gamepad_jitter_direction_ms) * 1000;
     return true;
@@ -605,6 +685,31 @@ bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
             if (state.joystick_output) reset_jitter_schedule();
             break;
         }
+        case 25: {
+            char *end = nullptr;
+            const long radial_size = strtol(value, &end, 10);
+            if (end == value || *end != '\0' ||
+                radial_size < JITTER_GAMEPAD_RADIAL_SIZE_PERCENT_MIN ||
+                radial_size > JITTER_GAMEPAD_RADIAL_SIZE_PERCENT_MAX) {
+                return false;
+            }
+            state.gamepad_jitter_radial_size_percent =
+                static_cast<uint8_t>(radial_size);
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        }
+        case 26: {
+            char *end = nullptr;
+            const long radial_inner = strtol(value, &end, 10);
+            if (end == value || *end != '\0' || radial_inner < 0 ||
+                radial_inner > JITTER_GAMEPAD_RADIAL_INNER_PERCENT_MAX) {
+                return false;
+            }
+            state.gamepad_jitter_radial_inner_percent =
+                static_cast<uint8_t>(radial_inner);
+            if (state.joystick_output) reset_jitter_schedule();
+            break;
+        }
         case 12: case 13: case 14: case 15: case 16:
         case 17: case 18: case 19: case 20:
             copy_binding(static_cast<size_t>(field_id - 12), value);
@@ -655,7 +760,8 @@ void apex_runtime_on_mouse_report(uint8_t buttons, int32_t dx, int32_t dy,
             // visible one-way camera step, so begin with the balanced pair.
             state.jitter_step = 0;
             state.gamepad_jitter_phase = 0;
-            state.gamepad_jitter_pair_index = 0;
+            state.gamepad_jitter_pair_x = 0;
+            state.gamepad_jitter_pair_y = 0;
             state.next_jitter_us = state.last_now_us;
         }
         if (!joystick_output) {
@@ -857,7 +963,8 @@ bool apex_runtime_take_gamepad_output(int64_t now_us,
         if (!state.jitter_engaged) {
             state.jitter_engaged = true;
             state.gamepad_jitter_phase = 0;
-            state.gamepad_jitter_pair_index = 0;
+            state.gamepad_jitter_pair_x = 0;
+            state.gamepad_jitter_pair_y = 0;
             state.next_jitter_us = now_us;
         }
         int16_t next_x = 0;

@@ -20,6 +20,8 @@ static const apex_parameter_definition_t DEFINITIONS[] = {
     {22u, "apex_resolution", "1920x1080"},
     {23u, "apex_jitter_stick_amplitude", "8192"},
     {24u, "apex_jitter_direction_ms", "20"},
+    {25u, "apex_jitter_radial_size_percent", "100"},
+    {26u, "apex_jitter_radial_inner_percent", "50"},
 };
 
 size_t apex_parameter_count(void)

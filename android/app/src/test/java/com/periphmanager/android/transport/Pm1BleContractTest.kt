@@ -185,6 +185,7 @@ class Pm1BleContractTest {
             "c1.f20" to "Wheel Up", "c1.f21" to "20",
             "c1.f22" to "1920x1080",
             "c1.f23" to "8192", "c1.f24" to "20",
+            "c1.f25" to "100", "c1.f26" to "50",
         )
         Pm1MemoryRig(initialParams = apexParams).use { rig ->
             val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
@@ -192,13 +193,15 @@ class Pm1BleContractTest {
             try {
                 repository.attach(rig.client)
                 val synchronized = snapshots.awaitSnapshot { it.connected && !it.synchronizing }
-                assertEquals(19, synchronized.params.size)
+                assertEquals(21, synchronized.params.size)
                 assertEquals("Mouse 4", synchronized.params["c1.f12"])
                 assertEquals("Caps Lock", synchronized.params["c1.f14"])
                 assertEquals("Wheel Up", synchronized.params["c1.f20"])
                 assertEquals("1920x1080", synchronized.params["c1.f22"])
                 assertEquals("8192", synchronized.params["c1.f23"])
                 assertEquals("20", synchronized.params["c1.f24"])
+                assertEquals("100", synchronized.params["c1.f25"])
+                assertEquals("50", synchronized.params["c1.f26"])
             } finally {
                 repository.close()
             }

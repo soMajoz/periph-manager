@@ -312,6 +312,8 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             "c1.f21" -> 1.0..1000.0
             "c1.f23" -> 256.0..16384.0
             "c1.f24" -> 4.0..80.0
+            "c1.f25" -> 5.0..100.0
+            "c1.f26" -> 0.0..95.0
             else -> null
         }
         if (numericRange == null) {
