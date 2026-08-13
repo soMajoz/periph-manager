@@ -938,6 +938,22 @@ static void send_mouse_packet(const MouseEvent &event)
     }
 }
 
+static void send_apex_mouse_packet(const MouseEvent &event,
+                                   bool joystick_mode)
+{
+    if (joystick_mode) {
+        // Physical mouse motion is intentionally consumed by the right-stick
+        // translator in Joystick mode. Steam-pattern motion is already a
+        // generated layer and must reach the permanent HID mouse interface
+        // beside XInput instead of being discarded by the physical legacy
+        // passthrough gate.
+        (void)send_mouse_packet_unchecked(event);
+        return;
+    }
+    // Preserve the established Mouse-mode jitter path unchanged.
+    send_mouse_packet(event);
+}
+
 static void gamepad_runtime_on_keyboard_report(
     const pm_hid_keyboard_report_t &report)
 {
@@ -1913,11 +1929,13 @@ static void mouse_uart_task(void *)
             if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
                 const uint8_t physical_buttons =
                     current_physical_buttons.load(std::memory_order_relaxed);
-                send_mouse_packet({MOUSE_EVENT_REPORT,
-                                   static_cast<uint8_t>(physical_buttons |
-                                                        release.generated_buttons),
-                                   release.x, release.y, 0, 0,
-                                   MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
+                send_apex_mouse_packet(
+                    {MOUSE_EVENT_REPORT,
+                     static_cast<uint8_t>(physical_buttons |
+                                          release.generated_buttons),
+                     release.x, release.y, 0, 0,
+                     MOUSE_FLAG_REPORT_PROTOCOL, now_us, false},
+                    joystick_mode);
             }
         }
         apex_was_active = apex_active;
@@ -1957,8 +1975,14 @@ static void mouse_uart_task(void *)
                 output_buttons | apex_output.generated_buttons);
         }
         if (has_macro_event) {
-            send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, macro_x, macro_y, 0, 0,
-                               MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});
+            const MouseEvent generated_event = {
+                MOUSE_EVENT_REPORT, output_buttons, macro_x, macro_y, 0, 0,
+                MOUSE_FLAG_REPORT_PROTOCOL, now_us, false};
+            if (apex_active) {
+                send_apex_mouse_packet(generated_event, joystick_mode);
+            } else {
+                send_mouse_packet(generated_event);
+            }
         } else if (output_buttons_changed) {
             send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, 0, 0, 0, 0,
                                MOUSE_FLAG_REPORT_PROTOCOL, now_us, false});

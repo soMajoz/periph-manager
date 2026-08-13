@@ -95,7 +95,17 @@ fn joystick_apex_can_layer_the_vdf_mouse_pattern_without_replacing_physical_look
     assert!(scheduled.contains("if (joystick_mode)"));
     assert!(scheduled.contains("apex_runtime_take_gamepad_output"));
     assert!(scheduled.contains("apex_runtime_take_scheduled_mouse_output"));
-    assert!(scheduled.contains("send_mouse_packet"));
+    assert!(scheduled.contains("send_apex_mouse_packet"));
+
+    let apex_mouse_sender = main
+        .split("static void send_apex_mouse_packet")
+        .nth(1)
+        .and_then(|tail| tail.split("static void gamepad_runtime_on_keyboard_report").next())
+        .expect("dedicated Apex mouse sender should exist");
+    assert!(apex_mouse_sender.contains("if (joystick_mode)"));
+    assert!(apex_mouse_sender.contains("send_mouse_packet_unchecked"));
+    assert!(apex_mouse_sender.contains("send_mouse_packet(event)"));
+    assert!(main.matches("send_apex_mouse_packet").count() >= 3);
 }
 
 #[test]
