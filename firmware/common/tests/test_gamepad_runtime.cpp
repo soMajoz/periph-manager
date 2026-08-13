@@ -472,12 +472,12 @@ static void test_jitter_stays_centered_near_physical_stick_boundary(void) {
     runtime.physical_look_x = 32000;
     runtime.physical_look_y = 0;
 
-    const int16_t amplitudes[] = {3072, 4096, 5120};
+    const int16_t amplitudes[] = {12288};
     for (const int16_t amplitude : amplitudes) {
         pm_gamepad_state_t positive;
         pm_gamepad_state_t negative;
         ApexGamepadOutput jitter = {};
-        jitter.right_x = amplitude;
+        jitter.right_x = 0;
         jitter.right_y = amplitude;
         jitter.pending = true;
         assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
@@ -485,7 +485,7 @@ static void test_jitter_stays_centered_near_physical_stick_boundary(void) {
         positive = decode_gamepad(output);
         complete(&runtime, output);
 
-        jitter.right_x = static_cast<int16_t>(-amplitude);
+        jitter.right_x = 0;
         jitter.right_y = static_cast<int16_t>(-amplitude);
         assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
         output = take_output(&runtime);
@@ -494,7 +494,7 @@ static void test_jitter_stays_centered_near_physical_stick_boundary(void) {
 
         // Clipping only the outward half creates drift. Both fitted phases
         // must remain centered around the user's physical look vector at
-        // every amplitude used by the continuous jitter cycle.
+        // the vertical amplitude used by the continuous jitter cycle.
         const int32_t center_x =
             static_cast<int32_t>(positive.right_x) + negative.right_x;
         const int32_t center_y =

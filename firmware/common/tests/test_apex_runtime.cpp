@@ -390,55 +390,46 @@ void test_joystick_jitter_has_frame_dwell_and_gate_release()
     assert(apex_runtime_apply_parameter(7, "1"));
 
     physical_mouse_joystick(3, 4, -2, 0, 0);
-    // Joystick mode mirrors the proven Mouse-mode diagonal outward/return
-    // effect. Every phase is held for one complete 4 ms controller frame and
-    // every pair is an exact inverse with no neutral gap while LMB+RMB remain
-    // held. Pair order alternates so a fixed-rate game sampler cannot always
-    // favor the same first direction.
-    constexpr int16_t kThreeCounts = 3072;
-    constexpr int16_t kFourCounts = 4096;
-    constexpr int16_t kFiveCounts = 5120;
-    const int16_t expected[][2] = {
-        {-kThreeCounts, -kThreeCounts},
-        {kThreeCounts, kThreeCounts},
-        {kFourCounts, kFourCounts},
-        {-kFourCounts, -kFourCounts},
-        {-kFiveCounts, -kFiveCounts},
-        {kFiveCounts, kFiveCounts},
-        {kThreeCounts, kThreeCounts},
-        {-kThreeCounts, -kThreeCounts},
-        {-kFourCounts, -kFourCounts},
-        {kFourCounts, kFourCounts},
-        {kFiveCounts, kFiveCounts},
-        {-kFiveCounts, -kFiveCounts},
+    // The controller technique is a vertical right-stick spam, not the
+    // Mouse-mode diagonal circle. Each direction must survive sixteen 4 ms
+    // controller frames so Apex observes it, then the exact inverse phase
+    // keeps the integrated center at zero.
+    constexpr int16_t kVerticalAmplitude = 12288;
+    constexpr int64_t kHalfCycleUs = 64000;
+    const int16_t expected_y[] = {
+        -kVerticalAmplitude, kVerticalAmplitude,
+        -kVerticalAmplitude, kVerticalAmplitude,
     };
     int32_t integrated_x = 0;
     int32_t integrated_y = 0;
-    for (size_t index = 0; index < sizeof(expected) / sizeof(expected[0]);
-         ++index) {
-        const int64_t now_us = static_cast<int64_t>(index) * 4000;
+    for (size_t index = 0;
+         index < sizeof(expected_y) / sizeof(expected_y[0]); ++index) {
+        const int64_t now_us = static_cast<int64_t>(index) * kHalfCycleUs;
         ApexGamepadOutput output = {};
         assert(apex_runtime_take_gamepad_output(now_us, &output));
         assert(output.pending);
-        assert(output.right_x == expected[index][0]);
-        assert(output.right_y == expected[index][1]);
-        assert(output.right_x != 0 && output.right_y != 0);
+        assert(output.right_x == 0);
+        assert(output.right_y == expected_y[index]);
+        assert(output.right_y > 8689 || output.right_y < -8689);
         integrated_x += output.right_x;
         integrated_y += output.right_y;
         if ((index & 1U) != 0U) {
             assert(integrated_x == 0);
             assert(integrated_y == 0);
         }
-        if (index + 1U < sizeof(expected) / sizeof(expected[0])) {
-            expect_no_gamepad_output(now_us + 3999);
+        if (index + 1U < sizeof(expected_y) / sizeof(expected_y[0])) {
+            expect_no_gamepad_output(now_us + kHalfCycleUs - 1);
         }
     }
 
     // Releasing either gate button must publish the physical-only state by
     // clearing the generated right-stick overlay exactly once.
-    physical_mouse_joystick(1, 9, 7, 0, 44001);
-    expect_gamepad_output(44001, 0, 0, 0);
-    expect_no_gamepad_output(48000);
+    constexpr int64_t kReleaseUs =
+        static_cast<int64_t>(sizeof(expected_y) / sizeof(expected_y[0])) *
+        kHalfCycleUs + 1;
+    physical_mouse_joystick(1, 9, 7, 0, kReleaseUs);
+    expect_gamepad_output(kReleaseUs, 0, 0, 0);
+    expect_no_gamepad_output(kReleaseUs + kHalfCycleUs);
 }
 
 void test_joystick_jitter_long_hold_never_accumulates_center_drift()
@@ -449,25 +440,26 @@ void test_joystick_jitter_long_hold_never_accumulates_center_drift()
 
     constexpr size_t kPairs = 1000;
     for (size_t pair = 0; pair < kPairs; ++pair) {
-        const int64_t outward_us = static_cast<int64_t>(pair) * 8000;
+        const int64_t outward_us = static_cast<int64_t>(pair) * 128000;
         ApexGamepadOutput outward = {};
         ApexGamepadOutput returning = {};
         assert(apex_runtime_take_gamepad_output(outward_us, &outward));
         assert(outward.pending);
-        assert(outward.right_x != 0 && outward.right_x == outward.right_y);
-        expect_no_gamepad_output(outward_us + 3999);
+        assert(outward.right_x == 0);
+        assert(outward.right_y == -12288);
+        expect_no_gamepad_output(outward_us + 63999);
 
         assert(apex_runtime_take_gamepad_output(
-            outward_us + 4000, &returning));
+            outward_us + 64000, &returning));
         assert(returning.pending);
         assert(returning.right_x == -outward.right_x);
         assert(returning.right_y == -outward.right_y);
-        expect_no_gamepad_output(outward_us + 7999);
+        expect_no_gamepad_output(outward_us + 127999);
     }
 
     physical_mouse_joystick(1, 0, 0, 0,
-                            static_cast<int64_t>(kPairs) * 8000);
-    expect_gamepad_output(static_cast<int64_t>(kPairs) * 8000,
+                            static_cast<int64_t>(kPairs) * 128000);
+    expect_gamepad_output(static_cast<int64_t>(kPairs) * 128000,
                           0, 0, 0);
 }
 
