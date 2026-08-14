@@ -1,55 +1,61 @@
-# Extended Kinematic Motion Design
+# Rust Trajectory Humanization Design
 
 ## Goal
 
-Add a deterministic velocity/acceleration envelope to the ESP32-S3 trajectory
-runtime while keeping the controller the only execution authority. The PC
-preview uses the same scalar trajectory specification, but never sends motion
-steps to the device.
+Add bounded trajectory variation to the ESP32-S3 Rust recoil runtime while
+keeping the controller the only execution authority. The PC mirror exists for
+verification and never sends trajectory steps to the device.
 
 ## Motion model
 
-Each shot keeps its existing target displacement `(target_x, target_y)` and
-duration. The normalized progress `u` is transformed with a symmetric
-smoothstep envelope `s(u) = u²(3 - 2u)`. The velocity envelope is the
-derivative of that curve and therefore starts and ends at zero. Tremor is added
-as a bounded, deterministic two-axis offset before converting the position to
-integer HID deltas. At `u = 1`, the tremor offset is forced to zero and the
-position is forced to the exact target, so every shot preserves its baseline
-displacement.
+This is not the classic WindMouse algorithm and does not use its gravity/wind
+cursor simulation. The active runtime uses cubic Hermite segments. The end
+velocity of one recoil-table segment becomes the start velocity of the next,
+which removes the artificial velocity reset at point boundaries. A bounded
+10 Hz two-axis tremor is multiplied by an envelope that is exactly zero at
+both ends, so it cannot change a segment endpoint.
 
-The interpolation window is the complete `shot_period_ms`, not only the
-weapon's `attack_ms`. The former attack/pause split is therefore converted into
-one continuous path; the next shot begins on the next 1 ms cadence tick. The
-desktop preview distributes any fractional remainder across neighboring
-steps, so no single boundary step becomes a visible pause.
+The interpolation window is the complete `shot_period_ms`, not only the old
+`attack_ms` window. The next segment begins on the next 1 ms cadence tick.
 
-The envelope is enabled by the existing `humanizer_enabled` setting and its
-bounded `humanizer_strength`. No random source, heap allocation, or additional
-transport round trip is introduced.
+## Recoil-table endpoint randomization
+
+Before each spray, the controller precomputes one two-axis offset per table
+endpoint in a fixed 512-entry array. A point is sampled inside a disk; its
+maximum radius is:
+
+`(0.75 + 0.75 × strength) × (0.15 + 0.85 × smootherstep(spray progress))`
+
+With the allowed strength range `0.1..2.0`, the late-spray radius is at most
+2.25 integer HID units. Early points use only 15 percent of that bound.
+Offsets are applied to absolute cumulative endpoints, not added to each shot's
+delta, so they cannot accumulate into a random walk or progressively move the
+whole table away from its baseline. A new seed is used for every spray.
+
+Precomputation runs once in the existing start-delay window and never in the
+1 ms motion tick. It uses fixed storage, xorshift32 and rejection sampling;
+there is no heap allocation, system RNG call, or transport round trip.
 
 ## Accuracy and performance metrics
 
-Host tests compare baseline and extended trajectories per shot:
+Host and native tests verify:
 
-- exact final displacement equality;
-- bounded maximum intermediate deviation;
-- unchanged shot count and timing;
-- zero deviation when the setting is disabled.
+- exact Hermite segment endpoints and velocity continuity;
+- bounded intermediate tremor;
+- endpoint randomization within its per-shot disk;
+- increasing statistical spread later in a spray;
+- no cumulative random-walk drift;
+- unchanged behavior when trajectory humanization is disabled.
 
-The ESP32 runtime records the maximum calculation time in microseconds, number
-of late ticks, and total measured ticks in RAM. `T` reports these values as
-optional fields in `PM1 RUNTIME`; legacy clients ignore the extra fields. The
-acceptance budget is a calculation below 100 µs per tick on ESP32-S3 with no
-late tick at the configured 1 ms cadence in the deterministic benchmark.
+The ESP32 runtime records tick time, late ticks and precomputation time in RAM.
+`T` reports `kin_*` and `rand_prepare_*`; `KIN BENCH` also reports
+`prepare_512_us`. The acceptance budget remains below 100 microseconds for an
+active trajectory tick. Legacy clients ignore the extra fields.
 
-## Target measurement
-
-The flashed ESP32-S3 was measured with `KIN BENCH 512`: 512 iterations took
-6168 microseconds in total, the slowest measured calculation was 76
-microseconds, and zero iterations exceeded the 100 microsecond budget. The
-benchmark checksum was 9216.079; it is retained to prevent the compiler from
-removing the trajectory work.
+The earlier benchmark measured a retired smootherstep helper and therefore is
+not evidence for the active path. The current benchmark calls the same Hermite
+function as live execution and separately times preparation of all 512 random
+offsets. On-device values must be collected after flashing the current build.
 
 ## Compatibility
 

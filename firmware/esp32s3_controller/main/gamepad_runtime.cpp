@@ -277,6 +277,9 @@ bool prepare_gamepad_frame(gamepad_runtime_t *runtime,
         }
         runtime->inflight_uses_mailbox = true;
     }
+    if (!runtime->xinput_enabled) {
+        flags |= PM_GAMEPAD_FRAME_FLAG_XINPUT_DISABLED;
+    }
     if (!pm_gamepad_frame_encode(runtime->sequence, flags, &state,
                                  frame->gamepad_frame)) {
         runtime->inflight_uses_release = false;
@@ -299,6 +302,7 @@ void gamepad_runtime_init(gamepad_runtime_t *runtime, bool joystick)
     apex_look_translator_init(&runtime->look_translator);
     pm_gamepad_mapping_defaults(&runtime->mapping);
     pm_gamepad_mailbox_init(&runtime->mailbox);
+    runtime->xinput_enabled = true;
     const pm_gamepad_state_t neutral = {};
     (void)pm_gamepad_mailbox_publish(
         &runtime->mailbox, &neutral,
@@ -503,11 +507,6 @@ bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
     }
 
     pm_gamepad_mapping_apply(&runtime->mapping, &sources, &generated);
-    pm_gamepad_radial_compose(
-        generated.right_x, generated.right_y,
-        output->right_x, output->right_y,
-        runtime->mapping.radial_max,
-        &generated.right_x, &generated.right_y);
     return gamepad_runtime_set_generated_layer(runtime, &generated);
 }
 
@@ -526,6 +525,33 @@ bool gamepad_runtime_set_inventory_layer(gamepad_runtime_t *runtime,
     runtime->physical_look_y = 0;
     runtime->wheel_release_pending = false;
     return publish_effective(runtime);
+}
+
+bool gamepad_runtime_set_xinput_enabled(gamepad_runtime_t *runtime,
+                                        bool enabled)
+{
+    if (runtime == nullptr) return false;
+    if (runtime->xinput_enabled == enabled) return true;
+
+    const pm_gamepad_state_t neutral = {};
+    gamepad_runtime_t candidate = *runtime;
+    clear_inflight(&candidate);
+    candidate.xinput_enabled = enabled;
+    candidate.release_pending = false;
+    memset(&candidate.release_state, 0, sizeof(candidate.release_state));
+    pm_gamepad_mailbox_init(&candidate.mailbox);
+    if (!pm_gamepad_mailbox_publish(
+            &candidate.mailbox, &neutral,
+            PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER)) {
+        return false;
+    }
+    // The barrier is deliberately the only immediately queued state. After
+    // re-enumeration the normal 20 ms keepalive republishes the current
+    // physical state in Joystick mode; Mouse mode remains neutral.
+    candidate.keepalive_clock_known = false;
+    candidate.last_keepalive_ms = 0U;
+    *runtime = candidate;
+    return true;
 }
 
 bool gamepad_runtime_legacy_passthrough_enabled(
@@ -554,9 +580,24 @@ bool gamepad_runtime_service(gamepad_runtime_t *runtime, uint32_t now_ms)
     int16_t look_y = 0;
 
     if (runtime == nullptr ||
-        runtime->mode != GAMEPAD_RUNTIME_MODE_JOYSTICK ||
         runtime->transition != GAMEPAD_RUNTIME_TRANSITION_NONE) {
         return false;
+    }
+    if (runtime->mode == GAMEPAD_RUNTIME_MODE_MOUSE) {
+        if (runtime->xinput_enabled) return false;
+        if (!runtime->keepalive_clock_known) {
+            runtime->last_keepalive_ms = now_ms;
+            runtime->keepalive_clock_known = true;
+            return false;
+        }
+        if (static_cast<uint32_t>(now_ms - runtime->last_keepalive_ms) <
+            GAMEPAD_RUNTIME_PRESENCE_KEEPALIVE_MS) {
+            return false;
+        }
+        runtime->last_keepalive_ms = now_ms;
+        const pm_gamepad_state_t neutral = {};
+        return pm_gamepad_mailbox_publish(
+            &runtime->mailbox, &neutral, 0U);
     }
     if (apex_look_translator_service(
             &runtime->look_translator, now_ms,

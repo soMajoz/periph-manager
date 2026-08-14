@@ -32,6 +32,8 @@ constexpr size_t MAX_SHOTS = 512;
 constexpr int64_t SEMI_AUTO_CLICK_TO_RECOIL_US = 20000;
 constexpr float TREMOR_FREQUENCY_HZ = 10.0f;
 constexpr float MAX_TREMOR_UNITS = 2.0f;
+constexpr float RANDOM_RADIUS_BASE_UNITS = 0.75f;
+constexpr float RANDOM_RADIUS_PER_STRENGTH_UNITS = 0.75f;
 constexpr float KINEMATIC_PI = 3.14159265358979323846f;
 
 constexpr uint16_t CAP_HOLOSIGHT = 1u << 0;
@@ -52,6 +54,11 @@ enum Sight : uint8_t { SightNone, Holo, Simple, Small, X8, X16, Handmade };
 enum Muzzle : uint8_t { MuzzleNone, Brake, Boost, Silencer };
 
 struct RawPoint {
+    float x;
+    float y;
+};
+
+struct RandomizedEndpointOffset {
     float x;
     float y;
 };
@@ -141,8 +148,12 @@ std::atomic<uint32_t> kinematic_last_us{0};
 std::atomic<uint32_t> kinematic_max_us{0};
 std::atomic<uint32_t> kinematic_late_ticks{0};
 std::atomic<uint32_t> kinematic_total_ticks{0};
+std::atomic<uint32_t> randomization_prepare_last_us{0};
+std::atomic<uint32_t> randomization_prepare_max_us{0};
 int32_t target_x = 0;
 int32_t target_y = 0;
+int32_t base_target_x = 0;
+int32_t base_target_y = 0;
 int32_t sent_x = 0;
 int32_t sent_y = 0;
 int32_t segment_start_x = 0;
@@ -153,6 +164,10 @@ int32_t previous_delta_x = 0;
 int32_t previous_delta_y = 0;
 float residual_x = 0;
 float residual_y = 0;
+RandomizedEndpointOffset randomized_endpoint_offsets[MAX_SHOTS] = {};
+RandomizedEndpointOffset randomization_benchmark_offsets[MAX_SHOTS] = {};
+uint16_t randomized_endpoint_count = 0;
+uint32_t spray_sequence = 0;
 int64_t next_due_us = 0;
 bool synthetic_left_pressed = false;
 bool synthetic_clicker_active = false;
@@ -245,14 +260,67 @@ float smootherstep(float progress) {
     return u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
 }
 
-float smootherstep_velocity(float progress) {
-    const float u = fminf(1.0f, fmaxf(0.0f, progress));
-    return 30.0f * u * u * (u - 1.0f) * (u - 1.0f);
+uint32_t xorshift32(uint32_t *state) {
+    uint32_t word = state != nullptr && *state != 0U
+        ? *state : 0x6D2B79F5U;
+    word ^= word << 13U;
+    word ^= word >> 17U;
+    word ^= word << 5U;
+    if (state != nullptr) *state = word;
+    return word;
 }
 
-float smootherstep_acceleration(float progress) {
-    const float u = fminf(1.0f, fmaxf(0.0f, progress));
-    return 60.0f * u * (u - 1.0f) * (2.0f * u - 1.0f);
+float signed_unit(uint16_t raw) {
+    return static_cast<float>(raw) / 32767.5f - 1.0f;
+}
+
+float endpoint_randomization_radius(float strength, uint16_t shot,
+                                    uint16_t shots) {
+    const float bounded_strength = fminf(2.0f, fmaxf(0.1f, strength));
+    const float max_radius = RANDOM_RADIUS_BASE_UNITS +
+        RANDOM_RADIUS_PER_STRENGTH_UNITS * bounded_strength;
+    const float progress = shots <= 1U ? 0.0f :
+        static_cast<float>(shot < shots ? shot : shots - 1U) /
+        static_cast<float>(shots - 1U);
+    return max_radius * (0.15f + 0.85f * smootherstep(progress));
+}
+
+void generate_endpoint_offsets(RandomizedEndpointOffset *output,
+                               uint16_t shots, float strength,
+                               uint32_t seed) {
+    if (output == nullptr) return;
+    uint32_t sequence = seed;
+    for (uint16_t shot = 0; shot < shots; ++shot) {
+        float unit_x = 1.0f;
+        float unit_y = 0.0f;
+        for (uint8_t attempt = 0; attempt < 32U; ++attempt) {
+            const uint32_t word = xorshift32(&sequence);
+            const float candidate_x = signed_unit(static_cast<uint16_t>(word));
+            const float candidate_y = signed_unit(static_cast<uint16_t>(word >> 16U));
+            const float squared = candidate_x * candidate_x +
+                                  candidate_y * candidate_y;
+            if (squared > 0.000001f && squared <= 1.0f) {
+                unit_x = candidate_x;
+                unit_y = candidate_y;
+                break;
+            }
+        }
+        const float radius = endpoint_randomization_radius(
+            strength, shot, shots);
+        output[shot] = {
+            unit_x * radius,
+            unit_y * radius,
+        };
+    }
+}
+
+void precompute_endpoint_offsets(uint16_t shots, float strength,
+                                 uint32_t seed, bool enabled) {
+    randomized_endpoint_count = enabled ? shots : 0U;
+    if (enabled) {
+        generate_endpoint_offsets(randomized_endpoint_offsets, shots,
+                                  strength, seed);
+    }
 }
 
 struct KinematicPosition {
@@ -267,6 +335,8 @@ KinematicPosition kinematic_segment_position(float start_x, float start_y,
                                              float progress, float strength,
                                              bool enabled, uint32_t phase_seed,
                                              float elapsed_ms) {
+    // Rust owns this continuous Hermite segment and bounded tremor path.
+    // Apex does not enter profile_runtime; it has a separate state machine.
     const float u = fminf(1.0f, fmaxf(0.0f, progress));
     if (u <= 0.0f) return {start_x, start_y};
     if (u >= 1.0f) return {end_x, end_y};
@@ -295,33 +365,6 @@ KinematicPosition kinematic_segment_position(float start_x, float start_y,
     return {
         base_x + sinf(phase) * amplitude * tremor_gate,
         base_y + sinf(phase + 1.173f) * amplitude * tremor_gate,
-    };
-}
-
-KinematicPosition kinematic_position(float target_x, float target_y, float progress, float strength,
-                                     bool enabled, uint32_t phase_seed, float elapsed_ms) {
-    const float u = fminf(1.0f, fmaxf(0.0f, progress));
-    if (!enabled) return {target_x * u, target_y * u};
-    if (u <= 0.0f) return {0.0f, 0.0f};
-    if (u >= 1.0f) return {target_x, target_y};
-
-    // Rust mode uses the quintic velocity/acceleration curve.  Apex does not
-    // enter profile_runtime; it has its own action state machine.
-    const float envelope = smootherstep(u);
-    const float velocity = smootherstep_velocity(u);
-    const float acceleration = smootherstep_acceleration(u);
-    const float tremor_sine = sinf(KINEMATIC_PI * u);
-    const float velocity_gate = fminf(1.0f, fmaxf(0.0f, velocity / 1.875f));
-    const float acceleration_gate = fminf(1.0f, fmaxf(0.0f, fabsf(acceleration) / 5.8f));
-    const float tremor_gate = tremor_sine * tremor_sine *
-        (0.55f + 0.30f * velocity_gate + 0.15f * acceleration_gate);
-    const float bounded_strength = fminf(2.0f, fmaxf(0.1f, strength));
-    const float amplitude = fminf(MAX_TREMOR_UNITS, MAX_TREMOR_UNITS * bounded_strength / 2.0f);
-    const float phase = elapsed_ms * (2.0f * KINEMATIC_PI * TREMOR_FREQUENCY_HZ / 1000.0f)
-        + static_cast<float>(phase_seed) * 0.7548777f;
-    return {
-        target_x * envelope + sinf(phase) * amplitude * tremor_gate,
-        target_y * envelope + sinf(phase + 1.173f) * amplitude * tremor_gate,
     };
 }
 
@@ -371,10 +414,12 @@ void reset_sequence() {
     smoothing_tick = 0;
     smoothing_ticks_total = 0;
     target_x = target_y = sent_x = sent_y = 0;
+    base_target_x = base_target_y = 0;
     segment_start_x = segment_start_y = 0;
     segment_start_velocity_x = segment_start_velocity_y = 0;
     previous_delta_x = previous_delta_y = 0;
     residual_x = residual_y = 0.0f;
+    randomized_endpoint_count = 0;
     next_due_us = 0;
     synthetic_left_pressed = false;
     synthetic_clicker_active = false;
@@ -602,12 +647,18 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance) {
     residual_y = intended_y - static_cast<float>(delta_y);
     segment_start_x = target_x;
     segment_start_y = target_y;
-    target_x += delta_x;
-    target_y += delta_y;
+    base_target_x += delta_x;
+    base_target_y += delta_y;
+    const RandomizedEndpointOffset endpoint =
+        bullet_index < randomized_endpoint_count
+            ? randomized_endpoint_offsets[bullet_index]
+            : RandomizedEndpointOffset{};
+    target_x = round_kinematic(static_cast<float>(base_target_x) + endpoint.x);
+    target_y = round_kinematic(static_cast<float>(base_target_y) + endpoint.y);
     segment_start_velocity_x = previous_delta_x;
     segment_start_velocity_y = previous_delta_y;
-    previous_delta_x = delta_x;
-    previous_delta_y = delta_y;
+    previous_delta_x = target_x - segment_start_x;
+    previous_delta_y = target_y - segment_start_y;
     // Follow the trajectory until the next shot boundary instead of ending
     // the movement at attack_ms and idling through the rest of the period.
     smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(profile.shot_period_ms * timing_multiplier)));
@@ -625,12 +676,27 @@ uint32_t profile_runtime_kinematic_last_us() { return kinematic_last_us.load(std
 uint32_t profile_runtime_kinematic_max_us() { return kinematic_max_us.load(std::memory_order_acquire); }
 uint32_t profile_runtime_kinematic_late_ticks() { return kinematic_late_ticks.load(std::memory_order_acquire); }
 uint32_t profile_runtime_kinematic_total_ticks() { return kinematic_total_ticks.load(std::memory_order_acquire); }
+uint32_t profile_runtime_randomization_prepare_last_us() { return randomization_prepare_last_us.load(std::memory_order_acquire); }
+uint32_t profile_runtime_randomization_prepare_max_us() { return randomization_prepare_max_us.load(std::memory_order_acquire); }
 
 ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_t iterations) {
     const uint32_t count = iterations == 0 ? 1u : fminf(static_cast<float>(iterations), 4096.0f);
     uint32_t max_us = 0;
     uint32_t over_budget = 0;
     volatile float checksum = 0.0f;
+    uint32_t prepare_us = 0;
+    portENTER_CRITICAL(&profile_runtime_mux);
+    const int64_t prepare_started_us = esp_timer_get_time();
+    generate_endpoint_offsets(randomization_benchmark_offsets,
+                              static_cast<uint16_t>(MAX_SHOTS),
+                              2.0f, 0x12345678U);
+    prepare_us = static_cast<uint32_t>(fmaxf(
+        0.0f, static_cast<float>(esp_timer_get_time() - prepare_started_us)));
+    for (size_t shot = 0; shot < MAX_SHOTS; ++shot) {
+        checksum += randomization_benchmark_offsets[shot].x * 0.03125f +
+                    randomization_benchmark_offsets[shot].y * 0.015625f;
+    }
+    portEXIT_CRITICAL(&profile_runtime_mux);
     const int64_t started_us = esp_timer_get_time();
     for (uint32_t index = 0; index < count; ++index) {
         KinematicPosition position{};
@@ -641,9 +707,11 @@ ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_
         portENTER_CRITICAL(&profile_runtime_mux);
         const int64_t tick_started_us = esp_timer_get_time();
         const float progress = static_cast<float>(index % 32u) / 31.0f;
-        position = kinematic_position(
-            96.0f, -48.0f, progress, 1.0f, true, index % 17u,
-            static_cast<float>(index) * 1.0f);
+        position = kinematic_segment_position(
+            0.0f, 0.0f, 96.0f, -48.0f,
+            80.0f, -40.0f, 96.0f, -48.0f,
+            progress, 1.0f, true, index % 17u,
+            static_cast<float>(index));
         elapsed_us = static_cast<uint32_t>(
             fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - tick_started_us)));
         portEXIT_CRITICAL(&profile_runtime_mux);
@@ -653,7 +721,8 @@ ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_
     }
     const uint32_t total_us = static_cast<uint32_t>(
         fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - started_us)));
-    return ProfileRuntimeKinematicBenchmark{count, total_us, max_us, over_budget, checksum};
+    return ProfileRuntimeKinematicBenchmark{
+        count, total_us, max_us, over_budget, prepare_us, checksum};
 }
 
 bool profile_runtime_load_file(const char *path) {
@@ -754,6 +823,8 @@ void profile_runtime_unload() {
     kinematic_max_us.store(0, std::memory_order_release);
     kinematic_late_ticks.store(0, std::memory_order_release);
     kinematic_total_ticks.store(0, std::memory_order_release);
+    randomization_prepare_last_us.store(0, std::memory_order_release);
+    randomization_prepare_max_us.store(0, std::memory_order_release);
     reset_sequence();
 }
 
@@ -954,7 +1025,27 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     }
     ProfileDefinition profile{};
     if (!copy_active_profile(index, &profile)) return false;
+    const uint16_t max_shots = static_cast<uint16_t>(fminf(
+        static_cast<float>(MAX_SHOTS),
+        profile.shots * (profile.options.extended_mags ? 1.5f : 1.0f)));
     if (!sequence_started) {
+        const int64_t prepare_started_us = esp_timer_get_time();
+        ++spray_sequence;
+        const uint32_t seed = static_cast<uint32_t>(now_us) ^
+            static_cast<uint32_t>(static_cast<uint64_t>(now_us) >> 32U) ^
+            generation ^ (spray_sequence * 0x9E3779B9U);
+        precompute_endpoint_offsets(max_shots, settings.humanizer_strength,
+                                    seed, settings.humanizer_enabled);
+        const uint32_t prepare_elapsed_us = static_cast<uint32_t>(fmaxf(
+            0.0f, static_cast<float>(esp_timer_get_time() - prepare_started_us)));
+        randomization_prepare_last_us.store(
+            prepare_elapsed_us, std::memory_order_release);
+        const uint32_t previous_prepare_max =
+            randomization_prepare_max_us.load(std::memory_order_relaxed);
+        if (prepare_elapsed_us > previous_prepare_max) {
+            randomization_prepare_max_us.store(
+                prepare_elapsed_us, std::memory_order_release);
+        }
         sequence_started = true;
         const int64_t click_offset = profile.semi_auto && profile.options.auto_clicker
             ? SEMI_AUTO_CLICK_TO_RECOIL_US
@@ -964,8 +1055,6 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     }
     if (now_us < next_due_us) return false;
     const Stance stance = current_stance();
-    const uint16_t max_shots = static_cast<uint16_t>(fminf(static_cast<float>(MAX_SHOTS),
-        profile.shots * (profile.options.extended_mags ? 1.5f : 1.0f)));
     if (waiting_between_shots) {
         waiting_between_shots = false;
         ++bullet_index;

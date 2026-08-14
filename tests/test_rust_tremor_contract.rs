@@ -46,7 +46,8 @@ fn firmware_uses_the_same_rust_only_curve_and_keeps_apex_separate() {
         "firmware/esp32s3_controller/main/profile_runtime.cpp",
     )
     .unwrap();
-    assert!(firmware.contains("smootherstep_acceleration"));
+    assert!(firmware.contains("kinematic_segment_position"));
+    assert!(firmware.contains("generate_endpoint_offsets"));
     assert!(firmware.contains("Apex does not") && firmware.contains("enter profile_runtime"));
 }
 
@@ -60,11 +61,15 @@ fn firmware_benchmark_measures_math_without_scheduler_preemption() {
         .split("ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark")
         .nth(1)
         .expect("kinematic benchmark implementation");
-    let enter = benchmark.find("portENTER_CRITICAL(&profile_runtime_mux)")
+    let tick_loop = benchmark
+        .split("for (uint32_t index = 0; index < count; ++index)")
+        .nth(1)
+        .expect("kinematic tick loop");
+    let enter = tick_loop.find("portENTER_CRITICAL(&profile_runtime_mux)")
         .expect("benchmark enters the runtime critical section");
-    let calculate = benchmark.find("position = kinematic_position")
+    let calculate = tick_loop.find("position = kinematic_segment_position")
         .expect("benchmark calculation");
-    let exit = benchmark.find("portEXIT_CRITICAL(&profile_runtime_mux)")
+    let exit = tick_loop.find("portEXIT_CRITICAL(&profile_runtime_mux)")
         .expect("benchmark exits the runtime critical section");
     assert!(enter < calculate && calculate < exit);
 }

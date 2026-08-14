@@ -33,7 +33,7 @@ use eframe::egui::{
 };
 use parking_lot::Mutex;
 
-use apex_state::{ApexGamepadJitterMode, ApexResolution, ApexSettings};
+use apex_state::{ApexResolution, ApexSettings};
 use app_state::{SavedControlState, WeaponSettings};
 use console_log::{ConsoleFilter, ConsoleKind, ConsoleLog, ConsoleSource};
 use context_selection::{Completion, SelectionCoordinator, SelectionTicket};
@@ -179,6 +179,7 @@ fn main() -> Result<(), eframe::Error> {
                 console_scroll_drag_grab: None,
                 active_game: GameId::Rust,
                 input_mode: InputMode::Mouse,
+                gamepad_usb_toggle_bind: "F8".to_string(),
                 apex_settings: ApexSettings::default(),
                 apex_phase: 0,
                 apex_jitter_active: false,
@@ -293,6 +294,7 @@ struct PeriphDashboard {
     console_scroll_drag_grab: Option<f32>,
     active_game: GameId,
     input_mode: InputMode,
+    gamepad_usb_toggle_bind: String,
     apex_settings: ApexSettings,
     apex_phase: u8,
     apex_jitter_active: bool,
@@ -493,6 +495,7 @@ enum BindCaptureTarget {
     ProfileCycle,
     MacroToggle,
     Ads,
+    GamepadUsbToggle,
     Apex(u16),
     Gamepad(TargetId),
 }
@@ -1000,151 +1003,6 @@ impl PeriphDashboard {
                 changed.push((field_id, if *value { "1" } else { "0" }.to_string()));
             }
         }
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("JOYSTICK JITTER TUNING")
-                .size(10.0)
-                .strong()
-                .color(MUTED),
-        );
-        ui.label(
-            RichText::new("Applied only in JOYSTICK input mode")
-                .size(10.5)
-                .color(MUTED),
-        );
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Pattern").size(13.5).strong().color(TEXT));
-            egui::ComboBox::from_id_source("apex_gamepad_jitter_mode")
-                .selected_text(match settings.gamepad_jitter_mode {
-                    ApexGamepadJitterMode::HidMouse => "Mouse jitter (HID + XInput)",
-                    ApexGamepadJitterMode::RadialStick => "Radial stick (legacy)",
-                })
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(
-                            &mut settings.gamepad_jitter_mode,
-                            ApexGamepadJitterMode::HidMouse,
-                            "Mouse jitter (HID + XInput)",
-                        )
-                        .changed()
-                    {
-                        changed.push((27, "hid_mouse".to_string()));
-                    }
-                    if ui
-                        .selectable_value(
-                            &mut settings.gamepad_jitter_mode,
-                            ApexGamepadJitterMode::RadialStick,
-                            "Radial stick (legacy)",
-                        )
-                        .changed()
-                    {
-                        changed.push((27, "radial_stick".to_string()));
-                    }
-                });
-        });
-        ui.label(
-            RichText::new("HID + XINPUT · controller-synced 4 ms directions beside joystick look")
-                .size(10.0)
-                .strong()
-                .color(MUTED),
-        );
-        ui.label(
-            RichText::new("RADIAL STICK · legacy comparison mode")
-                .size(10.0)
-                .strong()
-                .color(MUTED),
-        );
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("HID amplitude (counts)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.hid_mouse_amplitude)
-                        .range(1..=40)
-                        .speed(1),
-                )
-                .changed()
-            {
-                changed.push((28, settings.hid_mouse_amplitude.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Direction dwell (4 ms frames)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.hid_mouse_dwell_ms)
-                        .range(1..=10)
-                        .speed(1),
-                )
-                .changed()
-            {
-                changed.push((29, settings.hid_mouse_dwell_ms.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Timing scale (%)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.hid_mouse_rate_scale_percent)
-                        .range(50..=400)
-                        .speed(5),
-                )
-                .changed()
-            {
-                changed.push((30, settings.hid_mouse_rate_scale_percent.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Stick amplitude").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.jitter_stick_amplitude)
-                        .range(256..=16_384)
-                        .speed(256),
-                )
-                .changed()
-            {
-                changed.push((23, settings.jitter_stick_amplitude.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Direction duration (ms)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.jitter_direction_ms)
-                        .range(4..=80)
-                        .speed(1),
-                )
-                .changed()
-            {
-                changed.push((24, settings.jitter_direction_ms.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Radial size (% of amplitude)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.jitter_radial_size_percent)
-                        .range(5..=100)
-                        .speed(1),
-                )
-                .changed()
-            {
-                changed.push((25, settings.jitter_radial_size_percent.to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Minimum radius (% of size)").size(13.5).strong().color(TEXT));
-            if ui
-                .add(
-                    egui::DragValue::new(&mut settings.jitter_radial_inner_percent)
-                        .range(0..=95)
-                        .speed(1),
-                )
-                .changed()
-            {
-                changed.push((26, settings.jitter_radial_inner_percent.to_string()));
-            }
-        });
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Armor idle window (ms)")
@@ -1298,6 +1156,42 @@ impl PeriphDashboard {
                         this.dispatch_gamepad_action(GamepadBinderAction::Refresh);
                     }
                 }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Physical controller toggle")
+                            .size(12.5)
+                            .color(TEXT),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let capturing = this.binding_capture ==
+                                Some(BindCaptureTarget::GamepadUsbToggle);
+                            let label = if capturing {
+                                "PRESS KEY"
+                            } else {
+                                this.gamepad_usb_toggle_bind.as_str()
+                            };
+                            if render_bind_button(
+                                ui, label, Vec2::new(128.0, 28.0), capturing,
+                            )
+                            .clicked()
+                            {
+                                this.start_bind_capture(
+                                    BindCaptureTarget::GamepadUsbToggle,
+                                );
+                            }
+                        },
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "Removes or restores the XInput device in Windows; mouse and keyboard reconnect briefly.",
+                    )
+                    .size(10.5)
+                    .color(MUTED),
+                );
                 if let Some(request) = this.context_selection.in_flight_target() {
                     ui.add_space(8.0);
                     ui.label(
@@ -2480,6 +2374,22 @@ impl PeriphDashboard {
                 self.saved_control.control.ads_bind = bind.clone();
                 self.persist_hot_control_state();
                 self.binding_message = format!("Aim bind: {bind}");
+            }
+            BindCaptureTarget::GamepadUsbToggle => {
+                let bind = app_state::normalize_bind(&bind);
+                self.gamepad_usb_toggle_bind = bind.clone();
+                self.device_sync.queue_hot_parameter_for_key(
+                    if self.active_game == GameId::Apex {
+                        ProtocolContext::Secondary
+                    } else {
+                        ProtocolContext::Primary
+                    },
+                    "gamepad_usb_toggle_bind",
+                    bind.clone(),
+                    self.connected,
+                );
+                self.binding_message =
+                    format!("Physical controller toggle: {bind}");
             }
             BindCaptureTarget::Apex(field_id) => {
                 let bind = app_state::normalize_bind(&bind);
@@ -3942,7 +3852,7 @@ impl PeriphDashboard {
             },
         );
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Kinematic Tremor (WindMouse)").size(12.5).strong().color(TEXT)).on_hover_text("FPU-accelerated 8-12 Hz biomechanical tremor simulation with Fitts's Law damping").changed();
+            changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Trajectory humanization").size(12.5).strong().color(TEXT)).on_hover_text("Continuous Hermite motion, bounded 10 Hz tremor, and per-spray endpoint randomization. The endpoint radius grows through the spray without cumulative drift.").changed();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 changed |= ui.add_enabled(control.humanizer_enabled, egui::DragValue::new(&mut control.humanizer_strength).range(0.1..=2.0).speed(0.05).min_decimals(2).max_decimals(2)).changed();
             });
@@ -4521,6 +4431,8 @@ impl PeriphDashboard {
                         kinematic_max_us: None,
                         kinematic_late_ticks: None,
                         kinematic_total_ticks: None,
+                        randomization_prepare_last_us: None,
+                        randomization_prepare_max_us: None,
                     },
                     true,
                 );
@@ -4670,6 +4582,10 @@ impl PeriphDashboard {
         }
         let mut changed = false;
         match key {
+            "gamepad_usb_toggle_bind" => {
+                self.gamepad_usb_toggle_bind = app_state::normalize_bind(value);
+                Some(())
+            }
             "sensitivity" => value.parse::<f32>().ok().map(|v| {
                 self.saved_control.control.sensitivity = v;
                 changed = true;
@@ -4920,6 +4836,7 @@ mod runtime_status_tests {
             console_scroll_drag_grab: None,
             active_game: GameId::Rust,
             input_mode: InputMode::Mouse,
+            gamepad_usb_toggle_bind: "F8".to_string(),
             apex_settings: ApexSettings::default(),
             apex_phase: 0,
             apex_jitter_active: false,
@@ -4960,6 +4877,8 @@ mod runtime_status_tests {
                 kinematic_max_us: None,
                 kinematic_late_ticks: None,
                 kinematic_total_ticks: None,
+                randomization_prepare_last_us: None,
+                randomization_prepare_max_us: None,
             },
             false,
         );
@@ -5005,6 +4924,8 @@ mod runtime_status_tests {
                 kinematic_max_us: None,
                 kinematic_late_ticks: None,
                 kinematic_total_ticks: None,
+                randomization_prepare_last_us: None,
+                randomization_prepare_max_us: None,
             },
             true,
         );
@@ -5026,6 +4947,8 @@ mod runtime_status_tests {
                 kinematic_max_us: None,
                 kinematic_late_ticks: None,
                 kinematic_total_ticks: None,
+                randomization_prepare_last_us: None,
+                randomization_prepare_max_us: None,
             },
             true,
         );
@@ -5133,6 +5056,8 @@ mod runtime_status_tests {
                 kinematic_max_us: None,
                 kinematic_late_ticks: None,
                 kinematic_total_ticks: None,
+                randomization_prepare_last_us: None,
+                randomization_prepare_max_us: None,
             },
             false,
         );

@@ -121,6 +121,8 @@ pub struct ControllerRuntimeStatus {
     pub kinematic_max_us: Option<u32>,
     pub kinematic_late_ticks: Option<u32>,
     pub kinematic_total_ticks: Option<u32>,
+    pub randomization_prepare_last_us: Option<u32>,
+    pub randomization_prepare_max_us: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +160,7 @@ pub struct KinematicBenchmark {
     pub total_us: u32,
     pub max_us: u32,
     pub over_budget: u32,
+    pub prepare_512_us: u32,
     pub checksum: f32,
 }
 
@@ -1658,6 +1661,8 @@ mod tests {
                     kinematic_max_us: None,
                     kinematic_late_ticks: None,
                     kinematic_total_ticks: None,
+                    randomization_prepare_last_us: None,
+                    randomization_prepare_max_us: None,
                 })
             },
         ).expect("matching runtime must recover a lost context event");
@@ -1687,6 +1692,8 @@ mod tests {
                     kinematic_max_us: None,
                     kinematic_late_ticks: None,
                     kinematic_total_ticks: None,
+                    randomization_prepare_last_us: None,
+                    randomization_prepare_max_us: None,
                 })
             },
         ).expect_err("a stale Apex runtime must not confirm Rust");
@@ -1717,6 +1724,8 @@ mod tests {
                     kinematic_max_us: None,
                     kinematic_late_ticks: None,
                     kinematic_total_ticks: None,
+                    randomization_prepare_last_us: None,
+                    randomization_prepare_max_us: None,
                 })
             },
         ).expect("matching runtime must recover a lost input-mode event");
@@ -1823,25 +1832,28 @@ mod tests {
     #[test]
     fn runtime_status_exposes_optional_kinematic_metrics() {
         let status = parse_runtime_status(
-            "PM1 RUNTIME enabled=1 streaming=1 active=AK47 crouch=0 k_crouch=0 k_ads=0 kin_last_us=14 kin_max_us=31 kin_late=0 kin_ticks=512",
+            "PM1 RUNTIME enabled=1 streaming=1 active=AK47 crouch=0 k_crouch=0 k_ads=0 kin_last_us=14 kin_max_us=31 kin_late=0 kin_ticks=512 rand_prepare_us=41 rand_prepare_max_us=57",
         )
         .expect("runtime status with kinematic metrics");
         assert_eq!(status.kinematic_last_us, Some(14));
         assert_eq!(status.kinematic_max_us, Some(31));
         assert_eq!(status.kinematic_late_ticks, Some(0));
         assert_eq!(status.kinematic_total_ticks, Some(512));
+        assert_eq!(status.randomization_prepare_last_us, Some(41));
+        assert_eq!(status.randomization_prepare_max_us, Some(57));
     }
 
     #[test]
     fn parses_controller_kinematic_benchmark_metrics() {
         let benchmark = parse_kinematic_benchmark(
-            "PM1 KIN BENCH iterations=512 total_us=431 max_us=4 over_100us=0 checksum=12.500",
+            "PM1 KIN BENCH iterations=512 total_us=431 max_us=4 over_100us=0 prepare_512_us=37 checksum=12.500",
         )
         .expect("benchmark response");
         assert_eq!(benchmark.iterations, 512);
         assert_eq!(benchmark.total_us, 431);
         assert_eq!(benchmark.max_us, 4);
         assert_eq!(benchmark.over_budget, 0);
+        assert_eq!(benchmark.prepare_512_us, 37);
         assert!((benchmark.checksum - 12.5).abs() < 0.001);
     }
 
@@ -1895,9 +1907,9 @@ mod tests {
         bus.attach("COM11")?;
         let benchmark = bus.kinematic_benchmark(512)?;
         eprintln!(
-            "ESP32-S3 kinematic benchmark: iterations={} total_us={} max_us={} over_100us={} checksum={:.3}",
+            "ESP32-S3 kinematic benchmark: iterations={} total_us={} max_us={} over_100us={} prepare_512_us={} checksum={:.3}",
             benchmark.iterations, benchmark.total_us, benchmark.max_us,
-            benchmark.over_budget, benchmark.checksum
+            benchmark.over_budget, benchmark.prepare_512_us, benchmark.checksum
         );
         assert_eq!(benchmark.iterations, 512);
         assert_eq!(benchmark.over_budget, 0, "kinematic calculation exceeded the 100 us budget");
@@ -2378,13 +2390,15 @@ fn parse_runtime_status(line: &str) -> Result<ControllerRuntimeStatus, String> {
         kinematic_max_us: optional_u32_field("kin_max_us=")?,
         kinematic_late_ticks: optional_u32_field("kin_late=")?,
         kinematic_total_ticks: optional_u32_field("kin_ticks=")?,
+        randomization_prepare_last_us: optional_u32_field("rand_prepare_us=")?,
+        randomization_prepare_max_us: optional_u32_field("rand_prepare_max_us=")?,
     })
 }
 
 #[allow(dead_code)]
 fn parse_kinematic_benchmark(line: &str) -> Result<KinematicBenchmark, String> {
     let fields = line.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 8 || fields[0] != "PM1" || fields[1] != "KIN" || fields[2] != "BENCH" {
+    if fields.len() != 9 || fields[0] != "PM1" || fields[1] != "KIN" || fields[2] != "BENCH" {
         return Err(format!("Unexpected kinematic benchmark response: {line}"));
     }
     let field = |prefix: &str| -> Result<&str, String> {
@@ -2398,6 +2412,7 @@ fn parse_kinematic_benchmark(line: &str) -> Result<KinematicBenchmark, String> {
         total_us: field("total_us=")?.parse().map_err(|_| "Invalid benchmark total_us".to_string())?,
         max_us: field("max_us=")?.parse().map_err(|_| "Invalid benchmark max_us".to_string())?,
         over_budget: field("over_100us=")?.parse().map_err(|_| "Invalid benchmark over_100us".to_string())?,
+        prepare_512_us: field("prepare_512_us=")?.parse().map_err(|_| "Invalid benchmark prepare_512_us".to_string())?,
         checksum: field("checksum=")?.parse().map_err(|_| "Invalid benchmark checksum".to_string())?,
     })
 }

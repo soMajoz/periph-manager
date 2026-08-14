@@ -30,6 +30,7 @@
 #include "pm_gamepad_link.h"
 #include "ring_buffer.h"
 #include "usb_descriptors.h"
+#include "xinput_descriptors.h"
 #include "xinput_device.h"
 #include "xinput_output.h"
 
@@ -77,6 +78,8 @@ enum {
     HID_UART_PROBE_ACK = 0x3D,
     GAMEPAD_FRAME_TIMEOUT_MS = 10,
     GAMEPAD_STALE_TIMEOUT_MS = 100,
+    XINPUT_NEUTRAL_SETTLE_MS = 12,
+    USB_REENUMERATE_DISCONNECT_MS = 20,
 };
 
 #define HID_UART uart1
@@ -110,6 +113,10 @@ static uart_parser_t hid_parser;
 static pm_gamepad_parser_t gamepad_parser;
 static xinput_output_t xinput_output;
 static uint32_t gamepad_last_rx_time_ms;
+static bool requested_xinput_enabled = true;
+static bool xinput_disable_neutral_submitted;
+static bool usb_reenumeration_detached;
+static uint32_t usb_reenumeration_deadline_ms;
 static mouse_event_t event_queue[EVENT_QUEUE_LENGTH];
 static uint8_t queue_read;
 static uint8_t queue_write;
@@ -555,7 +562,17 @@ static bool consume_gamepad_byte(uint8_t value, uint32_t now)
         gamepad_last_rx_time_ms = now;
     }
     if (result == PM_GAMEPAD_PARSE_ACCEPTED) {
-        (void)xinput_output_accept(&xinput_output, now, sequence, flags, &state);
+        const bool requested =
+            (flags & PM_GAMEPAD_FRAME_FLAG_XINPUT_DISABLED) == 0U;
+        if (requested != requested_xinput_enabled) {
+            requested_xinput_enabled = requested;
+            xinput_disable_neutral_submitted = false;
+        }
+        // USB-presence is consumed by the bridge itself. The XInput mailbox
+        // sees only its neutral-barrier ordering bit.
+        (void)xinput_output_accept(
+            &xinput_output, now, sequence,
+            flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER, &state);
     }
     if (result == PM_GAMEPAD_PARSE_REJECTED && gamepad_parser.count == 0 &&
         (value == MOUSE_PACKET_START ||
@@ -819,16 +836,60 @@ static void flush_xinput_output(void)
     const uint32_t now = to_ms_since_boot(get_absolute_time());
     pm_xinput_report_t report;
 
+    if (!pm_usb_xinput_enabled()) return;
     if (xinput_output_service_stale(&xinput_output, now,
                                     GAMEPAD_STALE_TIMEOUT_MS)) {
         /* A stale link is a session boundary: the ESP may reboot and restart
          * its sequence at zero while the RP2040 remains mounted. */
         pm_gamepad_parser_init(&gamepad_parser);
     }
-    if (xinput_device_ready() && xinput_output_take_at(&xinput_output, now, &report) &&
-        !xinput_device_submit(&report)) {
-        xinput_output_retry(&xinput_output);
+    if (xinput_device_ready() &&
+        xinput_output_take_at(&xinput_output, now, &report)) {
+        if (!xinput_device_submit(&report)) {
+            xinput_output_retry(&xinput_output);
+        } else if (!requested_xinput_enabled) {
+            // The disable request is always carried by a neutral barrier.
+            // Leave several XInput poll intervals for the host to consume it
+            // before taking the composite device off the bus.
+            xinput_disable_neutral_submitted = true;
+            usb_reenumeration_deadline_ms = now + XINPUT_NEUTRAL_SETTLE_MS;
+        }
     }
+}
+
+static void service_usb_reenumeration(void)
+{
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (usb_reenumeration_detached) {
+        if ((int32_t)(now - usb_reenumeration_deadline_ms) < 0) return;
+        pm_usb_set_xinput_enabled(requested_xinput_enabled);
+        pm_gamepad_parser_init(&gamepad_parser);
+        xinput_output_init(&xinput_output);
+        tud_connect();
+        usb_reenumeration_detached = false;
+        xinput_disable_neutral_submitted = false;
+        return;
+    }
+
+    const bool current = pm_usb_xinput_enabled();
+    if (current == requested_xinput_enabled) {
+        xinput_disable_neutral_submitted = false;
+        return;
+    }
+    if (current && !requested_xinput_enabled) {
+        if (!xinput_disable_neutral_submitted ||
+            (int32_t)(now - usb_reenumeration_deadline_ms) < 0) {
+            return;
+        }
+    }
+
+    // TinyUSB exposes one composite configuration, so changing whether the
+    // XInput interfaces exist necessarily reconnects the three HID
+    // interfaces too. This non-blocking gap is short and all output state was
+    // released above, preventing stuck mouse/keyboard/gamepad buttons.
+    tud_disconnect();
+    usb_reenumeration_detached = true;
+    usb_reenumeration_deadline_ms = now + USB_REENUMERATE_DISCONNECT_MS;
 }
 
 int main(void)
@@ -857,6 +918,7 @@ int main(void)
         flush_hid_output();
         flush_optional_hid_output();
         flush_xinput_output();
+        service_usb_reenumeration();
         process_mi01_transport();
     }
 }

@@ -234,6 +234,7 @@ static TaskHandle_t gamepad_tx_task_handle = nullptr;
 static gamepad_runtime_t gamepad_runtime = {};
 static gamepad_ui_passthrough_t gamepad_ui_passthrough = {};
 static portMUX_TYPE gamepad_runtime_mux = portMUX_INITIALIZER_UNLOCKED;
+static char gamepad_usb_toggle_bind[49] = "F8";
 static volatile bool rp_response_reset_requested = false;
 static volatile bool rp_reset_ack_requested = false;
 static PmCommand rp_command_assembly = {};
@@ -944,8 +945,8 @@ static uint8_t compose_apex_mouse_buttons(bool joystick_mode,
                                           uint8_t generated_buttons)
 {
     // Physical LMB/RMB are represented by XInput triggers in Joystick mode.
-    // Mirroring them into HID jitter reports would leave Windows holding the
-    // last mouse-button state because physical releases remain on XInput.
+    // Mirroring them into a generated HID release report would leave Windows
+    // holding the last mouse-button state because physical releases remain on XInput.
     return joystick_mode
         ? generated_buttons
         : static_cast<uint8_t>(physical_buttons | generated_buttons);
@@ -962,11 +963,9 @@ static void send_apex_mouse_packet(const MouseEvent &event,
                                    bool joystick_mode)
 {
     if (joystick_mode) {
-        // Physical mouse motion is intentionally consumed by the right-stick
-        // translator in Joystick mode. Generated jitter motion is already a
-        // generated layer and must reach the permanent HID mouse interface
-        // beside XInput instead of being discarded by the physical legacy
-        // passthrough gate.
+        // Joystick mode has no Apex motion generator. This unchecked route is
+        // retained only to publish a pending neutral button report if a Mouse-
+        // mode generated click was cancelled during a mode transition.
         (void)send_mouse_packet_unchecked(event);
         return;
     }
@@ -1090,6 +1089,20 @@ static bool apply_gamepad_mapping(const pm_gamepad_mapping_t *mapping, void *)
     portEXIT_CRITICAL(&gamepad_runtime_mux);
     if (applied && pending) notify_gamepad_tx();
     return applied;
+}
+
+static bool apply_gamepad_usb_toggle_bind(const char *bind, void *)
+{
+    if (bind == nullptr || *bind == '\0' ||
+        strlen(bind) >= sizeof(gamepad_usb_toggle_bind)) {
+        return false;
+    }
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    strncpy(gamepad_usb_toggle_bind, bind,
+            sizeof(gamepad_usb_toggle_bind) - 1);
+    gamepad_usb_toggle_bind[sizeof(gamepad_usb_toggle_bind) - 1] = '\0';
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    return true;
 }
 
 static void gamepad_tx_task(void *)
@@ -1803,6 +1816,21 @@ static void process_physical_key_edge(uint8_t usage, bool pressed)
 
     const char *label = pm_hid_keyboard_usage_label(usage);
     if (label == nullptr) return;
+    if (pressed) {
+        bool toggled = false;
+        bool pending = false;
+        portENTER_CRITICAL(&gamepad_runtime_mux);
+        if (strcmp(label, gamepad_usb_toggle_bind) == 0) {
+            toggled = gamepad_runtime_set_xinput_enabled(
+                &gamepad_runtime, !gamepad_runtime.xinput_enabled);
+            pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+        }
+        portEXIT_CRITICAL(&gamepad_runtime_mux);
+        if (toggled) {
+            if (pending) notify_gamepad_tx();
+            state_protocol_mark_runtime_changed();
+        }
+    }
     if (apex_active) {
         if (gamepad_native_ui_passthrough_active()) return;
         apex_runtime_on_physical_keyboard_binding(label, pressed,
@@ -1960,8 +1988,7 @@ static void mouse_uart_task(void *)
                     gamepad_runtime_on_apex_output(release);
                 }
             }
-            // Joystick HID jitter may have one outstanding paired delta.
-            // Context exit must publish its return to center too.
+            // Context exit still publishes a pending generated-button neutral.
             ApexMouseOutput release = {};
             if (apex_runtime_take_scheduled_mouse_output(now_us, &release)) {
                 const uint8_t physical_buttons =
@@ -1999,9 +2026,8 @@ static void mouse_uart_task(void *)
                     gamepad_runtime_on_apex_output(gamepad_output);
                 }
             }
-            // Mouse mode keeps its existing scheduler. Joystick mode returns
-            // false for radial-stick jitter and emits Mouse jitter as a
-            // separate HID stream beside the physical-look XInput stream.
+            // Mouse mode keeps its existing scheduler. Joystick mode never
+            // emits Apex jitter movement.
             has_macro_event = apex_runtime_take_scheduled_mouse_output(
                 now_us, &apex_output);
         } else {
@@ -3450,6 +3476,8 @@ extern "C" void app_main(void)
         apply_gamepad_input_mode, nullptr);
     state_protocol_set_gamepad_mapping_apply_callback(
         apply_gamepad_mapping, nullptr);
+    state_protocol_set_gamepad_usb_bind_apply_callback(
+        apply_gamepad_usb_toggle_bind, nullptr);
     state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
     state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
     configASSERT(ble_transport_init(enqueue_ble_pm_command,

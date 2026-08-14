@@ -213,13 +213,13 @@ fn ms_compatible_id(descriptor: &[u8], interface: u8) -> [u8; 8] {
 }
 
 #[test]
-fn permanent_xinput_descriptor_tree_matches_windows_contract() {
+fn full_xinput_descriptor_tree_matches_windows_contract() {
     let usb = fs::read_to_string(USB_DESCRIPTORS).expect("USB descriptor source should exist");
     let xinput = fs::read_to_string(XINPUT_DESCRIPTORS)
         .expect("XInput descriptor source should exist after replacing generic MI_03");
     let tree = DescriptorTree::parse(
         parse_byte_array(&usb, "device_descriptor"),
-        parse_byte_array(&xinput, "configuration_descriptor"),
+        parse_byte_array(&xinput, "configuration_descriptor_full"),
     );
 
     assert_eq!(tree.device_vid_pid(), (0x046d, 0xc08b));
@@ -248,6 +248,28 @@ fn permanent_xinput_descriptor_tree_matches_windows_contract() {
         &[0; 8],
         "sub-compatible ID must be empty"
     );
+}
+
+#[test]
+fn hid_only_descriptor_physically_removes_the_xinput_function() {
+    let usb = fs::read_to_string(USB_DESCRIPTORS).expect("USB descriptor source should exist");
+    let xinput = fs::read_to_string(XINPUT_DESCRIPTORS).expect("XInput descriptor source");
+    let tree = DescriptorTree::parse(
+        parse_byte_array(&usb, "device_descriptor"),
+        parse_byte_array(&xinput, "configuration_descriptor_hid_only"),
+    );
+
+    assert_eq!(tree.configuration.len(), 91);
+    assert_eq!(tree.configuration[4], 3, "bNumInterfaces");
+    assert_eq!(tree.interface_numbers(), vec![0, 1, 2]);
+    assert!(tree.interface_associations.is_empty());
+    assert_eq!(tree.endpoint_addresses(), vec![0x81, 0x02, 0x82, 0x83]);
+
+    let bridge = fs::read_to_string("firmware/rp2040_mouse_bridge/src/main.c")
+        .expect("RP2040 bridge source");
+    assert!(bridge.contains("tud_disconnect()"));
+    assert!(bridge.contains("pm_usb_set_xinput_enabled(requested_xinput_enabled)"));
+    assert!(bridge.contains("tud_connect()"));
 }
 
 #[test]

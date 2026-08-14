@@ -364,35 +364,6 @@ static void test_inventory_layer_keeps_xinput_and_maps_mouse_controls(void) {
     complete(&runtime, output);
 }
 
-static void test_apex_jitter_uses_an_independent_generated_stick_layer(void) {
-    gamepad_runtime_t runtime = {};
-    gamepad_runtime_tx_frame_t output;
-    pm_gamepad_state_t state;
-
-    gamepad_runtime_init(&runtime, true);
-    drain_joystick_transition(&runtime);
-
-    ApexGamepadOutput jitter = {};
-    jitter.right_x = -12288;
-    jitter.right_y = -12288;
-    jitter.pending = true;
-    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-    output = take_output(&runtime);
-    state = decode_gamepad(output);
-    assert(state.right_x < 0);
-    assert(state.right_y < 0);
-    complete(&runtime, output);
-
-    jitter.right_x = 12288;
-    jitter.right_y = 12288;
-    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-    output = take_output(&runtime);
-    state = decode_gamepad(output);
-    assert(state.right_x > 0);
-    assert(state.right_y > 0);
-    complete(&runtime, output);
-}
-
 static void test_generated_forward_does_not_bias_physical_air_strafe(void) {
     gamepad_runtime_t runtime = {};
     pm_hid_keyboard_report_t keyboard = {};
@@ -427,81 +398,39 @@ static void test_generated_forward_does_not_bias_physical_air_strafe(void) {
     complete(&runtime, output);
 }
 
-static void test_translated_mouse_and_apex_jitter_are_composed_each_frame(void) {
+static void test_xinput_presence_toggle_is_a_neutral_barrier(void) {
     gamepad_runtime_t runtime = {};
-    gamepad_runtime_tx_frame_t output;
-    pm_gamepad_state_t state;
     uint8_t flags = 0U;
 
-    gamepad_runtime_init(&runtime, true);
-    drain_joystick_transition(&runtime);
+    gamepad_runtime_init(&runtime, false);
+    drain_initial_mouse_neutral(&runtime);
+    assert(runtime.xinput_enabled);
 
-    ApexGamepadOutput jitter = {};
-    jitter.right_x = -12288;
-    jitter.right_y = -12288;
-    jitter.pending = true;
-    assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-    output = take_output(&runtime);
+    assert(gamepad_runtime_set_xinput_enabled(&runtime, false));
+    gamepad_runtime_tx_frame_t output = take_output(&runtime);
+    pm_gamepad_state_t state = decode_gamepad(output, &flags);
+    assert(pm_gamepad_is_neutral(&state));
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_XINPUT_DISABLED) != 0U);
     complete(&runtime, output);
+
     assert(!gamepad_runtime_service(&runtime, 100U));
-    (void)gamepad_runtime_on_mouse(&runtime, 0U, 1, 0, 0, 0, false);
-    assert(gamepad_runtime_service(&runtime, 104U));
-
+    assert(!gamepad_runtime_service(&runtime, 199U));
+    assert(gamepad_runtime_service(&runtime, 200U));
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
-    assert(flags == 0U);
-    assert(state.right_x > -10600 && state.right_x < -10400);
-    assert(state.right_y == -12288);
+    assert(pm_gamepad_is_neutral(&state));
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_XINPUT_DISABLED) != 0U);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) == 0U);
     complete(&runtime, output);
 
-    assert(gamepad_runtime_service(&runtime, 108U));
+    assert(gamepad_runtime_set_xinput_enabled(&runtime, true));
     output = take_output(&runtime);
     state = decode_gamepad(output, &flags);
-    assert(flags == 0U);
-    assert(state.right_x == -12288);
-    assert(state.right_y == -12288);
+    assert(pm_gamepad_is_neutral(&state));
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER) != 0U);
+    assert((flags & PM_GAMEPAD_FRAME_FLAG_XINPUT_DISABLED) == 0U);
     complete(&runtime, output);
-}
-
-static void test_jitter_stays_centered_near_physical_stick_boundary(void) {
-    gamepad_runtime_t runtime = {};
-    gamepad_runtime_tx_frame_t output;
-
-    gamepad_runtime_init(&runtime, true);
-    drain_joystick_transition(&runtime);
-    runtime.physical_look_x = 32000;
-    runtime.physical_look_y = 0;
-
-    const int16_t amplitudes[] = {8192};
-    for (const int16_t amplitude : amplitudes) {
-        pm_gamepad_state_t positive;
-        pm_gamepad_state_t negative;
-        ApexGamepadOutput jitter = {};
-        jitter.right_x = 0;
-        jitter.right_y = amplitude;
-        jitter.pending = true;
-        assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-        output = take_output(&runtime);
-        positive = decode_gamepad(output);
-        complete(&runtime, output);
-
-        jitter.right_x = 0;
-        jitter.right_y = static_cast<int16_t>(-amplitude);
-        assert(gamepad_runtime_set_apex_layer(&runtime, &jitter));
-        output = take_output(&runtime);
-        negative = decode_gamepad(output);
-        complete(&runtime, output);
-
-        // Clipping only the outward half creates drift. Both fitted phases
-        // must remain centered around the user's physical look vector at
-        // each component amplitude used by the continuous radial jitter.
-        const int32_t center_x =
-            static_cast<int32_t>(positive.right_x) + negative.right_x;
-        const int32_t center_y =
-            static_cast<int32_t>(positive.right_y) + negative.right_y;
-        assert(center_x >= 63998 && center_x <= 64002);
-        assert(center_y >= -2 && center_y <= 2);
-    }
 }
 
 int main() {
@@ -514,9 +443,7 @@ int main() {
     test_joystick_keepalive_refreshes_a_held_key();
     test_button_release_precedes_a_newer_repress();
     test_inventory_layer_keeps_xinput_and_maps_mouse_controls();
-    test_apex_jitter_uses_an_independent_generated_stick_layer();
     test_generated_forward_does_not_bias_physical_air_strafe();
-    test_translated_mouse_and_apex_jitter_are_composed_each_frame();
-    test_jitter_stays_centered_near_physical_stick_boundary();
+    test_xinput_presence_toggle_is_a_neutral_barrier();
     return 0;
 }

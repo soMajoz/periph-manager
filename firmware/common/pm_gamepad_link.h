@@ -13,6 +13,10 @@ enum {
     PM_GAMEPAD_FRAME_VERSION = 1,
     PM_GAMEPAD_FRAME_SIZE = 20,
     PM_GAMEPAD_FRAME_FLAG_NEUTRAL_BARRIER = 0x01,
+    // The RP2040 must enumerate the HID-only USB configuration while this
+    // bit is set. It is transported with every complete state frame so a
+    // reset on either MCU converges without a separate control transaction.
+    PM_GAMEPAD_FRAME_FLAG_XINPUT_DISABLED = 0x02,
 };
 
 typedef enum {

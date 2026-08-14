@@ -6,7 +6,7 @@ fn workspace_file(relative: &str) -> PathBuf {
 }
 
 #[test]
-fn active_kinematic_paths_are_deterministic_and_entropy_free() {
+fn active_kinematic_path_precomputes_bounded_spray_entropy_off_hot_ticks() {
     let host = fs::read_to_string(workspace_file("src/profile_engine.rs")).expect("profile engine source");
     let kinematic = fs::read_to_string(workspace_file("src/kinematic.rs")).expect("host kinematic source");
     let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
@@ -16,13 +16,15 @@ fn active_kinematic_paths_are_deterministic_and_entropy_free() {
     assert!(!controller.contains("esp_random"));
     assert!(!controller.contains("random_range_ms"));
     assert!(host.contains("kinematic_segment_position"));
+    assert!(kinematic.contains("precompute_endpoint_offsets"));
     assert!(!kinematic.contains("RustBasic"));
     assert!(kinematic.contains("smootherstep"));
     assert!(kinematic.contains("smootherstep_velocity"));
     assert!(kinematic.contains("smootherstep_acceleration"));
     assert!(controller.contains("smootherstep"));
-    assert!(controller.contains("smootherstep_velocity"));
-    assert!(controller.contains("smootherstep_acceleration"));
+    assert!(controller.contains("generate_endpoint_offsets"));
+    assert!(controller.contains("randomized_endpoint_offsets[MAX_SHOTS]"));
+    assert!(controller.contains("RANDOM_RADIUS_BASE_UNITS"));
     assert!(controller.contains("kinematic_max_us"));
     assert!(controller.contains("esp_timer_get_time"));
     assert!(controller.contains("deterministic_cadence_ms"));

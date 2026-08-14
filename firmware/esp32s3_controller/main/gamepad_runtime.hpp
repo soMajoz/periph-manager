@@ -33,6 +33,10 @@ enum gamepad_runtime_tx_kind_t : uint8_t {
 enum : uint32_t {
     /* Well below the RP2040's 100 ms stale-link safety timeout. */
     GAMEPAD_RUNTIME_KEEPALIVE_MS = 20,
+    // Mouse mode normally has no D5 traffic. While XInput is disabled this
+    // slower presence heartbeat makes an independently rebooted RP2040
+    // converge back to HID-only enumeration.
+    GAMEPAD_RUNTIME_PRESENCE_KEEPALIVE_MS = 100,
 };
 
 struct gamepad_runtime_tx_frame_t {
@@ -70,6 +74,7 @@ struct gamepad_runtime_t {
     bool release_pending;
     bool keepalive_clock_known;
     bool inventory_layer_active;
+    bool xinput_enabled;
 };
 
 void gamepad_runtime_init(gamepad_runtime_t *runtime, bool joystick);
@@ -90,6 +95,10 @@ bool gamepad_runtime_set_apex_layer(gamepad_runtime_t *runtime,
                                     const ApexGamepadOutput *output);
 bool gamepad_runtime_set_inventory_layer(gamepad_runtime_t *runtime,
                                          bool active);
+// Queues a neutral barrier carrying the requested USB-presence bit. The
+// RP2040 then performs the actual disconnect/re-enumeration.
+bool gamepad_runtime_set_xinput_enabled(gamepad_runtime_t *runtime,
+                                        bool enabled);
 bool gamepad_runtime_legacy_passthrough_enabled(
     const gamepad_runtime_t *runtime);
 bool gamepad_runtime_has_pending_tx(const gamepad_runtime_t *runtime);

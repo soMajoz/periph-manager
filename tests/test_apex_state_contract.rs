@@ -1,4 +1,4 @@
-use periph_manager::apex_state::{ApexGamepadJitterMode, ApexResolution, ApexSettings};
+use periph_manager::apex_state::{ApexResolution, ApexSettings};
 use periph_manager::device_state::DeviceArchiveV2;
 use periph_manager::game_context::ProtocolContext;
 
@@ -14,14 +14,6 @@ fn apex_defaults_do_not_construct_a_rust_profile_or_tremor() {
     let settings = ApexSettings::default();
     assert_eq!(settings.resolution, ApexResolution::R1920x1080);
     assert!(!settings.jitter_enabled);
-    assert_eq!(settings.jitter_stick_amplitude, 8_192);
-    assert_eq!(settings.jitter_direction_ms, 20);
-    assert_eq!(settings.jitter_radial_size_percent, 100);
-    assert_eq!(settings.jitter_radial_inner_percent, 50);
-    assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::HidMouse);
-    assert_eq!(settings.hid_mouse_amplitude, 4);
-    assert_eq!(settings.hid_mouse_dwell_ms, 1);
-    assert_eq!(settings.hid_mouse_rate_scale_percent, 100);
     assert_eq!(settings.x1_bind, "Mouse 4");
     assert_eq!(settings.x2_bind, "Mouse 5");
 }
@@ -64,30 +56,9 @@ fn neutral_apex_parameter_validation_rejects_invalid_controller_values() {
     assert_eq!(settings.armor_idle_ms, 20);
     assert!(!settings.apply_neutral_parameter("c1.f22", "3840x2160"));
     assert_eq!(settings.resolution, ApexResolution::R1920x1080);
-    assert!(!settings.apply_neutral_parameter("c1.f23", "255"));
-    assert!(!settings.apply_neutral_parameter("c1.f24", "81"));
-    assert!(!settings.apply_neutral_parameter("c1.f25", "4"));
-    assert!(!settings.apply_neutral_parameter("c1.f26", "96"));
-    assert!(!settings.apply_neutral_parameter("c1.f27", "unknown"));
-    assert!(!settings.apply_neutral_parameter("c1.f28", "0"));
-    assert!(!settings.apply_neutral_parameter("c1.f29", "11"));
-    assert!(!settings.apply_neutral_parameter("c1.f30", "401"));
-    assert!(settings.apply_neutral_parameter("c1.f23", "4096"));
-    assert!(settings.apply_neutral_parameter("c1.f24", "12"));
-    assert!(settings.apply_neutral_parameter("c1.f25", "60"));
-    assert!(settings.apply_neutral_parameter("c1.f26", "70"));
-    assert!(settings.apply_neutral_parameter("c1.f27", "radial_stick"));
-    assert!(settings.apply_neutral_parameter("c1.f28", "9"));
-    assert!(settings.apply_neutral_parameter("c1.f29", "3"));
-    assert!(settings.apply_neutral_parameter("c1.f30", "150"));
-    assert_eq!(settings.jitter_stick_amplitude, 4_096);
-    assert_eq!(settings.jitter_direction_ms, 12);
-    assert_eq!(settings.jitter_radial_size_percent, 60);
-    assert_eq!(settings.jitter_radial_inner_percent, 70);
-    assert_eq!(settings.gamepad_jitter_mode, ApexGamepadJitterMode::RadialStick);
-    assert_eq!(settings.hid_mouse_amplitude, 9);
-    assert_eq!(settings.hid_mouse_dwell_ms, 3);
-    assert_eq!(settings.hid_mouse_rate_scale_percent, 150);
+    for field in 23..=30 {
+        assert!(!settings.apply_neutral_parameter(&format!("c1.f{field}"), "1"));
+    }
 }
 
 #[test]

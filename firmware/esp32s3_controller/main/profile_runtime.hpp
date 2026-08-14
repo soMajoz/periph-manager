@@ -48,12 +48,15 @@ uint32_t profile_runtime_kinematic_last_us();
 uint32_t profile_runtime_kinematic_max_us();
 uint32_t profile_runtime_kinematic_late_ticks();
 uint32_t profile_runtime_kinematic_total_ticks();
+uint32_t profile_runtime_randomization_prepare_last_us();
+uint32_t profile_runtime_randomization_prepare_max_us();
 
 struct ProfileRuntimeKinematicBenchmark {
     uint32_t iterations;
     uint32_t total_us;
     uint32_t max_us;
     uint32_t over_budget;
+    uint32_t prepare_us;
     float checksum;
 };
 

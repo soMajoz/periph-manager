@@ -89,7 +89,7 @@ const uint8_t *tud_hid_descriptor_report_cb(uint8_t instance)
 const uint8_t *tud_descriptor_configuration_cb(uint8_t index)
 {
     (void)index;
-    return configuration_descriptor;
+    return pm_usb_configuration_descriptor();
 }
 
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
@@ -118,7 +118,8 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
 {
     (void)langid;
     if (index == PM_MS_OS_10_STRING_INDEX) {
-        return pm_ms_os_10_string_descriptor();
+        return pm_usb_xinput_enabled()
+            ? pm_ms_os_10_string_descriptor() : NULL;
     }
     size_t length = 0;
     if (index == STRID_LANGID) {

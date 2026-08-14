@@ -408,7 +408,7 @@ class DashboardView(context: Context) : View(context) {
         bindingButton(canvas, bindX, executionY, bindWidth, "toggle_bind", "Execution pause")
 
         activeToggleBindingRow(canvas, x, first + dp(72f), width, "Crouch modifier", "crouch_enabled", "crouch_bind", "Crouch")
-        activeNumericToggleRow(canvas, x, first + dp(108f), width, "Motion smoothing", "humanizer_enabled", "humanizer_strength")
+        activeNumericToggleRow(canvas, x, first + dp(108f), width, "Trajectory humanization", "humanizer_enabled", "humanizer_strength")
         activeToggleBindingRow(canvas, x, first + dp(144f), width, "Only while aiming", "ads_only", "ads_bind", "ADS")
         activeCheckboxRow(canvas, x, first + dp(180f), "Hip-fire mode", "hipfire_en")
         settingRow(canvas, x, first + dp(216f), width, "ST % (Crouch Timing)", "stp_crouch", 1.0)
@@ -489,7 +489,7 @@ class DashboardView(context: Context) : View(context) {
         y += liveHeight + dp(10f)
 
         val compactRows = 16
-        val settingRows = 12
+        val settingRows = 1
         val actionsHeight = dp(72f + compactRows * 38f + settingRows * 42f)
         card(canvas, padding, y, cardWidth, actionsHeight)
         sectionTitle(canvas, "APEX ACTIONS", padding + dp(14f), y + dp(25f))
@@ -517,42 +517,6 @@ class DashboardView(context: Context) : View(context) {
             activeCheckboxRow(canvas, padding, row, label, key)
             row += dp(38f)
         }
-        val jitterMode = snapshot.params["c1.f27"]
-        text(canvas, "Joystick jitter pattern", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
-        button(
-            canvas,
-            RectF(padding + cardWidth - dp(190f), row + dp(4f), padding + cardWidth - dp(12f), row + dp(34f)),
-            when (jitterMode) {
-                "hid_mouse", "steam_mouse" -> "Mouse jitter (HID + XInput)"
-                "radial_stick" -> "Radial stick (legacy)"
-                else -> jitterMode ?: "вЂ”"
-            },
-            jitterMode?.let {
-                Action.ChooseParam(
-                    "c1.f27",
-                    "Joystick jitter pattern",
-                    it,
-                    listOf("hid_mouse", "radial_stick"),
-                )
-            },
-        )
-        row += dp(42f)
-        text(canvas, "Controller-synced HID movements beside joystick XInput look", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "HID amplitude (counts, 1-40)", "c1.f28", 1.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Direction dwell (4 ms frames, 1-10)", "c1.f29", 1.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Timing scale (%, 50-400)", "c1.f30", 5.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Jitter stick amplitude (256-16384)", "c1.f23", 256.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Jitter direction duration (ms, 4-80)", "c1.f24", 1.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Jitter radial size (% of amplitude, 5-100)", "c1.f25", 1.0)
-        row += dp(42f)
-        settingRow(canvas, padding, row, cardWidth, "Jitter minimum radius (% of size, 0-95)", "c1.f26", 1.0)
-        row += dp(42f)
         settingRow(canvas, padding, row, cardWidth, "Armor idle window (ms)", "c1.f21", 1.0)
         row += dp(42f)
         for ((key, label) in listOf(
@@ -633,7 +597,7 @@ class DashboardView(context: Context) : View(context) {
             }
         }
         y += dp(248f)
-        card(canvas, padding, y, cardWidth, dp(224f))
+        card(canvas, padding, y, cardWidth, dp(286f))
         sectionTitle(canvas, "INPUT SETTINGS", padding + dp(14f), y + dp(25f))
         text(canvas, "Output mode is stored and confirmed by ESP32-S3", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
         button(canvas, RectF(padding + dp(14f), y + dp(72f), padding + cardWidth / 2f - dp(6f), y + dp(110f)), "MOUSE", Action.InputMode(ControllerInputMode.MOUSE), snapshot.inputMode == ControllerInputMode.MOUSE)
@@ -646,6 +610,16 @@ class DashboardView(context: Context) : View(context) {
             "OPEN GAMEPAD BINDINGS",
             Action.OpenGamepadBinder,
         )
+        text(canvas, "Physical controller toggle", padding + dp(14f), y + dp(244f), 11f, TEXT, false)
+        bindingButton(
+            canvas,
+            padding + cardWidth - dp(158f),
+            y + dp(224f),
+            dp(144f),
+            "gamepad_usb_toggle_bind",
+            "Physical controller toggle",
+        )
+        text(canvas, "Briefly reconnects USB HID while Windows removes/restores XInput", padding + dp(14f), y + dp(274f), 9f, MUTED, false)
     }
 
     private fun drawPresets(canvas: Canvas, width: Float, padding: Float) {
@@ -751,9 +725,7 @@ class DashboardView(context: Context) : View(context) {
         text(canvas, label, x + dp(14f), top + dp(21f), 13f, TEXT, false)
         if (key == "sensitivity" || key == "ads_sensitivity" || key == "fov" ||
             key == "humanizer_strength" || key == "hipfire_mult" ||
-            key == "stp_crouch" || key == "stp_stand" || key == "c1.f21" ||
-            key == "c1.f23" || key == "c1.f24" || key == "c1.f25" || key == "c1.f26" ||
-            key == "c1.f28" || key == "c1.f29" || key == "c1.f30"
+            key == "stp_crouch" || key == "stp_stand" || key == "c1.f21"
         ) {
             val controllerValue = snapshot.params[key]
             val displayValue = controllerValue?.let { displayParam(key) } ?: "—"

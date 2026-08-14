@@ -2,11 +2,64 @@ use std::f32::consts::PI;
 
 pub const TREMOR_FREQUENCY_HZ: f32 = 10.0;
 pub const MAX_TREMOR_UNITS: f32 = 2.0;
+pub const RANDOM_RADIUS_BASE_UNITS: f32 = 0.75;
+pub const RANDOM_RADIUS_PER_STRENGTH_UNITS: f32 = 0.75;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TremorMode {
     Off,
     RustAdvanced,
+}
+
+/// Maximum deviation of a cumulative recoil-table endpoint. The small first-
+/// shot radius grows smoothly through the spray; because this is an absolute
+/// endpoint bound, it cannot accumulate into an unbounded random walk.
+pub fn endpoint_randomization_radius(strength: f32, shot: usize, shots: usize) -> f32 {
+    let bounded_strength = strength.clamp(0.1, 2.0);
+    let max_radius = RANDOM_RADIUS_BASE_UNITS
+        + RANDOM_RADIUS_PER_STRENGTH_UNITS * bounded_strength;
+    let progress = if shots <= 1 {
+        0.0
+    } else {
+        shot.min(shots - 1) as f32 / (shots - 1) as f32
+    };
+    max_radius * (0.15 + 0.85 * smootherstep(progress))
+}
+
+fn xorshift32(state: &mut u32) -> u32 {
+    let mut word = if *state == 0 { 0x6d2b_79f5 } else { *state };
+    word ^= word << 13;
+    word ^= word >> 17;
+    word ^= word << 5;
+    *state = word;
+    word
+}
+
+fn signed_unit(raw: u16) -> f32 {
+    (raw as f32 / 32767.5) - 1.0
+}
+
+/// Desktop verification mirror of the controller precomputation. Runtime
+/// execution remains controller-owned; a fresh seed is chosen before each
+/// real spray during its existing start delay.
+pub fn precompute_endpoint_offsets(shots: usize, strength: f32, seed: u32) -> Vec<(f32, f32)> {
+    let mut state = seed;
+    let mut offsets = Vec::with_capacity(shots);
+    for shot in 0..shots {
+        let mut unit = (1.0, 0.0);
+        for _ in 0..32 {
+            let word = xorshift32(&mut state);
+            let candidate = (signed_unit(word as u16), signed_unit((word >> 16) as u16));
+            let squared = candidate.0 * candidate.0 + candidate.1 * candidate.1;
+            if squared > 0.000_001 && squared <= 1.0 {
+                unit = candidate;
+                break;
+            }
+        }
+        let radius = endpoint_randomization_radius(strength, shot, shots);
+        offsets.push((unit.0 * radius, unit.1 * radius));
+    }
+    offsets
 }
 
 /// Quintic ease-in/out used by the Rust advanced mode.  Its first and second
@@ -127,7 +180,8 @@ pub fn kinematic_segment_position(
 #[cfg(test)]
 mod tests {
     use super::{
-        kinematic_position_with_mode, kinematic_segment_position, smootherstep,
+        endpoint_randomization_radius, kinematic_position_with_mode,
+        kinematic_segment_position, precompute_endpoint_offsets, smootherstep,
         smootherstep_velocity, TremorMode, MAX_TREMOR_UNITS,
     };
 
@@ -228,5 +282,55 @@ mod tests {
         let after = kinematic_segment_position(20.0, 10.0, 30.0, 12.0, 20.0, 10.0, 10.0, 2.0, 0.01, 1.0, TremorMode::RustAdvanced, 2, 21.0);
         assert!((after.0 - before.0).abs() < 1.0);
         assert!((after.1 - before.1).abs() < 1.0);
+    }
+
+    #[test]
+    fn endpoint_randomization_is_bounded_and_grows_without_random_walk() {
+        let shots = 128;
+        let offsets = precompute_endpoint_offsets(shots, 2.0, 0x1234_5678);
+        assert_eq!(offsets.len(), shots);
+        for (shot, (x, y)) in offsets.into_iter().enumerate() {
+            let radius = endpoint_randomization_radius(2.0, shot, shots);
+            assert!(x * x + y * y <= radius * radius + 0.000_01);
+        }
+        assert!(endpoint_randomization_radius(1.0, 0, shots)
+            < endpoint_randomization_radius(1.0, shots - 1, shots));
+        assert!(endpoint_randomization_radius(2.0, shots - 1, shots) <= 2.25);
+    }
+
+    #[test]
+    fn endpoint_randomization_changes_between_sprays_but_is_seed_reproducible() {
+        let first = precompute_endpoint_offsets(64, 1.0, 7);
+        let replay = precompute_endpoint_offsets(64, 1.0, 7);
+        let next = precompute_endpoint_offsets(64, 1.0, 8);
+        assert_eq!(first, replay);
+        assert_ne!(first, next);
+    }
+
+    #[test]
+    fn kinematic_segments_reduce_the_linear_boundary_velocity_jump() {
+        let sample = |first_segment: bool, u: f32| {
+            if first_segment {
+                kinematic_segment_position(
+                    0.0, 0.0, 20.0, 10.0, 0.0, 0.0, 20.0, 10.0,
+                    u, 1.0, TremorMode::RustAdvanced, 1, u * 100.0,
+                )
+            } else {
+                kinematic_segment_position(
+                    20.0, 10.0, 30.0, 12.0, 20.0, 10.0, 10.0, 2.0,
+                    u, 1.0, TremorMode::RustAdvanced, 2, 100.0 + u * 100.0,
+                )
+            }
+        };
+        let epsilon = 0.001;
+        let before = sample(true, 1.0 - epsilon);
+        let boundary = sample(true, 1.0);
+        let after = sample(false, epsilon);
+        let incoming = ((boundary.0 - before.0) / epsilon, (boundary.1 - before.1) / epsilon);
+        let outgoing = ((after.0 - boundary.0) / epsilon, (after.1 - boundary.1) / epsilon);
+        let advanced_jump = (incoming.0 - outgoing.0).hypot(incoming.1 - outgoing.1);
+        let linear_jump = (20.0_f32 - 10.0).hypot(10.0_f32 - 2.0);
+        assert!(advanced_jump < linear_jump * 0.1,
+            "advanced={advanced_jump}, linear={linear_jump}");
     }
 }

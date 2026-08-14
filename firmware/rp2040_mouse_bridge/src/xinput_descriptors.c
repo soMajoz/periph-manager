@@ -6,7 +6,7 @@
 // channel/boot keyboard descriptors. The remaining four interfaces are the
 // Xbox 360 wired-controller descriptor block from the audited MIT GP2040-CE
 // reference, with interface and endpoint numbers reserved by this composite.
-const uint8_t configuration_descriptor[] = {
+const uint8_t configuration_descriptor_full[] = {
     // Configuration: 7 interfaces, remote wakeup, 300 mA.
     0x09, 0x02, 0xF3, 0x00, 0x07, 0x01, 0x04, 0xA0, 0x96,
 
@@ -58,9 +58,37 @@ const uint8_t configuration_descriptor[] = {
     0x06, 0x41, 0x00, 0x01, 0x01, 0x03,
 };
 
-_Static_assert(sizeof(configuration_descriptor) ==
-                   PM_USB_CONFIGURATION_DESCRIPTOR_LENGTH,
+_Static_assert(sizeof(configuration_descriptor_full) ==
+                   PM_USB_CONFIGURATION_DESCRIPTOR_FULL_LENGTH,
                "composite configuration descriptor length mismatch");
+
+// Same stable mouse, private PM1 and keyboard interfaces without the XInput
+// IAD/function. Switching to this descriptor makes Windows remove the Xbox
+// child device as if the controller cable had been unplugged.
+const uint8_t configuration_descriptor_hid_only[] = {
+    // Configuration: 3 HID interfaces, remote wakeup, 300 mA.
+    0x09, 0x02, 0x5B, 0x00, 0x03, 0x01, 0x04, 0xA0, 0x96,
+
+    // MI_00: HID boot mouse, EP 0x81 IN, 8 bytes, 1 ms.
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x01, 0x02, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x49, 0x00,
+    0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x01,
+
+    // MI_01: private HID Interrupt OUT/IN, 20 bytes, 1 ms.
+    0x09, 0x04, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0xBB, 0x00,
+    0x07, 0x05, 0x02, 0x03, 0x14, 0x00, 0x01,
+    0x07, 0x05, 0x82, 0x03, 0x14, 0x00, 0x01,
+
+    // MI_02: HID boot keyboard, EP 0x83 IN, 8 bytes, 1 ms.
+    0x09, 0x04, 0x02, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x3F, 0x00,
+    0x07, 0x05, 0x83, 0x03, 0x08, 0x00, 0x01,
+};
+
+_Static_assert(sizeof(configuration_descriptor_hid_only) ==
+                   PM_USB_CONFIGURATION_DESCRIPTOR_HID_ONLY_LENGTH,
+               "HID-only configuration descriptor length mismatch");
 
 // Microsoft OS 1.0 Extended Compatible ID descriptor. Windows associates
 // only MI_03 with the in-box XUSB stack; the Logitech-compatible HID
@@ -88,6 +116,24 @@ static const uint16_t ms_os_10_string_descriptor[] = {
 };
 
 static bool ms_os_request_active;
+static bool xinput_enabled = true;
+
+const uint8_t *pm_usb_configuration_descriptor(void)
+{
+    return xinput_enabled ? configuration_descriptor_full
+                          : configuration_descriptor_hid_only;
+}
+
+bool pm_usb_xinput_enabled(void)
+{
+    return xinput_enabled;
+}
+
+void pm_usb_set_xinput_enabled(bool enabled)
+{
+    xinput_enabled = enabled;
+    if (!enabled) ms_os_request_active = false;
+}
 
 const uint16_t *pm_ms_os_10_string_descriptor(void)
 {
@@ -97,6 +143,10 @@ const uint16_t *pm_ms_os_10_string_descriptor(void)
 bool pm_ms_os_10_vendor_control_xfer(uint8_t rhport, uint8_t stage,
                                      const tusb_control_request_t *request)
 {
+    if (!xinput_enabled) {
+        ms_os_request_active = false;
+        return false;
+    }
     if (stage == CONTROL_STAGE_SETUP) {
         ms_os_request_active = false;
         if (request == NULL ||

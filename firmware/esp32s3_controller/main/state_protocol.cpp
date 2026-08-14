@@ -64,6 +64,10 @@ constexpr size_t EVENT_LINE_MAX = 1024;
 constexpr uint32_t EVENT_RETRY_MS = 200;
 constexpr size_t PENDING_HOT_COMMIT_DEPTH = 32;
 constexpr size_t BIND_LABEL_MAX_LEN = 48;
+constexpr const char *GLOBAL_PARAMETER_GAME = "global";
+constexpr const char *GAMEPAD_USB_TOGGLE_BIND_KEY =
+    "gamepad_usb_toggle_bind";
+constexpr const char *DEFAULT_GAMEPAD_USB_TOGGLE_BIND = "F8";
 // Opaque wire opcode table. Meanings exist only in controller/client source.
 constexpr char OP_EVENT_SUBSCRIBE[] = "QS";
 constexpr char OP_EVENT_UNSUBSCRIBE[] = "QW";
@@ -205,6 +209,9 @@ state_protocol_input_mode_apply_fn input_mode_apply_callback = nullptr;
 void *input_mode_apply_context = nullptr;
 state_protocol_gamepad_mapping_apply_fn mapping_apply_callback = nullptr;
 void *mapping_apply_context = nullptr;
+state_protocol_gamepad_usb_bind_apply_fn gamepad_usb_bind_apply_callback = nullptr;
+void *gamepad_usb_bind_apply_context = nullptr;
+char gamepad_usb_toggle_bind[BIND_LABEL_MAX_LEN + 1] = "F8";
 pm_gamepad_mapping_t confirmed_gamepad_mapping = {};
 
 cJSON *load_and_validate_archive(const char *path,
@@ -230,11 +237,15 @@ bool pending_input_mode_valid = false;
 bool pending_input_mode_joystick = false;
 struct PendingHotCommit {
     bool valid = false;
+    char game[8] = {};
     char key[PARAM_KEY_MAX_LEN + 1] = {};
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
 };
 PendingHotCommit pending_hot_commits[PENDING_HOT_COMMIT_DEPTH] = {};
 void schedule_hot_parameter_commit(const char *key, const char *value);
+void schedule_hot_parameter_commit_for_game(const char *game,
+                                            const char *key,
+                                            const char *value);
 void flush_pending_hot_parameter_commits();
 HotParameterCacheEntry hot_parameter_cache[HOT_PARAMETER_CACHE_CAPACITY] = {};
 char hot_parameter_cache_game[8] = {};
@@ -855,6 +866,34 @@ bool hot_parameter_string(const char *base, char *output, size_t output_size)
     return true;
 }
 
+bool hot_parameter_string_for_game(const char *game, const char *base,
+                                   char *output, size_t output_size)
+{
+    if (game == nullptr || !hot_parameter_key_is_safe(base) ||
+        output == nullptr || output_size == 0) {
+        return false;
+    }
+    if (strcmp(game, active_hot_parameter_game()) == 0) {
+        return hot_parameter_string(base, output, output_size);
+    }
+    char path[PARAM_KEY_MAX_LEN + 64] = {};
+    hot_parameter_path_for_game(game, base, path, sizeof(path));
+    FILE *file = fopen(path, "rb");
+    if (file == nullptr) return false;
+    const size_t count = fread(output, 1, output_size, file);
+    const bool valid = !ferror(file) && count < output_size;
+    fclose(file);
+    if (!valid) return false;
+    output[count] = '\0';
+    return true;
+}
+
+bool global_parameter_key(const char *key)
+{
+    return key != nullptr &&
+           strcmp(key, GAMEPAD_USB_TOGGLE_BIND_KEY) == 0;
+}
+
 bool hot_parameter_file_present_for_game(const char *game, const char *base)
 {
     if (!hot_parameter_key_is_safe(base)) return false;
@@ -1081,6 +1120,11 @@ void remove_hot_parameter_files()
             }
         }
     }
+    char global_path[PARAM_KEY_MAX_LEN + 64] = {};
+    hot_parameter_path_for_game(
+        GLOBAL_PARAMETER_GAME, GAMEPAD_USB_TOGGLE_BIND_KEY,
+        global_path, sizeof(global_path));
+    remove(global_path);
     memset(hot_parameter_cache, 0, sizeof(hot_parameter_cache));
     hot_parameter_cache_game[0] = '\0';
 }
@@ -1570,6 +1614,13 @@ void clear_legacy_controller_state()
     remove(SLOT_A_PATH);
     remove(SLOT_B_PATH);
     remove_hot_parameter_files();
+    strncpy(gamepad_usb_toggle_bind, DEFAULT_GAMEPAD_USB_TOGGLE_BIND,
+            sizeof(gamepad_usb_toggle_bind) - 1);
+    gamepad_usb_toggle_bind[sizeof(gamepad_usb_toggle_bind) - 1] = '\0';
+    if (gamepad_usb_bind_apply_callback != nullptr) {
+        (void)gamepad_usb_bind_apply_callback(
+            gamepad_usb_toggle_bind, gamepad_usb_bind_apply_context);
+    }
     if (keep_firmware) {
         remove(firmware_path_for_slot(active_slot == 'a' ? 'b' : 'a'));
         profile_runtime_reset_configuration();
@@ -2015,13 +2066,24 @@ bool inject_confirmed_mapping(cJSON *root)
 
 void schedule_hot_parameter_commit(const char *key, const char *value)
 {
-    // The deferred worker eventually performs hot_parameter_set_string(key, value)
-    // after the command and HID paths have returned to their normal cadence.
+    schedule_hot_parameter_commit_for_game(
+        global_parameter_key(key) ? GLOBAL_PARAMETER_GAME
+                                  : active_hot_parameter_game(),
+        key, value);
+}
+
+void schedule_hot_parameter_commit_for_game(const char *game,
+                                            const char *key,
+                                            const char *value)
+{
+    // Capture the scope now. The active game may change before the deferred
+    // worker reaches LittleFS.
     if (key == nullptr || value == nullptr) return;
     portENTER_CRITICAL(&runtime_persist_mux);
     PendingHotCommit *slot = nullptr;
     for (auto &candidate : pending_hot_commits) {
-        if (candidate.valid && strcmp(candidate.key, key) == 0) {
+        if (candidate.valid && strcmp(candidate.game, game) == 0 &&
+            strcmp(candidate.key, key) == 0) {
             slot = &candidate;
             break;
         }
@@ -2029,6 +2091,8 @@ void schedule_hot_parameter_commit(const char *key, const char *value)
     }
     if (slot != nullptr) {
         slot->valid = true;
+        strncpy(slot->game, game, sizeof(slot->game) - 1);
+        slot->game[sizeof(slot->game) - 1] = '\0';
         strncpy(slot->key, key, sizeof(slot->key) - 1);
         slot->key[sizeof(slot->key) - 1] = '\0';
         strncpy(slot->value, value, sizeof(slot->value) - 1);
@@ -2052,8 +2116,10 @@ void flush_pending_hot_parameter_commits()
     portEXIT_CRITICAL(&runtime_persist_mux);
     for (const auto &entry : pending) {
         if (entry.valid) {
-            if (hot_parameter_set_string(entry.key, entry.value) != ESP_OK) {
-                schedule_hot_parameter_commit(entry.key, entry.value);
+            if (hot_parameter_set_string_for_game(
+                    entry.game, entry.key, entry.value) != ESP_OK) {
+                schedule_hot_parameter_commit_for_game(
+                    entry.game, entry.key, entry.value);
             }
         }
     }
@@ -2063,6 +2129,16 @@ void apply_hot_parameter_to_runtime(bool neutral, uint8_t neutral_context,
                                     uint16_t neutral_field, const char *key,
                                     const char *value)
 {
+    if (global_parameter_key(key)) {
+        strncpy(gamepad_usb_toggle_bind, value,
+                sizeof(gamepad_usb_toggle_bind) - 1);
+        gamepad_usb_toggle_bind[sizeof(gamepad_usb_toggle_bind) - 1] = '\0';
+        if (gamepad_usb_bind_apply_callback != nullptr) {
+            (void)gamepad_usb_bind_apply_callback(
+                gamepad_usb_toggle_bind, gamepad_usb_bind_apply_context);
+        }
+        return;
+    }
     if (active_game_is_apex()) {
         if (neutral && neutral_context == 1) {
             apex_runtime_apply_parameter(neutral_field, value);
@@ -2112,7 +2188,12 @@ void set_hot_param(char *payload)
         send_error("ARGUMENT", "unsafe parameter key");
         return;
     }
-    if (hot_parameter_string(key, previous, sizeof(previous)) && strcmp(previous, value) == 0) {
+    const bool global = global_parameter_key(key);
+    const bool has_previous = global
+        ? hot_parameter_string_for_game(
+              GLOBAL_PARAMETER_GAME, key, previous, sizeof(previous))
+        : hot_parameter_string(key, previous, sizeof(previous));
+    if (has_previous && strcmp(previous, value) == 0) {
         // The persisted value can already match while the volatile runtime
         // has just been reset (for example after booting directly into the
         // Apex context). Reapply it to RAM, but avoid another flash commit.
@@ -2121,7 +2202,9 @@ void set_hot_param(char *payload)
         protocol_print("PM1 PARAM_OK %s\n", wire_key);
         return;
     }
-    hot_parameter_cache_store(active_hot_parameter_game(), key, value);
+    if (!global) {
+        hot_parameter_cache_store(active_hot_parameter_game(), key, value);
+    }
     schedule_hot_parameter_commit(key, value);
     apply_hot_parameter_to_runtime(neutral, neutral_context, neutral_field, key, value);
     state_protocol_mark_parameter_changed(wire_key, value);
@@ -2155,12 +2238,15 @@ void send_hot_params()
 {
     if (command_route_cancelled()) return;
     if (active_game_is_apex()) {
-        protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(apex_parameter_count()));
+        protocol_print("PM1 PARAMS %u\n",
+                       static_cast<unsigned>(apex_parameter_count() + 1U));
         for (size_t index = 0; index < apex_parameter_count(); ++index) {
             if (command_route_cancelled()) return;
             send_apex_effective_parameter(index);
             if ((index & 0x0Fu) == 0) vTaskDelay(1);
         }
+        protocol_print("%s %s\n", GAMEPAD_USB_TOGGLE_BIND_KEY,
+                       gamepad_usb_toggle_bind);
         protocol_print("PM1 PARAMS END\n");
         return;
     }
@@ -2183,7 +2269,9 @@ void send_hot_params()
             if ((field & 0x0Fu) == 0) vTaskDelay(1);
         }
     }
-    protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count));
+    protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count + 1U));
+    protocol_print("%s %s\n", GAMEPAD_USB_TOGGLE_BIND_KEY,
+                   gamepad_usb_toggle_bind);
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
         if (command_route_cancelled()) return;
         send_hot_param_if_present(PARAM_KEYS[index]);
@@ -2280,7 +2368,7 @@ void send_host_status()
 
 void send_runtime_status()
 {
-    protocol_print("PM1 RUNTIME game=%s input=%s enabled=%u streaming=%u active=%s crouch=%u k_crouch=%u k_ads=%u kin_last_us=%" PRIu32 " kin_max_us=%" PRIu32 " kin_late=%" PRIu32 " kin_ticks=%" PRIu32 "\n",
+    protocol_print("PM1 RUNTIME game=%s input=%s enabled=%u streaming=%u active=%s crouch=%u k_crouch=%u k_ads=%u kin_last_us=%" PRIu32 " kin_max_us=%" PRIu32 " kin_late=%" PRIu32 " kin_ticks=%" PRIu32 " rand_prepare_us=%" PRIu32 " rand_prepare_max_us=%" PRIu32 "\n",
                    active_game[0] == 'A' ? "APEX" : "RUST", input_mode_joystick ? "JOYSTICK" : "MOUSE",
                    profile_runtime_macro_enabled() ? 1u : 0u,
                    profile_runtime_is_streaming() ? 1u : 0u,
@@ -2289,7 +2377,9 @@ void send_runtime_status()
                    profile_runtime_keyboard_crouch() ? 1u : 0u,
                    profile_runtime_keyboard_ads() ? 1u : 0u,
                    profile_runtime_kinematic_last_us(), profile_runtime_kinematic_max_us(),
-                   profile_runtime_kinematic_late_ticks(), profile_runtime_kinematic_total_ticks());
+                   profile_runtime_kinematic_late_ticks(), profile_runtime_kinematic_total_ticks(),
+                   profile_runtime_randomization_prepare_last_us(),
+                   profile_runtime_randomization_prepare_max_us());
 }
 
 bool apply_context_value(const char *key, char *value)
@@ -2627,9 +2717,11 @@ void process_command(char *command)
         const ProfileRuntimeKinematicBenchmark benchmark =
             profile_runtime_run_kinematic_benchmark(static_cast<uint32_t>(requested));
         protocol_print("PM1 KIN BENCH iterations=%" PRIu32 " total_us=%" PRIu32
-                       " max_us=%" PRIu32 " over_100us=%" PRIu32 " checksum=%.3f\n",
+                       " max_us=%" PRIu32 " over_100us=%" PRIu32
+                       " prepare_512_us=%" PRIu32 " checksum=%.3f\n",
                        benchmark.iterations, benchmark.total_us, benchmark.max_us,
-                       benchmark.over_budget, static_cast<double>(benchmark.checksum));
+                       benchmark.over_budget, benchmark.prepare_us,
+                       static_cast<double>(benchmark.checksum));
     } else if (strcmp(command, "P") == 0 || strcmp(command, "p") == 0) {
         protocol_print("OK_SAKURA_V2\n");
     } else if (strcmp(command, "R") == 0 || strcmp(command, "r") == 0) {
@@ -2710,6 +2802,14 @@ bool state_protocol_init()
     storage_ready = true;
     migrate_legacy_rust_storage();
     migrate_hot_parameters_to_littlefs();
+    if (!hot_parameter_string_for_game(
+            GLOBAL_PARAMETER_GAME, GAMEPAD_USB_TOGGLE_BIND_KEY,
+            gamepad_usb_toggle_bind, sizeof(gamepad_usb_toggle_bind))) {
+        strncpy(gamepad_usb_toggle_bind,
+                DEFAULT_GAMEPAD_USB_TOGGLE_BIND,
+                sizeof(gamepad_usb_toggle_bind) - 1);
+        gamepad_usb_toggle_bind[sizeof(gamepad_usb_toggle_bind) - 1] = '\0';
+    }
     char configured_game[sizeof(active_game)] = {};
     if (nvs_string("active_game", configured_game, sizeof(configured_game)) &&
         (strcmp(configured_game, "RUST") == 0 || strcmp(configured_game, "APEX") == 0)) {
@@ -2814,6 +2914,16 @@ void state_protocol_set_gamepad_mapping_apply_callback(
 {
     mapping_apply_callback = callback;
     mapping_apply_context = context;
+}
+
+void state_protocol_set_gamepad_usb_bind_apply_callback(
+    state_protocol_gamepad_usb_bind_apply_fn callback, void *context)
+{
+    gamepad_usb_bind_apply_callback = callback;
+    gamepad_usb_bind_apply_context = context;
+    if (callback != nullptr) {
+        (void)callback(gamepad_usb_toggle_bind, context);
+    }
 }
 
 bool state_protocol_copy_gamepad_mapping(pm_gamepad_mapping_t *mapping)

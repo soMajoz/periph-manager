@@ -52,7 +52,7 @@ fn capslock_physical_hid_edge_is_matched_inside_the_controller() {
 }
 
 #[test]
-fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
+fn joystick_mode_has_no_apex_jitter_generator_or_tuning_fields() {
     let header = std::fs::read_to_string(
         "firmware/esp32s3_controller/main/apex_runtime.hpp",
     )
@@ -73,33 +73,38 @@ fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
     assert!(header.contains("struct ApexGamepadOutput"));
     assert!(header.contains("uint32_t target_bits"));
     assert!(header.contains("apex_runtime_take_gamepad_output"));
-    assert!(header.contains("int16_t right_x"));
-    assert!(header.contains("int16_t right_y"));
-    assert!(!apex.contains("JITTER_GAMEPAD_UNIT"));
+    assert!(!header.contains("int16_t right_x"));
+    assert!(!header.contains("int16_t right_y"));
     assert!(gamepad.contains("gamepad_runtime_set_apex_layer"));
-    assert!(gamepad.contains("pm_gamepad_mapping_apply"));
-    assert!(gamepad.contains("output->right_x, output->right_y"));
-    assert!(!gamepad.contains("output->mouse_x, output->mouse_y"));
-    assert!(gamepad.contains("pm_gamepad_radial_compose"));
-    assert!(main.contains("gamepad_runtime_set_apex_layer"));
-    assert!(apex.contains("JITTER_GAMEPAD_HID_FRAME_US = 4000"));
-    assert!(apex.contains("take_due_gamepad_hid_mouse_delta"));
-    let hid_route = apex
-        .split("if (joystick_hid_mouse_mode())")
+    let apex_layer = gamepad
+        .split("bool gamepad_runtime_set_apex_layer")
         .nth(1)
-        .and_then(|tail| tail.split("if (state.joystick_output)").next())
-        .expect("Joystick HID jitter route should exist");
-    assert!(hid_route.contains("take_due_gamepad_hid_mouse_delta"));
-    assert!(apex.contains("state.hid_mouse_amplitude"));
-    assert!(apex.contains("state.hid_mouse_dwell_frames"));
-    assert!(apex.contains("state.hid_mouse_rate_scale_percent"));
-    assert!(apex.contains("state.gamepad_hid_mouse_neutral_pending"));
+        .and_then(|tail| tail.split("bool gamepad_runtime_set_inventory_layer").next())
+        .expect("Apex generated layer should exist");
+    assert!(apex_layer.contains("pm_gamepad_mapping_apply"));
+    assert!(!apex_layer.contains("output->right_x"));
+    assert!(!apex_layer.contains("output->right_y"));
+    assert!(main.contains("gamepad_runtime_set_apex_layer"));
+    for removed in [
+        "gamepad_jitter", "hid_mouse_", "JITTER_GAMEPAD",
+        "take_due_gamepad", "joystick_hid_mouse",
+    ] {
+        assert!(!apex.contains(removed), "removed gamepad jitter token remains: {removed}");
+    }
+    let mouse_reports = apex
+        .split("void apex_runtime_on_mouse_report")
+        .nth(1)
+        .and_then(|tail| tail.split("void apex_runtime_on_keyboard_binding").next())
+        .expect("physical mouse route should exist");
+    assert!(mouse_reports.contains("if (joystick_output || !jitter_gate_active())"));
+    let scheduled_mouse = apex
+        .split("bool apex_runtime_take_scheduled_mouse_output")
+        .nth(1)
+        .and_then(|tail| tail.split("bool apex_runtime_take_gamepad_output").next())
+        .expect("scheduled mouse route should exist");
+    assert!(scheduled_mouse.contains("if (state.joystick_output || !jitter_gate_active())"));
     assert!(apex.contains("return take_due_jitter_delta(now_us"),
             "Mouse mode must retain its independent proven jitter scheduler");
-    assert!(!apex.contains("queue_joystick_hid_mouse_neutral"));
-    assert!(!apex.contains("hid_mouse_balance_"));
-    assert!(!apex.contains("JITTER_STEAM_BASE_INTERVAL_MS"));
-    assert!(!apex.contains("take_due_steam_mouse_delta"));
 
     let scheduled = main
         .split("ApexMouseOutput apex_output = {};")
@@ -111,16 +116,6 @@ fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
     assert!(scheduled.contains("apex_runtime_take_scheduled_mouse_output"));
     assert!(scheduled.contains("send_apex_mouse_packet"));
 
-    let apex_mouse_sender = main
-        .split("static void send_apex_mouse_packet")
-        .nth(1)
-        .and_then(|tail| tail.split("static void gamepad_runtime_on_keyboard_report").next())
-        .expect("dedicated Apex mouse sender should exist");
-    assert!(apex_mouse_sender.contains("if (joystick_mode)"));
-    assert!(apex_mouse_sender.contains("send_mouse_packet_unchecked"));
-    assert!(apex_mouse_sender.contains("send_mouse_packet(event)"));
-    assert!(main.matches("send_apex_mouse_packet").count() >= 3);
-
     let button_composer = main
         .split("static uint8_t compose_apex_mouse_buttons")
         .nth(1)
@@ -130,8 +125,21 @@ fn joystick_apex_can_layer_hid_mouse_jitter_without_replacing_physical_look() {
     assert!(button_composer.contains("generated_buttons"));
     assert!(button_composer.contains("physical_buttons | generated_buttons"));
     assert!(scheduled.contains("compose_apex_mouse_buttons"));
-    assert!(main.matches("release_downstream_hid_mouse_buttons").count() >= 2);
-    assert!(main.contains("downstream_hid_mouse_neutral_requested.exchange"));
+    let parameters = std::fs::read_to_string("firmware/common/apex_parameters.c")
+        .expect("Apex parameter catalog should be readable");
+    let desktop = std::fs::read_to_string("src/main.rs")
+        .expect("desktop UI should be readable");
+    let android = std::fs::read_to_string(
+        "android/app/src/main/java/com/periphmanager/android/ui/DashboardView.kt",
+    )
+    .expect("Android UI should be readable");
+    for field in 23..=30 {
+        let token = format!("c1.f{field}");
+        assert!(!desktop.contains(&token));
+        assert!(!android.contains(&token));
+    }
+    assert!(!parameters.contains("apex_gamepad_jitter"));
+    assert!(!parameters.contains("apex_hid_mouse"));
 }
 
 #[test]

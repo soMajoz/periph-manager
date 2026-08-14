@@ -127,7 +127,9 @@ static void test_unknown_flags_are_rejected(void) {
     const pm_gamepad_state_t movement = pressed_state(2U);
     uint8_t frame[PM_GAMEPAD_FRAME_SIZE];
 
-    assert(!pm_gamepad_frame_encode(8U, 0x02U, &movement, frame));
+    assert(pm_gamepad_frame_encode(
+        8U, PM_GAMEPAD_FRAME_FLAG_XINPUT_DISABLED, &movement, frame));
+    assert(!pm_gamepad_frame_encode(9U, 0x04U, &movement, frame));
 }
 
 static void test_parser_recovers_incrementally_after_corruption(void) {

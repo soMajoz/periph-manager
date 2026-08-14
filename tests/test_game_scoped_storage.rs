@@ -22,7 +22,8 @@ fn hot_parameters_use_filesystem_storage_instead_of_one_nvs_entry_per_value() {
         .expect("ESP32 state protocol should be readable");
     assert!(source.contains("hot_parameter_path"));
     assert!(source.contains("migrate_hot_parameters_to_littlefs"));
-    assert!(source.contains("hot_parameter_set_string(key, value)"));
+    assert!(source.contains("hot_parameter_set_string_for_game"));
+    assert!(source.contains("char game[8]"));
     assert!(!source.contains("scoped_nvs_set_string(key, value)"));
 }
 

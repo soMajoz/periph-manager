@@ -92,6 +92,8 @@ using state_protocol_input_mode_apply_fn = bool (*)(bool joystick,
                                                     void *context);
 using state_protocol_gamepad_mapping_apply_fn = bool (*)(
     const pm_gamepad_mapping_t *mapping, void *context);
+using state_protocol_gamepad_usb_bind_apply_fn = bool (*)(
+    const char *bind, void *context);
 
 enum class StateProtocolRoute : uint8_t {
     Rp2040,
@@ -113,6 +115,8 @@ void state_protocol_set_input_mode_apply_callback(
     state_protocol_input_mode_apply_fn callback, void *context);
 void state_protocol_set_gamepad_mapping_apply_callback(
     state_protocol_gamepad_mapping_apply_fn callback, void *context);
+void state_protocol_set_gamepad_usb_bind_apply_callback(
+    state_protocol_gamepad_usb_bind_apply_fn callback, void *context);
 bool state_protocol_copy_gamepad_mapping(pm_gamepad_mapping_t *mapping);
 void state_protocol_process_line(const uint8_t *bytes, size_t length,
                                  StateProtocolRoute route,

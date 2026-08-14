@@ -18,14 +18,6 @@ static const apex_parameter_definition_t DEFINITIONS[] = {
     {20u, "apex_wheel", "Wheel Up"},
     {21u, "apex_armor_idle", "20"},
     {22u, "apex_resolution", "1920x1080"},
-    {23u, "apex_jitter_stick_amplitude", "8192"},
-    {24u, "apex_jitter_direction_ms", "20"},
-    {25u, "apex_jitter_radial_size_percent", "100"},
-    {26u, "apex_jitter_radial_inner_percent", "50"},
-    {27u, "apex_gamepad_jitter_mode", "hid_mouse"},
-    {28u, "apex_hid_mouse_amplitude", "4"},
-    {29u, "apex_hid_mouse_dwell_ms", "1"},
-    {30u, "apex_hid_mouse_rate_scale_percent", "100"},
 };
 
 size_t apex_parameter_count(void)
