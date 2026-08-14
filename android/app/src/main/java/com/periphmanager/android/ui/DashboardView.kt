@@ -994,7 +994,7 @@ class DashboardView(context: Context) : View(context) {
         val margin = dp(28f)
         val modalTop = top + (viewportHeight - dp(190f)) / 2f
         card(canvas, margin, modalTop, width - margin * 2f, dp(190f))
-        sectionTitle(canvas, "CONTROLLER TRANSFER", margin + dp(18f), modalTop + dp(31f))
+        sectionTitle(canvas, "CONTROLLER OPERATION", margin + dp(18f), modalTop + dp(31f))
         text(canvas, transfer.title, margin + dp(18f), modalTop + dp(65f), 14f, TEXT, true)
         val bar = RectF(margin + dp(18f), modalTop + dp(91f), width - margin - dp(18f), modalTop + dp(111f))
         paint.color = SURFACE_RAISED
@@ -1004,10 +1004,10 @@ class DashboardView(context: Context) : View(context) {
             canvas.drawRoundRect(RectF(bar.left, bar.top, bar.left + bar.width() * transfer.fraction, bar.bottom), dp(10f), dp(10f), paint)
         }
         val detail = if (transfer.totalBytes > 0) {
-            "${transfer.completedBytes.coerceAtMost(transfer.totalBytes)} / ${transfer.totalBytes} bytes · ${(transfer.fraction * 100f).toInt()}%"
+            "${transfer.completedBytes.coerceAtMost(transfer.totalBytes)} / ${transfer.totalBytes} ${transfer.unitLabel} · ${(transfer.fraction * 100f).toInt()}%"
         } else "Waiting for ESP32"
         text(canvas, detail, margin + dp(18f), modalTop + dp(141f), 11f, MUTED, false)
-        text(canvas, "Controls are locked until the transfer finishes", margin + dp(18f), modalTop + dp(166f), 10f, MUTED, false)
+        text(canvas, "Controls are locked until the operation finishes", margin + dp(18f), modalTop + dp(166f), 10f, MUTED, false)
     }
 
     private fun settingRow(canvas: Canvas, x: Float, top: Float, width: Float, label: String, key: String, amount: Double) {

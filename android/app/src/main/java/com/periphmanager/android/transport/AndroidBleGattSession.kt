@@ -67,7 +67,15 @@ class AndroidBleGattSession private constructor(
             return
         }
         when (newState) {
-            BluetoothProfile.STATE_CONNECTED -> perform(activeGatt, setup.onConnected())
+            BluetoothProfile.STATE_CONNECTED -> {
+                // Best effort only: a high connection priority substantially
+                // reduces long PM1 response gaps on phones that otherwise
+                // keep the GATT link in a power-saving interval.
+                runCatching {
+                    activeGatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                }
+                perform(activeGatt, setup.onConnected())
+            }
             BluetoothProfile.STATE_DISCONNECTED -> disconnectFromRemote("BLE controller disconnected")
         }
     }
@@ -293,7 +301,7 @@ class AndroidBleGattSession private constructor(
     }
 
     companion object {
-        private const val SETUP_TIMEOUT_MS = 15_000L
+        private const val SETUP_TIMEOUT_MS = 25_000L
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         fun connect(

@@ -33,6 +33,11 @@ object PatternPreviewBuilder {
     private const val RANDOM_RADIUS_PER_STRENGTH = 0.75f
     private const val WIND_BASE = 0.35f
     private const val WIND_PER_STRENGTH = 0.35f
+    private const val WIND_ARC_GAIN = 2f
+    private const val SEMI_AUTO_ENDPOINT_SCALE = 0.40f
+    private const val SEMI_AUTO_ENDPOINT_X_SCALE = 0.25f
+    private const val SEMI_AUTO_WIND_SCALE = 0.90f
+    private const val SEMI_AUTO_WIND_X_SCALE = 0.80f
 
     fun build(profile: FirmwareProfile, params: Map<String, String>, seed: UInt): PatternPreviewModel? {
         if (profile.points.isEmpty()) return null
@@ -45,7 +50,7 @@ object PatternPreviewBuilder {
         if (bullets <= 0) return null
 
         val strength = (params["humanizer_strength"]?.toFloatOrNull() ?: 1f).coerceIn(0.1f, 2f)
-        val spray = sprayPoints(bullets, strength, seed)
+        val spray = sprayPoints(bullets, strength, seed, profile.semiAuto)
         val timingMultiplier =
             (if (params["${keyBase}_muzzle"].equals("Muzzle Boost", true)) 0.9f else 1f) *
             (if (params["${keyBase}_burst"].asBool()) 0.70f else 1f) *
@@ -127,12 +132,13 @@ object PatternPreviewBuilder {
                         startX, startY, targetX, targetY,
                         previousDeltaX, previousDeltaY,
                         endVelocityX, endVelocityY,
+                        point.windX, point.windY,
                         progress,
                     )
                 }
                 samples += PatternPreviewSample(
-                    position.first,
-                    position.second,
+                    roundAwayFromZero(position.first),
+                    roundAwayFromZero(position.second),
                     bullet * periodMs + part * periodMs / parts,
                 )
             }
@@ -152,6 +158,8 @@ object PatternPreviewBuilder {
         startVelocityY: Float,
         endVelocityX: Float,
         endVelocityY: Float,
+        windX: Float,
+        windY: Float,
         progress: Float,
     ): Pair<Float, Float> {
         val u = progress.coerceIn(0f, 1f)
@@ -163,13 +171,16 @@ object PatternPreviewBuilder {
         val h10 = u3 - 2f * u2 + u
         val h01 = -2f * u3 + 3f * u2
         val h11 = u3 - u2
+        val returningArc = 16f * u2 * (1f - u) * (1f - u)
         return Pair(
-            h00 * startX + h10 * startVelocityX + h01 * endX + h11 * endVelocityX,
-            h00 * startY + h10 * startVelocityY + h01 * endY + h11 * endVelocityY,
+            h00 * startX + h10 * startVelocityX + h01 * endX + h11 * endVelocityX +
+                windX * WIND_ARC_GAIN * returningArc,
+            h00 * startY + h10 * startVelocityY + h01 * endY + h11 * endVelocityY +
+                windY * WIND_ARC_GAIN * returningArc,
         )
     }
 
-    private fun sprayPoints(shots: Int, strength: Float, seed: UInt): List<SprayPoint> {
+    private fun sprayPoints(shots: Int, strength: Float, seed: UInt, semiAuto: Boolean): List<SprayPoint> {
         val random = XorShift32(seed)
         var impulseX = 0f
         var impulseY = 0f
@@ -207,11 +218,15 @@ object PatternPreviewBuilder {
                 windX = it.first
                 windY = it.second
             }
+            val endpointScale = if (semiAuto) SEMI_AUTO_ENDPOINT_SCALE else 1f
+            val endpointXScale = if (semiAuto) SEMI_AUTO_ENDPOINT_X_SCALE else 1f
+            val windScale = if (semiAuto) SEMI_AUTO_WIND_SCALE else 1f
+            val windXScale = if (semiAuto) SEMI_AUTO_WIND_X_SCALE else 1f
             SprayPoint(
-                endpointX = if (shot == 0) 0f else offsetX,
-                endpointY = if (shot == 0) 0f else offsetY,
-                windX = windX,
-                windY = windY,
+                endpointX = if (shot == 0) 0f else offsetX * endpointScale * endpointXScale,
+                endpointY = if (shot == 0) 0f else offsetY * endpointScale,
+                windX = windX * windScale * windXScale,
+                windY = windY * windScale,
             )
         }
     }
@@ -249,8 +264,10 @@ object PatternPreviewBuilder {
     private fun isSmg(profileId: String): Boolean =
         profileId.equals("THOMPSON", true) || profileId.equals("Custom SMG", true)
 
-    private fun roundAwayFromZero(value: Float): Float =
-        if (value >= 0f) kotlin.math.floor(value + 0.5f) else kotlin.math.ceil(value - 0.5f)
+    private fun roundAwayFromZero(value: Float): Float {
+        val rounded = if (value >= 0f) kotlin.math.floor(value + 0.5f) else kotlin.math.ceil(value - 0.5f)
+        return if (rounded == 0f) 0f else rounded
+    }
 
     private fun signedUnit(raw: Int): Float = raw / 32767.5f - 1f
 

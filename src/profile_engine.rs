@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::kinematic::{
-    precompute_spray_randomization, wind_mouse_segment_position, SprayRandomizationPoint,
-    TremorMode,
+    precompute_spray_randomization_for_profile, wind_mouse_segment_position,
+    SprayRandomizationPoint, TremorMode,
 };
 use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
@@ -225,7 +225,12 @@ impl ProfileEngine {
             HumanizeMode::Advanced => TremorMode::RustAdvanced,
         };
         let randomization = if options.humanize == HumanizeMode::Advanced {
-            precompute_spray_randomization(bullets, options.humanize_strength, seed)
+            precompute_spray_randomization_for_profile(
+                bullets,
+                options.humanize_strength,
+                seed,
+                profile.semi_auto,
+            )
         } else {
             vec![SprayRandomizationPoint::default(); bullets]
         };
@@ -276,6 +281,8 @@ impl ProfileEngine {
                     start_velocity_y,
                     end_velocity_x,
                     end_velocity_y,
+                    spray_point.wind_x,
+                    spray_point.wind_y,
                     progress,
                     tremor_mode,
                 );
@@ -611,11 +618,19 @@ mod tests {
         assert_eq!(preview.vanilla.shots.len(), preview.randomized.shots.len());
         assert_eq!(preview.vanilla.shots.len(), 30);
         assert_eq!(
-            preview.vanilla.samples.last().map(|sample| sample.elapsed_ms),
+            preview
+                .vanilla
+                .samples
+                .last()
+                .map(|sample| sample.elapsed_ms),
             Some(preview.duration_ms)
         );
         assert_eq!(
-            preview.randomized.samples.last().map(|sample| sample.elapsed_ms),
+            preview
+                .randomized
+                .samples
+                .last()
+                .map(|sample| sample.elapsed_ms),
             Some(preview.duration_ms)
         );
         assert_ne!(preview.vanilla.samples, preview.randomized.samples);

@@ -31,7 +31,9 @@ fn active_kinematic_path_precomputes_bounded_spray_entropy_off_hot_ticks() {
     assert!(controller.contains("RANDOM_RADIUS_BASE_UNITS"));
     assert!(controller.contains("kinematic_max_us"));
     assert!(controller.contains("esp_timer_get_time"));
-    assert!(controller.contains("deterministic_cadence_ms"));
+    assert!(controller.contains("random_click_range_ms"));
+    assert!(controller.contains("synthetic_click_rng_state"));
+    assert!(controller.contains("WIND_MOUSE_ARC_GAIN"));
 }
 
 #[test]
@@ -40,7 +42,7 @@ fn controller_trajectory_spans_the_full_shot_period_without_pause() {
         "firmware/esp32s3_controller/main/profile_runtime.cpp",
     ))
     .expect("ESP32 profile runtime source");
-    assert!(controller.contains("ceilf(profile.shot_period_ms * timing_multiplier)"));
+    assert!(controller.contains("ceilf(segment_period_ms)"));
     assert!(controller.contains("next_due_us = now_us + 1000"));
     assert!(!controller.contains("inter_shot_pause_us"));
 }
@@ -55,6 +57,10 @@ fn semi_auto_clicker_uses_profile_cadence_and_gas_delay() {
     assert!(controller.contains("profile.semi_auto && profile.options.auto_clicker"));
     assert!(controller.contains("profile.shot_period_ms * fire_rate_multiplier(profile)"));
     assert!(controller.contains("SEMI_AUTO_CLICK_TO_RECOIL_US"));
+    assert!(controller.contains("randomized_click_period_us"));
+    assert!(controller.contains("synthetic_click_period_us"));
+    assert!(controller.contains("random_click_range_ms(90, 110)"));
+    assert!(controller.contains("random_click_range_ms(22, 42)"));
     assert!(controller.contains("if (profile.options.gas) multiplier *= 1.20f"));
     assert!(!controller.contains("inter_shot_pause_us"));
 }

@@ -2,6 +2,11 @@ pub const RANDOM_RADIUS_BASE_UNITS: f32 = 0.75;
 pub const RANDOM_RADIUS_PER_STRENGTH_UNITS: f32 = 0.75;
 pub const WIND_MOUSE_BASE_UNITS: f32 = 0.35;
 pub const WIND_MOUSE_PER_STRENGTH_UNITS: f32 = 0.35;
+pub const WIND_MOUSE_ARC_GAIN: f32 = 2.0;
+const SEMI_AUTO_ENDPOINT_SCALE: f32 = 0.40;
+const SEMI_AUTO_ENDPOINT_X_SCALE: f32 = 0.25;
+const SEMI_AUTO_WIND_SCALE: f32 = 0.90;
+const SEMI_AUTO_WIND_X_SCALE: f32 = 0.80;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SprayRandomizationPoint {
@@ -62,6 +67,20 @@ pub fn precompute_spray_randomization(
     strength: f32,
     seed: u32,
 ) -> Vec<SprayRandomizationPoint> {
+    precompute_spray_randomization_for_profile(shots, strength, seed, false)
+}
+
+/// Profile-aware variant used by execution and the pattern viewers. Semi-auto
+/// weapons keep their randomized shot endpoints very close to the canonical
+/// table, especially on X. Their visible variation comes mostly from the
+/// returning WindMouse micro-arc between endpoints instead of cumulative
+/// left/right drift.
+pub fn precompute_spray_randomization_for_profile(
+    shots: usize,
+    strength: f32,
+    seed: u32,
+    semi_auto: bool,
+) -> Vec<SprayRandomizationPoint> {
     let mut state = seed;
     let mut points = Vec::with_capacity(shots);
     let mut impulse_x = 0.0_f32;
@@ -96,13 +115,37 @@ pub fn precompute_spray_randomization(
         wind_y = wind_y / 3.0_f32.sqrt() + unit.1 * wind_limit / 5.0_f32.sqrt();
         (wind_x, wind_y) = clamp_vector(wind_x, wind_y, wind_limit);
 
+        let endpoint_scale = if semi_auto {
+            SEMI_AUTO_ENDPOINT_SCALE
+        } else {
+            1.0
+        };
+        let endpoint_x_scale = if semi_auto {
+            SEMI_AUTO_ENDPOINT_X_SCALE
+        } else {
+            1.0
+        };
+        let wind_scale = if semi_auto { SEMI_AUTO_WIND_SCALE } else { 1.0 };
+        let wind_x_scale = if semi_auto {
+            SEMI_AUTO_WIND_X_SCALE
+        } else {
+            1.0
+        };
         points.push(SprayRandomizationPoint {
             // Keep the initial click anchored. Correlated accumulation starts
             // immediately afterwards and remains inside the growing radius.
-            endpoint_x: if shot == 0 { 0.0 } else { offset_x },
-            endpoint_y: if shot == 0 { 0.0 } else { offset_y },
-            wind_x,
-            wind_y,
+            endpoint_x: if shot == 0 {
+                0.0
+            } else {
+                offset_x * endpoint_scale * endpoint_x_scale
+            },
+            endpoint_y: if shot == 0 {
+                0.0
+            } else {
+                offset_y * endpoint_scale
+            },
+            wind_x: wind_x * wind_scale * wind_x_scale,
+            wind_y: wind_y * wind_scale,
         });
     }
     points
@@ -159,6 +202,8 @@ pub fn kinematic_position_with_mode(
         target_y,
         target_x + wind.wind_x,
         target_y + wind.wind_y,
+        wind.wind_x,
+        wind.wind_y,
         progress,
         mode,
     )
@@ -177,6 +222,8 @@ pub fn wind_mouse_segment_position(
     start_velocity_y: f32,
     end_velocity_x: f32,
     end_velocity_y: f32,
+    wind_x: f32,
+    wind_y: f32,
     progress: f32,
     mode: TremorMode,
 ) -> (f32, f32) {
@@ -205,16 +252,24 @@ pub fn wind_mouse_segment_position(
     let h11 = u3 - u2;
     let base_x = h00 * start_x + h10 * start_velocity_x + h01 * end_x + h11 * end_velocity_x;
     let base_y = h00 * start_y + h10 * start_velocity_y + h01 * end_y + h11 * end_velocity_y;
-    (base_x, base_y)
+
+    // A zero-position/zero-velocity bump makes the precomputed WindMouse
+    // force survive integer HID quantization. It returns exactly to the shot
+    // endpoint and cannot introduce a centre drift or a boundary jerk.
+    let returning_arc = 16.0 * u2 * (1.0 - u) * (1.0 - u);
+    (
+        base_x + wind_x * WIND_MOUSE_ARC_GAIN * returning_arc,
+        base_y + wind_y * WIND_MOUSE_ARC_GAIN * returning_arc,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         endpoint_randomization_radius, kinematic_position_with_mode, precompute_endpoint_offsets,
-        precompute_spray_randomization, smootherstep, smootherstep_velocity,
-        wind_mouse_segment_position, TremorMode, WIND_MOUSE_BASE_UNITS,
-        WIND_MOUSE_PER_STRENGTH_UNITS,
+        precompute_spray_randomization, precompute_spray_randomization_for_profile, smootherstep,
+        smootherstep_velocity, wind_mouse_segment_position, TremorMode, WIND_MOUSE_ARC_GAIN,
+        WIND_MOUSE_BASE_UNITS, WIND_MOUSE_PER_STRENGTH_UNITS,
     };
 
     #[test]
@@ -260,7 +315,8 @@ mod tests {
                 25.0,
             );
             let baseline = (target.0 * u, target.1 * u);
-            let limit = WIND_MOUSE_BASE_UNITS + WIND_MOUSE_PER_STRENGTH_UNITS * 2.0;
+            let limit = (WIND_MOUSE_BASE_UNITS + WIND_MOUSE_PER_STRENGTH_UNITS * 2.0)
+                * (WIND_MOUSE_ARC_GAIN + 0.25);
             assert!((actual.0 - baseline.0).abs() <= limit);
             assert!((actual.1 - baseline.1).abs() <= limit);
         }
@@ -283,6 +339,8 @@ mod tests {
             0.0,
             20.6,
             9.8,
+            0.6,
+            -0.2,
             1.0,
             TremorMode::RustAdvanced,
         );
@@ -295,6 +353,8 @@ mod tests {
             9.8,
             9.6,
             2.3,
+            -0.4,
+            0.3,
             0.0,
             TremorMode::RustAdvanced,
         );
@@ -309,6 +369,8 @@ mod tests {
             0.0,
             20.6,
             9.8,
+            0.6,
+            -0.2,
             0.99,
             TremorMode::RustAdvanced,
         );
@@ -321,6 +383,8 @@ mod tests {
             9.8,
             9.6,
             2.3,
+            -0.4,
+            0.3,
             0.01,
             TremorMode::RustAdvanced,
         );
@@ -360,6 +424,21 @@ mod tests {
     }
 
     #[test]
+    fn semi_auto_randomization_limits_endpoint_drift_but_survives_hid_rounding() {
+        let points = precompute_spray_randomization_for_profile(64, 2.0, 0x1234_5678, true);
+        assert!(points
+            .iter()
+            .all(|point| point.endpoint_x.abs() <= 0.225_001));
+        assert!(points
+            .iter()
+            .all(|point| point.endpoint_y.abs() <= 0.900_001));
+        assert!(points.iter().any(|point| {
+            (point.wind_x * WIND_MOUSE_ARC_GAIN).abs().round() >= 1.0
+                || (point.wind_y * WIND_MOUSE_ARC_GAIN).abs().round() >= 1.0
+        }));
+    }
+
+    #[test]
     fn kinematic_segments_reduce_the_linear_boundary_velocity_jump() {
         let sample = |first_segment: bool, u: f32| {
             if first_segment {
@@ -372,6 +451,8 @@ mod tests {
                     0.0,
                     20.5,
                     9.8,
+                    0.5,
+                    -0.2,
                     u,
                     TremorMode::RustAdvanced,
                 )
@@ -385,6 +466,8 @@ mod tests {
                     9.8,
                     9.7,
                     2.4,
+                    -0.3,
+                    0.4,
                     u,
                     TremorMode::RustAdvanced,
                 )

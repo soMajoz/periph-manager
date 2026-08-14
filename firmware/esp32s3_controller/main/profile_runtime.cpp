@@ -34,6 +34,11 @@ constexpr float RANDOM_RADIUS_BASE_UNITS = 0.75f;
 constexpr float RANDOM_RADIUS_PER_STRENGTH_UNITS = 0.75f;
 constexpr float WIND_MOUSE_BASE_UNITS = 0.35f;
 constexpr float WIND_MOUSE_PER_STRENGTH_UNITS = 0.35f;
+constexpr float WIND_MOUSE_ARC_GAIN = 2.0f;
+constexpr float SEMI_AUTO_ENDPOINT_SCALE = 0.40f;
+constexpr float SEMI_AUTO_ENDPOINT_X_SCALE = 0.25f;
+constexpr float SEMI_AUTO_WIND_SCALE = 0.90f;
+constexpr float SEMI_AUTO_WIND_X_SCALE = 0.80f;
 
 constexpr uint16_t CAP_HOLOSIGHT = 1u << 0;
 constexpr uint16_t CAP_SIMPLE_SIGHT = 1u << 1;
@@ -161,6 +166,8 @@ int32_t segment_start_x = 0;
 int32_t segment_start_y = 0;
 float segment_start_velocity_x = 0.0f;
 float segment_start_velocity_y = 0.0f;
+float segment_wind_x = 0.0f;
+float segment_wind_y = 0.0f;
 float previous_delta_x = 0.0f;
 float previous_delta_y = 0.0f;
 float residual_x = 0;
@@ -175,7 +182,9 @@ bool synthetic_clicker_active = false;
 int64_t synthetic_click_release_us = 0;
 int64_t synthetic_click_next_us = 0;
 int64_t synthetic_click_hold_us = 0;
+int64_t synthetic_click_period_us = 0;
 uint32_t synthetic_click_sequence = 0;
+uint32_t synthetic_click_rng_state = 0;
 
 uint16_t read_u16(const uint8_t *bytes) {
     return static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8);
@@ -240,17 +249,6 @@ float parse_float(const char *value, float fallback) {
 }
 
 
-uint32_t deterministic_cadence_ms(uint32_t minimum, uint32_t maximum) {
-    if (maximum <= minimum) return minimum;
-    // Click cadence must not depend on an unbounded entropy source.  A short,
-    // deterministic phase sequence keeps the generated HID edges stable for
-    // identical controller state and leaves the low-frequency tremor model as
-    // the only movement humanizer.
-    const uint32_t phase = synthetic_click_sequence++;
-    const uint32_t span = maximum - minimum + 1u;
-    return minimum + ((phase * 7u + 3u) % span);
-}
-
 int32_t round_kinematic(float value) {
     return value >= 0.0f ? static_cast<int32_t>(floorf(value + 0.5f))
                          : static_cast<int32_t>(ceilf(value - 0.5f));
@@ -271,6 +269,18 @@ uint32_t xorshift32(uint32_t *state) {
     return word;
 }
 
+uint32_t random_click_range_ms(uint32_t minimum, uint32_t maximum) {
+    if (maximum <= minimum) return minimum;
+    const uint32_t span = maximum - minimum + 1U;
+    return minimum + xorshift32(&synthetic_click_rng_state) % span;
+}
+
+int64_t randomized_click_period_us(int64_t base_period_us) {
+    const int64_t percent = static_cast<int64_t>(random_click_range_ms(90, 110));
+    const int64_t period_us = base_period_us * percent / 100;
+    return period_us > 5000 ? period_us : 5000;
+}
+
 float signed_unit(uint16_t raw) {
     return static_cast<float>(raw) / 32767.5f - 1.0f;
 }
@@ -288,7 +298,7 @@ float endpoint_randomization_radius(float strength, uint16_t shot,
 
 void generate_endpoint_offsets(RandomizedEndpointOffset *output,
                                uint16_t shots, float strength,
-                               uint32_t seed) {
+                               uint32_t seed, bool semi_auto) {
     if (output == nullptr) return;
     uint32_t sequence = seed;
     float impulse_x = 0.0f;
@@ -336,21 +346,25 @@ void generate_endpoint_offsets(RandomizedEndpointOffset *output,
             wind_x *= scale;
             wind_y *= scale;
         }
+        const float endpoint_scale = semi_auto ? SEMI_AUTO_ENDPOINT_SCALE : 1.0f;
+        const float endpoint_x_scale = semi_auto ? SEMI_AUTO_ENDPOINT_X_SCALE : 1.0f;
+        const float wind_scale = semi_auto ? SEMI_AUTO_WIND_SCALE : 1.0f;
+        const float wind_x_scale = semi_auto ? SEMI_AUTO_WIND_X_SCALE : 1.0f;
         output[shot] = {
-            shot == 0U ? 0.0f : offset_x,
-            shot == 0U ? 0.0f : offset_y,
-            wind_x,
-            wind_y,
+            shot == 0U ? 0.0f : offset_x * endpoint_scale * endpoint_x_scale,
+            shot == 0U ? 0.0f : offset_y * endpoint_scale,
+            wind_x * wind_scale * wind_x_scale,
+            wind_y * wind_scale,
         };
     }
 }
 
 void precompute_endpoint_offsets(uint16_t shots, float strength,
-                                 uint32_t seed, bool enabled) {
+                                 uint32_t seed, bool enabled, bool semi_auto) {
     randomized_endpoint_count = enabled ? shots : 0U;
     if (enabled) {
         generate_endpoint_offsets(randomized_endpoint_offsets, shots,
-                                  strength, seed);
+                                  strength, seed, semi_auto);
     }
 }
 
@@ -363,6 +377,7 @@ KinematicPosition wind_mouse_segment_position(float start_x, float start_y,
                                               float end_x, float end_y,
                                               float start_velocity_x, float start_velocity_y,
                                               float end_velocity_x, float end_velocity_y,
+                                              float wind_x, float wind_y,
                                               float progress, bool enabled) {
     // Rust owns this continuous, spray-wide WindMouse path. Adjacent
     // segments share their wind-adjusted boundary velocity.
@@ -381,7 +396,11 @@ KinematicPosition wind_mouse_segment_position(float start_x, float start_y,
     const float h11 = u3 - u2;
     const float base_x = h00 * start_x + h10 * start_velocity_x + h01 * end_x + h11 * end_velocity_x;
     const float base_y = h00 * start_y + h10 * start_velocity_y + h01 * end_y + h11 * end_velocity_y;
-    return {base_x, base_y};
+    const float returning_arc = 16.0f * u2 * (1.0f - u) * (1.0f - u);
+    return {
+        base_x + wind_x * WIND_MOUSE_ARC_GAIN * returning_arc,
+        base_y + wind_y * WIND_MOUSE_ARC_GAIN * returning_arc,
+    };
 }
 
 bool is_pressed(uint8_t button) {
@@ -433,6 +452,7 @@ void reset_sequence() {
     base_target_x = base_target_y = 0;
     segment_start_x = segment_start_y = 0;
     segment_start_velocity_x = segment_start_velocity_y = 0.0f;
+    segment_wind_x = segment_wind_y = 0.0f;
     previous_delta_x = previous_delta_y = 0.0f;
     residual_x = residual_y = 0.0f;
     randomized_endpoint_count = 0;
@@ -442,7 +462,9 @@ void reset_sequence() {
     synthetic_click_release_us = 0;
     synthetic_click_next_us = 0;
     synthetic_click_hold_us = 0;
+    synthetic_click_period_us = 0;
     synthetic_click_sequence = 0;
+    synthetic_click_rng_state = 0;
 }
 
 void request_sequence_reset() {
@@ -522,6 +544,8 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         synthetic_click_release_us = 0;
         synthetic_click_next_us = 0;
         synthetic_click_hold_us = 0;
+        synthetic_click_period_us = 0;
+        synthetic_click_rng_state = 0;
         *buttons = physical_buttons;
         return changed;
     }
@@ -534,19 +558,31 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         // button edges to the operating system.
         synthetic_clicker_active = true;
         synthetic_left_pressed = true;
-        synthetic_click_hold_us = static_cast<int64_t>(deterministic_cadence_ms(22, 38)) * 1000;
+        ++synthetic_click_sequence;
+        synthetic_click_rng_state = static_cast<uint32_t>(now_us) ^
+            static_cast<uint32_t>(static_cast<uint64_t>(now_us) >> 32U) ^
+            profile_generation.load(std::memory_order_relaxed) ^
+            synthetic_click_sequence * 0x9E3779B9U;
+        synthetic_click_period_us = randomized_click_period_us(period_us);
+        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(22, 42)) * 1000;
+        synthetic_click_hold_us = fminf(
+            static_cast<float>(synthetic_click_hold_us),
+            static_cast<float>(synthetic_click_period_us - 5000));
         synthetic_click_release_us = now_us + synthetic_click_hold_us;
         synthetic_click_next_us = 0;
         changed = true;
     } else if (synthetic_left_pressed && now_us >= synthetic_click_release_us) {
         synthetic_left_pressed = false;
-        const int64_t cadence_offset_us = static_cast<int64_t>(deterministic_cadence_ms(0, 10)) * 1000 - 5000;
-        const int64_t gap_us = period_us - synthetic_click_hold_us + cadence_offset_us;
+        const int64_t gap_us = synthetic_click_period_us - synthetic_click_hold_us;
         synthetic_click_next_us = now_us + (gap_us > 5000 ? gap_us : 5000);
         changed = true;
     } else if (!synthetic_left_pressed && now_us >= synthetic_click_next_us) {
         synthetic_left_pressed = true;
-        synthetic_click_hold_us = static_cast<int64_t>(deterministic_cadence_ms(22, 38)) * 1000;
+        synthetic_click_period_us = randomized_click_period_us(period_us);
+        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(22, 42)) * 1000;
+        synthetic_click_hold_us = fminf(
+            static_cast<float>(synthetic_click_hold_us),
+            static_cast<float>(synthetic_click_period_us - 5000));
         synthetic_click_release_us = now_us + synthetic_click_hold_us;
         changed = true;
     }
@@ -673,11 +709,17 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance) {
     target_y = round_kinematic(static_cast<float>(base_target_y) + endpoint.y);
     segment_start_velocity_x = previous_delta_x;
     segment_start_velocity_y = previous_delta_y;
+    segment_wind_x = endpoint.wind_x;
+    segment_wind_y = endpoint.wind_y;
     previous_delta_x = static_cast<float>(target_x - segment_start_x) + endpoint.wind_x;
     previous_delta_y = static_cast<float>(target_y - segment_start_y) + endpoint.wind_y;
     // Follow the trajectory until the next shot boundary instead of ending
     // the movement at attack_ms and idling through the rest of the period.
-    smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(profile.shot_period_ms * timing_multiplier)));
+    const float segment_period_ms = profile.semi_auto && profile.options.auto_clicker &&
+            synthetic_clicker_active && synthetic_click_period_us > 0
+        ? static_cast<float>(synthetic_click_period_us) / 1000.0f
+        : profile.shot_period_ms * timing_multiplier;
+    smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(segment_period_ms)));
     smoothing_tick = 1;
     shot_active = true;
 }
@@ -705,7 +747,7 @@ ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_
     const int64_t prepare_started_us = esp_timer_get_time();
     generate_endpoint_offsets(randomization_benchmark_offsets,
                               static_cast<uint16_t>(MAX_SHOTS),
-                              2.0f, 0x12345678U);
+                              2.0f, 0x12345678U, false);
     prepare_us = static_cast<uint32_t>(fmaxf(
         0.0f, static_cast<float>(esp_timer_get_time() - prepare_started_us)));
     for (size_t shot = 0; shot < MAX_SHOTS; ++shot) {
@@ -726,6 +768,7 @@ ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_
         position = wind_mouse_segment_position(
             0.0f, 0.0f, 96.0f, -48.0f,
             80.0f, -40.0f, 96.0f, -48.0f,
+            0.6f, -0.4f,
             progress, true);
         elapsed_us = static_cast<uint32_t>(
             fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - tick_started_us)));
@@ -1050,7 +1093,8 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
             static_cast<uint32_t>(static_cast<uint64_t>(now_us) >> 32U) ^
             generation ^ (spray_sequence * 0x9E3779B9U);
         precompute_endpoint_offsets(max_shots, settings.humanizer_strength,
-                                    seed, settings.humanizer_enabled);
+                                    seed, settings.humanizer_enabled,
+                                    profile.semi_auto);
         const uint32_t prepare_elapsed_us = static_cast<uint32_t>(fmaxf(
             0.0f, static_cast<float>(esp_timer_get_time() - prepare_started_us)));
         randomization_prepare_last_us.store(
@@ -1091,6 +1135,7 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
         static_cast<float>(target_x), static_cast<float>(target_y),
         static_cast<float>(segment_start_velocity_x), static_cast<float>(segment_start_velocity_y),
         static_cast<float>(previous_delta_x), static_cast<float>(previous_delta_y),
+        segment_wind_x, segment_wind_y,
         progress, settings.humanizer_enabled);
     const int32_t intended_x = round_kinematic(position.x);
     const int32_t intended_y = round_kinematic(position.y);

@@ -2,7 +2,6 @@ package com.periphmanager.android.ui
 
 import com.periphmanager.android.transport.FirmwareProfile
 import com.periphmanager.android.transport.FirmwareVectorPoint
-import kotlin.math.hypot
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -50,18 +49,28 @@ class PatternPreviewModelTest {
     }
 
     @Test
-    fun windMouseVelocityFlowsAcrossShotBoundaries() {
+    fun previewUsesTheSameIntegerPositionsAsHidExecution() {
         val preview = PatternPreviewBuilder.build(profile, params, 11u)!!
-        val samples = preview.randomized.samples
-        preview.randomized.shots.dropLast(1).forEach { boundary ->
-            val index = samples.indexOfFirst { it.elapsedMs == boundary.elapsedMs }
-            assertTrue(index > 0 && index < samples.lastIndex)
-            val incomingX = samples[index].x - samples[index - 1].x
-            val incomingY = samples[index].y - samples[index - 1].y
-            val outgoingX = samples[index + 1].x - samples[index].x
-            val outgoingY = samples[index + 1].y - samples[index].y
-            assertTrue(hypot(incomingX - outgoingX, incomingY - outgoingY) < 0.35f)
+        preview.randomized.samples.forEach { sample ->
+            assertEquals(sample.x.toInt().toFloat(), sample.x)
+            assertEquals(sample.y.toInt().toFloat(), sample.y)
         }
+    }
+
+    @Test
+    fun semiAutoKeepsShotEndpointsLaterallyStableButHasReturningMicroMotion() {
+        val semiAuto = profile.copy(semiAuto = true)
+        val preview = PatternPreviewBuilder.build(
+            semiAuto,
+            params + ("humanizer_strength" to "2.00"),
+            0x1234_5678u,
+        )!!
+        assertTrue(preview.vanilla.shots.zip(preview.randomized.shots).all { (vanilla, randomized) ->
+            vanilla.x == randomized.x
+        })
+        assertTrue(preview.vanilla.samples.zip(preview.randomized.samples).any { (vanilla, randomized) ->
+            vanilla.x != randomized.x || vanilla.y != randomized.y
+        })
     }
 
     @Test

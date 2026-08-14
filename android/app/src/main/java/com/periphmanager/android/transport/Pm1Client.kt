@@ -27,6 +27,11 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
     constructor(port: UsbSerialPort) : this(UsbPm1Duplex(port))
 
     val transportLabel: String get() = port.label
+    private val isBle = port.label.equals("BLE", ignoreCase = true)
+    private val responseTimeoutMs = if (isBle) BLE_RESPONSE_TIMEOUT_MS else USB_RESPONSE_TIMEOUT_MS
+    private val writeTimeoutMs = if (isBle) BLE_WRITE_TIMEOUT_MS else USB_WRITE_TIMEOUT_MS
+    private val backgroundIdleTimeouts = if (isBle) BLE_BACKGROUND_IDLE_TIMEOUTS else USB_BACKGROUND_IDLE_TIMEOUTS
+    private val transferIdleTimeouts = if (isBle) BLE_TRANSFER_IDLE_TIMEOUTS else 0
     private val readBuffer = ByteArray(512)
     // UsbSerialPort.read() is allowed to return a whole burst. Keep bytes
     // after the first newline so a multi-line `L` reply is not truncated.
@@ -275,7 +280,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         val header = requestLockedUntil(
             "L",
             MAX_PARAM_LINES + MAX_COMMAND_RESYNC_LINES,
-            MAX_BACKGROUND_IDLE_TIMEOUTS,
+            backgroundIdleTimeouts,
             resendOnIdle = true,
         ) { line ->
             parameterCount(line) != null || line.startsWith("PM1 ERROR")
@@ -313,7 +318,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         val header = requestLockedUntil(
             "F",
             MAX_STREAM_RESYNC_LINES,
-            MAX_BACKGROUND_IDLE_TIMEOUTS,
+            backgroundIdleTimeouts,
             resendOnIdle = true,
         ) { line ->
             line == "PM1 FW_EMPTY" || line.startsWith("PM1 FWDATA ") || line.startsWith("PM1 ERROR")
@@ -378,7 +383,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         requestLockedUntil(
             command,
             MAX_STREAM_RESYNC_LINES,
-            MAX_BACKGROUND_IDLE_TIMEOUTS,
+            backgroundIdleTimeouts,
             resendOnIdle,
             accepts,
         )
@@ -475,8 +480,19 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         require(expectedLength >= 0 && expectedLength <= MAX_TRANSFER_BYTES) { "Transfer length is unsafe: $expectedLength" }
         val output = ByteArrayOutputStream(expectedLength)
         progress(0, expectedLength)
+        var idleTimeouts = 0
         while (true) {
-            val line = readSessionLineLocked()
+            val line = try {
+                readSessionLineLocked()
+            } catch (error: IOException) {
+                if (error.message == READ_TIMEOUT_MESSAGE && idleTimeouts < transferIdleTimeouts) {
+                    ++idleTimeouts
+                    console?.push(SessionConsoleKind.INFO, "BLE transfer is still waiting for the controller")
+                    continue
+                }
+                throw error
+            }
+            idleTimeouts = 0
             if (line == "PM1 $endMarker") break
             if (!line.startsWith(prefix)) throw IOException("Unexpected transfer line: $line")
             val encoded = line.removePrefix(prefix)
@@ -509,7 +525,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
     }
 
     private fun takeResponseLine(): String {
-        val deadline = System.nanoTime() + RESPONSE_TIMEOUT_MS * 1_000_000L
+        val deadline = System.nanoTime() + responseTimeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
             val remaining = deadline - System.nanoTime()
             val line = responseLines.poll(remaining.coerceAtLeast(1L), TimeUnit.NANOSECONDS)
@@ -569,7 +585,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
                 if (closed.get()) return@synchronized
                 runCatching {
                     val command = "$OP_EVENT_ACK ${event.bootId} ${event.sequence}\n"
-                    port.write(command.toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
+                    port.write(command.toByteArray(StandardCharsets.UTF_8), writeTimeoutMs)
                 }.onFailure { console?.push(SessionConsoleKind.WARN, "unable to acknowledge event") }
             }
         }
@@ -584,7 +600,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
             else -> if (trimmed.length <= 80) trimmed else "$opcode <${trimmed.length} bytes>"
         }
         console?.push(SessionConsoleKind.TX, if (retry) "$summary (retry)" else summary)
-        port.write((trimmed + "\n").toByteArray(StandardCharsets.UTF_8), WRITE_TIMEOUT_MS)
+        port.write((trimmed + "\n").toByteArray(StandardCharsets.UTF_8), writeTimeoutMs)
     }
 
     private fun logResponse(line: String) {
@@ -620,7 +636,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
 
     @Throws(IOException::class)
     private fun readLine(): String {
-        val deadline = System.nanoTime() + RESPONSE_TIMEOUT_MS * 1_000_000L
+        val deadline = System.nanoTime() + responseTimeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
             val pending = pendingBytes.toByteArray()
             val newline = pending.indexOf('\n'.code.toByte())
@@ -666,8 +682,10 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         private const val READ_TIMEOUT_MS = 250
         // Full state listing is deliberately yielded by ESP32 so physical HID
         // keeps priority. Allow that background operation to finish.
-        private const val RESPONSE_TIMEOUT_MS = 5_000L
-        private const val WRITE_TIMEOUT_MS = 3_000
+        private const val USB_RESPONSE_TIMEOUT_MS = 5_000L
+        private const val BLE_RESPONSE_TIMEOUT_MS = 12_000L
+        private const val USB_WRITE_TIMEOUT_MS = 3_000
+        private const val BLE_WRITE_TIMEOUT_MS = 8_000
         // ESP32 PM1 event frames may be just under 1024 bytes. Keep a finite
         // corruption guard without rejecting a valid controller frame.
         private const val MAX_LINE_BYTES = 2048
@@ -677,7 +695,9 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         private const val MAX_COMMAND_RESYNC_LINES = 64
         private const val MAX_STREAM_RESYNC_LINES = MAX_TRANSFER_BYTES / CHUNK_RAW_BYTES + MAX_PARAM_LINES + 128
         private const val MAX_STREAM_IDLE_TIMEOUTS = 6
-        private const val MAX_BACKGROUND_IDLE_TIMEOUTS = 2
+        private const val USB_BACKGROUND_IDLE_TIMEOUTS = 2
+        private const val BLE_BACKGROUND_IDLE_TIMEOUTS = 3
+        private const val BLE_TRANSFER_IDLE_TIMEOUTS = 2
         private const val MAX_INTERLEAVED_LOG_LINES = 32
         private const val READ_TIMEOUT_MESSAGE = "ESP32 did not answer in time"
         private val ANSI_COLOR = Regex("\\u001B\\[[;\\d]*m")

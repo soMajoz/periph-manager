@@ -51,6 +51,7 @@ data class DeviceTransfer(
     val title: String,
     val completedBytes: Int,
     val totalBytes: Int,
+    val unitLabel: String = "bytes",
 ) {
     val fraction: Float
         get() = if (totalBytes <= 0) 0f else
@@ -122,6 +123,7 @@ class DeviceRepository(
                 synchronizing = true,
                 transportLabel = newClient.transportLabel,
                 status = "Reading state from ESP32...",
+                transfer = DeviceTransfer("Connecting controller session", 0, 1, "steps"),
             ))
             console.push(SessionConsoleKind.INFO, "attached ${newClient.transportLabel}")
             eventMode = runCatching {
@@ -457,30 +459,55 @@ class DeviceRepository(
         }
         try {
             val active = client ?: throw IllegalStateException("Controller is not connected")
+            publish(snapshot.copy(
+                transfer = DeviceTransfer("Preparing controller archive", 0, 1, "steps"),
+                status = "Preparing controller archive",
+                lastError = null,
+            ))
             val decoded = ControllerArchiveCodec.decode(bytes)
             require(decoded.context == snapshot.activeContext) {
                 "Archive context does not match the active controller context"
             }
-            active.saveDeviceArchive(ControllerArchiveCodec.encode(decoded))
+            val encoded = ControllerArchiveCodec.encode(decoded)
+            active.saveDeviceArchive(encoded) { completed, total ->
+                publish(snapshot.copy(
+                    transfer = DeviceTransfer("Uploading controller archive", completed, total),
+                    status = "Uploading controller archive",
+                ))
+            }
             archiveAttempted = true
             publish(snapshot.copy(
                 archive = decoded,
                 methodPacks = methodPackSummary(decoded),
+                transfer = null,
                 status = "Controller archive uploaded",
             ))
             refreshInternal(includeRuntime = !eventMode)
             onDone("Device archive uploaded")
         } catch (error: Exception) {
-            publish(snapshot.copy(status = "Device archive upload failed", lastError = error.message))
+            publish(snapshot.copy(transfer = null, status = "Device archive upload failed", lastError = error.message))
             onDone(error.message ?: "Device archive upload failed")
         }
     }
 
     fun downloadArchive(onData: (ByteArray?) -> Unit) = worker.execute {
         try {
-            onData(client?.loadDeviceArchive())
+            val active = client ?: throw IllegalStateException("Controller is not connected")
+            publish(snapshot.copy(
+                transfer = DeviceTransfer("Downloading controller archive", 0, 0),
+                status = "Downloading controller archive",
+                lastError = null,
+            ))
+            val bytes = active.loadDeviceArchive { completed, total ->
+                publish(snapshot.copy(
+                    transfer = DeviceTransfer("Downloading controller archive", completed, total),
+                    status = "Downloading controller archive",
+                ))
+            }
+            publish(snapshot.copy(transfer = null, status = "Controller archive downloaded", lastError = null))
+            onData(bytes)
         } catch (error: Exception) {
-            publish(snapshot.copy(status = "Device archive download failed", lastError = error.message))
+            publish(snapshot.copy(transfer = null, status = "Device archive download failed", lastError = error.message))
             onData(null)
         }
     }
@@ -583,11 +610,20 @@ class DeviceRepository(
                 ?: throw IllegalStateException("No controller archive is available for this context")
             var methodCount = 0
             val packNames = linkedSetOf<String>()
-            files.forEach { (fileName, bytes) ->
+            files.forEachIndexed { index, (fileName, bytes) ->
+                publish(snapshot.copy(
+                    transfer = DeviceTransfer("Preparing method packs", index, files.size, "files"),
+                    status = "Preparing method packs",
+                    lastError = null,
+                ))
                 val imported = ControllerMethodVault.importPack(updated, fileName, bytes)
                 updated = imported.archive
                 methodCount += imported.methodNames.size
                 packNames += imported.packName
+                publish(snapshot.copy(
+                    transfer = DeviceTransfer("Preparing method packs", index + 1, files.size, "files"),
+                    status = "Preparing method packs",
+                ))
             }
             val destination = if (packNames.size == 1) packNames.single() else "${packNames.size} packs"
             val noun = if (methodCount == 1) "method" else "methods"
@@ -596,7 +632,7 @@ class DeviceRepository(
             onDone(message)
         } catch (error: Exception) {
             val message = error.message ?: "Method-pack import failed"
-            publish(snapshot.copy(status = "Method-pack import failed", lastError = message))
+            publish(snapshot.copy(transfer = null, status = "Method-pack import failed", lastError = message))
             onDone(message)
         }
     }
@@ -683,11 +719,28 @@ class DeviceRepository(
         updated: ControllerArchive,
         status: String,
     ) {
-        active.saveDeviceArchive(ControllerArchiveCodec.encode(updated))
+        publish(snapshot.copy(
+            transfer = DeviceTransfer("Preparing controller archive", 0, 1, "steps"),
+            status = "Preparing controller archive",
+            lastError = null,
+        ))
+        val encoded = ControllerArchiveCodec.encode(updated)
+        try {
+            active.saveDeviceArchive(encoded) { completed, total ->
+                publish(snapshot.copy(
+                    transfer = DeviceTransfer("Saving controller archive", completed, total),
+                    status = "Saving controller archive",
+                ))
+            }
+        } catch (error: Exception) {
+            publish(snapshot.copy(transfer = null))
+            throw error
+        }
         archiveAttempted = true
         publish(snapshot.copy(
             archive = updated,
             methodPacks = methodPackSummary(updated),
+            transfer = null,
             status = status,
             lastError = null,
         ))
@@ -850,15 +903,51 @@ class DeviceRepository(
         readDeviceDetails: Boolean = true,
     ) {
         val active = client ?: return
+        val totalSteps = 1 +
+            (if (includeRuntime) 1 else 0) +
+            (if (readDeviceDetails) 2 else 0) +
+            (if (!firmwareAttempted) 1 else 0) +
+            (if (!archiveAttempted) 1 else 0) +
+            (if (readDeviceDetails) 1 else 0)
+        var completedSteps = 0
+        fun stage(title: String) {
+            publish(snapshot.copy(
+                connected = true,
+                synchronizing = true,
+                transfer = DeviceTransfer(title, completedSteps, totalSteps, "steps"),
+                status = title,
+                lastError = null,
+            ))
+        }
+        fun finishStep() { completedSteps += 1 }
         try {
+            stage("Reading controller settings")
             val params = active.hotParams()
-            val runtime = if (includeRuntime) active.runtime() else snapshot.runtime
-            val host = if (readDeviceDetails) active.hostStatus() else snapshot.host
-            val capabilities = if (readDeviceDetails) active.capabilities() else snapshot.capabilities
+            finishStep()
+            val runtime = if (includeRuntime) {
+                stage("Reading runtime state")
+                active.runtime().also { finishStep() }
+            } else snapshot.runtime
+            val host = if (readDeviceDetails) {
+                stage("Reading USB host state")
+                active.hostStatus().also { finishStep() }
+            } else snapshot.host
+            val capabilities = if (readDeviceDetails) {
+                stage("Reading controller capacity")
+                active.capabilities().also { finishStep() }
+            } else snapshot.capabilities
             val firmware = if (firmwareAttempted) {
                 snapshot.firmware
             } else {
-                runCatching { active.loadProfileFirmware() }
+                stage("Reading profile firmware")
+                runCatching {
+                    active.loadProfileFirmware { completed, total ->
+                        publish(snapshot.copy(
+                            transfer = DeviceTransfer("Reading profile firmware", completed, total),
+                            status = "Reading profile firmware",
+                        ))
+                    }
+                }
                     .onSuccess { firmwareAttempted = true }
                     .onFailure { error ->
                         // Keep the rest of the controller snapshot usable, but
@@ -868,19 +957,30 @@ class DeviceRepository(
                         console.push(SessionConsoleKind.WARN, error.message ?: "profile firmware read failed")
                     }
                     .getOrElse { snapshot.firmware }
+                    .also { finishStep() }
             }
             val archive = if (archiveAttempted) {
                 snapshot.archive
             } else {
-                runCatching { active.loadDeviceArchive()?.let(ControllerArchiveCodec::decode) }
+                stage("Reading controller archive")
+                runCatching {
+                    active.loadDeviceArchive { completed, total ->
+                        publish(snapshot.copy(
+                            transfer = DeviceTransfer("Reading controller archive", completed, total),
+                            status = "Reading controller archive",
+                        ))
+                    }?.let(ControllerArchiveCodec::decode)
+                }
                     .onSuccess { archiveAttempted = true }
                     .onFailure { error ->
                         archiveAttempted = false
                         console.push(SessionConsoleKind.WARN, error.message ?: "controller archive read failed")
                     }
                     .getOrElse { snapshot.archive }
+                    .also { finishStep() }
             }
             if (readDeviceDetails) {
+                stage("Reading gamepad mapping")
                 runCatching { active.gamepadMappingSnapshot() }
                     .onSuccess { mapping -> gamepadMappingModel.acceptSnapshot(mapping) }
                     .onFailure { error ->
@@ -889,6 +989,7 @@ class DeviceRepository(
                             error.message ?: "gamepad mapping read failed",
                         )
                     }
+                finishStep()
             }
             publish(snapshot.copy(
                 connected = true,
@@ -901,6 +1002,7 @@ class DeviceRepository(
                 firmware = firmware,
                 archive = archive,
                 methodPacks = methodPackSummary(archive),
+                transfer = null,
                 activeContext = runtime?.context ?: snapshot.activeContext,
                 inputMode = runtime?.inputMode ?: snapshot.inputMode,
                 gamepadMapping = gamepadMappingModel.confirmed,
@@ -912,6 +1014,7 @@ class DeviceRepository(
             publish(snapshot.copy(
                 connected = false,
                 synchronizing = false,
+                transfer = null,
                 status = "Controller read failed",
                 lastError = error.message,
             ))
