@@ -1,0 +1,74 @@
+package com.periphmanager.android.ui
+
+import com.periphmanager.android.transport.FirmwareProfile
+import com.periphmanager.android.transport.FirmwareVectorPoint
+import kotlin.math.hypot
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
+
+class PatternPreviewModelTest {
+    private val profile = FirmwareProfile(
+        id = "AK47",
+        label = "AK-47",
+        semiAuto = false,
+        capabilities = 0x0FFF,
+        patternPoints = 6,
+        shots = 6,
+        shotPeriodMs = 100f,
+        attackMs = 8f,
+        points = listOf(
+            FirmwareVectorPoint(0.10f, 0.55f),
+            FirmwareVectorPoint(-0.18f, 0.62f),
+            FirmwareVectorPoint(0.24f, 0.70f),
+            FirmwareVectorPoint(-0.12f, 0.76f),
+            FirmwareVectorPoint(0.20f, 0.82f),
+            FirmwareVectorPoint(-0.08f, 0.88f),
+        ),
+    )
+    private val params = mapOf(
+        "sensitivity" to "0.70",
+        "ads_sensitivity" to "0.70",
+        "fov" to "90",
+        "crouch_enabled" to "1",
+        "humanizer_strength" to "1.00",
+        "w_AK47_sight" to "None",
+        "w_AK47_muzzle" to "None",
+    )
+
+    @Test
+    fun previewKeepsIdenticalTimingAndExactShotEndpoints() {
+        val preview = PatternPreviewBuilder.build(profile, params, 7u)!!
+        assertEquals(preview.vanilla.shots.size, preview.randomized.shots.size)
+        assertEquals(preview.vanilla.samples.last().elapsedMs, preview.randomized.samples.last().elapsedMs)
+        preview.randomized.shots.forEach { shot ->
+            val sample = preview.randomized.samples.first { it.elapsedMs == shot.elapsedMs }
+            assertEquals(shot.x, sample.x)
+            assertEquals(shot.y, sample.y)
+        }
+    }
+
+    @Test
+    fun windMouseVelocityFlowsAcrossShotBoundaries() {
+        val preview = PatternPreviewBuilder.build(profile, params, 11u)!!
+        val samples = preview.randomized.samples
+        preview.randomized.shots.dropLast(1).forEach { boundary ->
+            val index = samples.indexOfFirst { it.elapsedMs == boundary.elapsedMs }
+            assertTrue(index > 0 && index < samples.lastIndex)
+            val incomingX = samples[index].x - samples[index - 1].x
+            val incomingY = samples[index].y - samples[index - 1].y
+            val outgoingX = samples[index + 1].x - samples[index].x
+            val outgoingY = samples[index + 1].y - samples[index].y
+            assertTrue(hypot(incomingX - outgoingX, incomingY - outgoingY) < 0.35f)
+        }
+    }
+
+    @Test
+    fun newSeedChangesOnlyTheRandomizedTrack() {
+        val first = PatternPreviewBuilder.build(profile, params, 19u)!!
+        val second = PatternPreviewBuilder.build(profile, params, 20u)!!
+        assertEquals(first.vanilla, second.vanilla)
+        assertNotEquals(first.randomized, second.randomized)
+    }
+}

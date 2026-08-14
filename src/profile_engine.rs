@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
+use crate::kinematic::{
+    precompute_spray_randomization, wind_mouse_segment_position, SprayRandomizationPoint,
+    TremorMode,
+};
 use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
-use crate::kinematic::{kinematic_segment_position, TremorMode};
 
-// The renderer uses the continuous-segment trajectory so adjacent shots share
-// the same deterministic tremor model without a zero-velocity reset.
+// The renderer treats the complete spray as one continuous trajectory: adjacent
+// shot segments share the same WindMouse-adjusted boundary velocity instead of
+// resetting the motion at every recoil-table point.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HumanizeMode {
@@ -42,6 +46,28 @@ pub struct ProfileOptions {
     pub smooth_step_ms: u64,
     pub humanize: HumanizeMode,
     pub humanize_strength: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PatternPreviewSample {
+    pub x: f32,
+    pub y: f32,
+    pub elapsed_ms: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternPreviewTrack {
+    pub samples: Vec<PatternPreviewSample>,
+    pub shots: Vec<PatternPreviewSample>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternPreview {
+    pub profile_label: String,
+    pub shot_period_ms: f32,
+    pub duration_ms: f32,
+    pub vanilla: PatternPreviewTrack,
+    pub randomized: PatternPreviewTrack,
 }
 
 impl Default for ProfileOptions {
@@ -91,7 +117,13 @@ impl ProfileEngine {
     pub fn profile_ids(&self) -> Vec<String> {
         self.firmware
             .as_ref()
-            .map(|firmware| firmware.profiles.iter().map(|profile| profile.id.clone()).collect())
+            .map(|firmware| {
+                firmware
+                    .profiles
+                    .iter()
+                    .map(|profile| profile.id.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -105,10 +137,25 @@ impl ProfileEngine {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.firmware.as_ref().is_some_and(|firmware| !firmware.profiles.is_empty())
+        self.firmware
+            .as_ref()
+            .is_some_and(|firmware| !firmware.profiles.is_empty())
     }
 
-    pub fn calculate_pattern(&self, profile_id: &str, options: &ProfileOptions) -> Option<Vec<MacroStep>> {
+    pub fn calculate_pattern(
+        &self,
+        profile_id: &str,
+        options: &ProfileOptions,
+    ) -> Option<Vec<MacroStep>> {
+        self.calculate_pattern_seeded(profile_id, options, 0x7A11_CE5D)
+    }
+
+    fn calculate_pattern_seeded(
+        &self,
+        profile_id: &str,
+        options: &ProfileOptions,
+        seed: u32,
+    ) -> Option<Vec<MacroStep>> {
         let profile = self.profile(profile_id)?;
         let availability = self.module_availability(profile_id)?;
         // PMFW v2 stores one trajectory per profile; retain slot_num as a
@@ -123,29 +170,53 @@ impl ProfileEngine {
         if bullets == 0 {
             return None;
         }
-        let divisor = (-0.03 * options.sensitivity * options.ads_sensitivity * 3.6 * options.fov / 100.0).abs().max(0.01);
+        let divisor = (-0.03
+            * options.sensitivity.max(0.01)
+            * options.ads_sensitivity.max(0.01)
+            * 3.6
+            * options.fov.max(1.0)
+            / 100.0)
+            .min(-0.01);
         let sight_multiplier = sight_multiplier(&availability, &profile.id, &options.sight);
         let mut recoil_multiplier = if options.muzzle_brake { 0.5 } else { 1.0 };
-        if options.silencer && availability.silencer {
-            recoil_multiplier *= if matches!(profile.id.as_str(), "THOMPSON" | "Custom SMG") { 0.9 } else { 0.85 };
+        let smg = matches!(profile.id.as_str(), "THOMPSON" | "Custom SMG");
+        if options.silencer && availability.silencer && smg {
+            recoil_multiplier *= 0.9;
         }
-        if options.burst { recoil_multiplier *= 0.65; }
-        if options.gas { recoil_multiplier *= 1.10; }
-        let fire_rate_multiplier = (if options.muzzle_boost && availability.muzzle_boost { 0.9 } else { 1.0 })
-            * (if options.burst { 0.70 } else { 1.0 })
+        if options.burst {
+            recoil_multiplier *= 0.65;
+        }
+        if options.gas {
+            recoil_multiplier *= 1.10;
+        }
+        let fire_rate_multiplier = (if options.muzzle_boost && availability.muzzle_boost {
+            0.9
+        } else {
+            1.0
+        }) * (if options.burst { 0.70 } else { 1.0 })
             * (if options.gas { 1.20 } else { 1.0 });
         // Interpolate the displacement to the next shot over the complete
         // fire period. Keeping the path active during the former pause makes
         // the table a continuous trajectory while preserving the exact
         // endpoint at every shot boundary.
-        let segment_ms = (profile.shot_period_ms * fire_rate_multiplier).round().max(1.0) as u64;
-        let standing_multiplier = if options.crouch { 1.0 } else { 1.98 };
+        let segment_ms = (profile.shot_period_ms * fire_rate_multiplier)
+            .round()
+            .max(1.0) as u64;
+        let standing_multiplier = if options.crouch {
+            1.0
+        } else if smg {
+            2.0
+        } else {
+            1.98
+        };
         let mut residual_x = 0.0;
         let mut residual_y = 0.0;
+        let mut base_target_x = 0_i32;
+        let mut base_target_y = 0_i32;
         let mut trajectory_x = 0_i32;
         let mut trajectory_y = 0_i32;
-        let mut previous_delta_x = 0_i32;
-        let mut previous_delta_y = 0_i32;
+        let mut previous_velocity_x = 0.0_f32;
+        let mut previous_velocity_y = 0.0_f32;
         let mut sent_x = 0_i32;
         let mut sent_y = 0_i32;
         let mut output = Vec::new();
@@ -153,59 +224,117 @@ impl ProfileEngine {
             HumanizeMode::Off => TremorMode::Off,
             HumanizeMode::Advanced => TremorMode::RustAdvanced,
         };
+        let randomization = if options.humanize == HumanizeMode::Advanced {
+            precompute_spray_randomization(bullets, options.humanize_strength, seed)
+        } else {
+            vec![SprayRandomizationPoint::default(); bullets]
+        };
         for bullet in 0..bullets {
             let point = profile.points[bullet];
-            let delta_x = point.x * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_x;
-            let delta_y = point.y * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_y;
+            let delta_x = point.x * standing_multiplier * sight_multiplier * recoil_multiplier
+                / divisor
+                + residual_x;
+            let delta_y = point.y * standing_multiplier * sight_multiplier * recoil_multiplier
+                / divisor
+                + residual_y;
             let delta_x = delta_x.round() as i32;
             let delta_y = delta_y.round() as i32;
-            residual_x = (point.x * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_x) - delta_x as f32;
-            residual_y = (point.y * standing_multiplier * sight_multiplier * recoil_multiplier / divisor + residual_y) - delta_y as f32;
+            residual_x = (point.x * standing_multiplier * sight_multiplier * recoil_multiplier
+                / divisor
+                + residual_x)
+                - delta_x as f32;
+            residual_y = (point.y * standing_multiplier * sight_multiplier * recoil_multiplier
+                / divisor
+                + residual_y)
+                - delta_y as f32;
             let start_x = trajectory_x;
             let start_y = trajectory_y;
-            trajectory_x += delta_x;
-            trajectory_y += delta_y;
-            let end_x = trajectory_x;
-            let end_y = trajectory_y;
-            let start_velocity_x = previous_delta_x;
-            let start_velocity_y = previous_delta_y;
-            previous_delta_x = delta_x;
-            previous_delta_y = delta_y;
+            base_target_x += delta_x;
+            base_target_y += delta_y;
+            let spray_point = randomization[bullet];
+            let end_x = (base_target_x as f32 + spray_point.endpoint_x).round() as i32;
+            let end_y = (base_target_y as f32 + spray_point.endpoint_y).round() as i32;
+            trajectory_x = end_x;
+            trajectory_y = end_y;
+            let start_velocity_x = previous_velocity_x;
+            let start_velocity_y = previous_velocity_y;
+            let end_velocity_x = (end_x - start_x) as f32 + spray_point.wind_x;
+            let end_velocity_y = (end_y - start_y) as f32 + spray_point.wind_y;
+            previous_velocity_x = end_velocity_x;
+            previous_velocity_y = end_velocity_y;
             let step_ms = options.smooth_step_ms.max(1);
             let parts = ((segment_ms + step_ms - 1) / step_ms).max(1);
             let base_delay = segment_ms / parts;
             for part in 1..=parts {
                 let progress = part as f32 / parts as f32;
-                // Keep the phase tied to the generated step timing. The
-                // controller runs the same curve at a 1 ms cadence; the
-                // desktop preview may group those ticks into larger steps.
-                let elapsed_ms = bullet as f32 * segment_ms as f32
-                    + part as f32 * segment_ms as f32 / parts as f32;
-                let (intended_x, intended_y) = kinematic_segment_position(
+                let (intended_x, intended_y) = wind_mouse_segment_position(
                     start_x as f32,
                     start_y as f32,
                     end_x as f32,
                     end_y as f32,
-                    start_velocity_x as f32,
-                    start_velocity_y as f32,
-                    delta_x as f32,
-                    delta_y as f32,
+                    start_velocity_x,
+                    start_velocity_y,
+                    end_velocity_x,
+                    end_velocity_y,
                     progress,
-                    options.humanize_strength,
                     tremor_mode,
-                    bullet as u32,
-                    elapsed_ms,
                 );
                 let intended_x = intended_x.round() as i32;
                 let intended_y = intended_y.round() as i32;
                 let remainder = segment_ms % parts;
                 let delay_ms = base_delay + u64::from(part <= remainder);
-                output.push(MacroStep { dx: intended_x - sent_x, dy: intended_y - sent_y, delay_ms });
+                output.push(MacroStep {
+                    dx: intended_x - sent_x,
+                    dy: intended_y - sent_y,
+                    delay_ms,
+                });
                 sent_x = intended_x;
                 sent_y = intended_y;
             }
         }
         Some(output)
+    }
+
+    pub fn calculate_preview(
+        &self,
+        profile_id: &str,
+        options: &ProfileOptions,
+        seed: u32,
+    ) -> Option<PatternPreview> {
+        let profile = self.profile(profile_id)?;
+        let availability = self.module_availability(profile_id)?;
+        let shot_limit = if options.extended_mags && availability.extended_mags {
+            ((profile.shots as f32) * 1.5).ceil() as u16
+        } else {
+            profile.shots
+        };
+        let bullets = shot_limit.min(profile.points.len() as u16) as usize;
+        if bullets == 0 {
+            return None;
+        }
+
+        let mut vanilla_options = options.clone();
+        vanilla_options.humanize = HumanizeMode::Off;
+        let mut randomized_options = options.clone();
+        randomized_options.humanize = HumanizeMode::Advanced;
+        let vanilla_steps = self.calculate_pattern_seeded(profile_id, &vanilla_options, seed)?;
+        let randomized_steps =
+            self.calculate_pattern_seeded(profile_id, &randomized_options, seed)?;
+        let parts_per_shot = (vanilla_steps.len() / bullets).max(1);
+        let vanilla = preview_track(&vanilla_steps, parts_per_shot);
+        let randomized = preview_track(&randomized_steps, parts_per_shot);
+        let duration_ms = vanilla
+            .samples
+            .last()
+            .map(|sample| sample.elapsed_ms)
+            .unwrap_or(0.0);
+        Some(PatternPreview {
+            profile_label: profile.label.clone(),
+            shot_period_ms: duration_ms / bullets as f32,
+            duration_ms,
+            vanilla,
+            randomized,
+        })
     }
 
     pub fn summary(&self, profile_id: &str, options: &ProfileOptions) -> String {
@@ -221,6 +350,25 @@ impl ProfileEngine {
     }
 }
 
+fn preview_track(steps: &[MacroStep], parts_per_shot: usize) -> PatternPreviewTrack {
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    let mut elapsed_ms = 0.0_f32;
+    let mut samples = Vec::with_capacity(steps.len() + 1);
+    let mut shots = Vec::with_capacity(steps.len() / parts_per_shot);
+    samples.push(PatternPreviewSample { x, y, elapsed_ms });
+    for (index, step) in steps.iter().enumerate() {
+        x += step.dx as f32;
+        y += step.dy as f32;
+        elapsed_ms += step.delay_ms as f32;
+        let sample = PatternPreviewSample { x, y, elapsed_ms };
+        samples.push(sample);
+        if (index + 1) % parts_per_shot == 0 {
+            shots.push(sample);
+        }
+    }
+    PatternPreviewTrack { samples, shots }
+}
 
 fn module_availability_from_capabilities(capabilities: u16) -> ModuleAvailability {
     const HOLO: u16 = 1 << 0;
@@ -237,17 +385,37 @@ fn module_availability_from_capabilities(capabilities: u16) -> ModuleAvailabilit
     const EXTENDED: u16 = 1 << 11;
     let mut sights = Vec::new();
     let sight_capabilities = HOLO | SIMPLE | SMALL | X8 | X16 | HANDMADE;
-    if capabilities & sight_capabilities != 0 { sights.push("None"); }
-    if capabilities & HOLO != 0 { sights.push("Holosight"); }
-    if capabilities & SIMPLE != 0 { sights.push("Simple Sight"); }
-    if capabilities & SMALL != 0 { sights.push("Small Scope"); }
-    if capabilities & HANDMADE != 0 { sights.push("Handmade"); }
-    if capabilities & X8 != 0 { sights.push("X8 Scope"); }
-    if capabilities & X16 != 0 { sights.push("X16 Scope"); }
+    if capabilities & sight_capabilities != 0 {
+        sights.push("None");
+    }
+    if capabilities & HOLO != 0 {
+        sights.push("Holosight");
+    }
+    if capabilities & SIMPLE != 0 {
+        sights.push("Simple Sight");
+    }
+    if capabilities & SMALL != 0 {
+        sights.push("Small Scope");
+    }
+    if capabilities & HANDMADE != 0 {
+        sights.push("Handmade");
+    }
+    if capabilities & X8 != 0 {
+        sights.push("X8 Scope");
+    }
+    if capabilities & X16 != 0 {
+        sights.push("X16 Scope");
+    }
     let mut muzzles = vec!["None"];
-    if capabilities & BRAKE != 0 { muzzles.push("Muzzle Brake"); }
-    if capabilities & BOOST != 0 { muzzles.push("Muzzle Boost"); }
-    if capabilities & SILENCER != 0 { muzzles.push("Silencer"); }
+    if capabilities & BRAKE != 0 {
+        muzzles.push("Muzzle Brake");
+    }
+    if capabilities & BOOST != 0 {
+        muzzles.push("Muzzle Boost");
+    }
+    if capabilities & SILENCER != 0 {
+        muzzles.push("Silencer");
+    }
     ModuleAvailability {
         sights,
         muzzles,
@@ -260,14 +428,31 @@ fn module_availability_from_capabilities(capabilities: u16) -> ModuleAvailabilit
 }
 
 fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: &str) -> f32 {
-    if !availability.sights.iter().any(|candidate| candidate.eq_ignore_ascii_case(sight)) {
+    if !availability
+        .sights
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(sight))
+    {
         return 1.0;
     }
     match sight {
-        "Holosight" => 0.9,
-        "X8 Scope" => 0.8,
-        "X16 Scope" => 0.75,
-        "Handmade" => 0.95,
+        "Holosight" => 1.2,
+        "Simple Sight" | "Handmade" => 0.8,
+        "Small Scope" => 3.8,
+        "X8 Scope" => {
+            if matches!(profile_id, "LR300" | "MP5A4" | "M249") {
+                6.9
+            } else {
+                7.35
+            }
+        }
+        "X16 Scope" => {
+            if matches!(profile_id, "LR300" | "MP5A4" | "M249") {
+                13.5
+            } else {
+                14.7
+            }
+        }
         _ if profile_id.eq_ignore_ascii_case("MINIGUN") => 1.0,
         _ => 1.0,
     }
@@ -276,22 +461,29 @@ fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: 
 #[cfg(test)]
 mod tests {
     use super::{HumanizeMode, ProfileEngine, ProfileOptions};
+    use crate::kinematic::endpoint_randomization_radius;
 
     fn engine() -> ProfileEngine {
-        ProfileEngine::from_bytes(include_bytes!("../firmware/profile_packages/rust_universal_modules.pmfw"))
-            .expect("checked-in PMFW fixture remains valid")
+        ProfileEngine::from_bytes(include_bytes!(
+            "../firmware/profile_packages/rust_universal_modules.pmfw"
+        ))
+        .expect("checked-in PMFW fixture remains valid")
     }
 
     #[test]
     fn module_matrix_hides_unsupported_slots() {
         let engine = engine();
 
-        let python = engine.module_availability("PYTHON").expect("PYTHON fixture");
+        let python = engine
+            .module_availability("PYTHON")
+            .expect("PYTHON fixture");
         assert!(python.sights.len() > 1);
         assert_eq!(python.muzzles, vec!["None"]);
         assert!(!python.burst && !python.gas && !python.extended_mags);
 
-        let minigun = engine.module_availability("MINIGUN").expect("MINIGUN fixture");
+        let minigun = engine
+            .module_availability("MINIGUN")
+            .expect("MINIGUN fixture");
         assert!(minigun.sights.is_empty());
         assert_eq!(minigun.muzzles, vec!["None"]);
         assert!(!minigun.silencer && !minigun.muzzle_boost);
@@ -299,7 +491,6 @@ mod tests {
         let hmlmg = engine.module_availability("HMLMG").expect("HMLMG fixture");
         assert!(hmlmg.gas);
         assert!(!hmlmg.burst && !hmlmg.extended_mags);
-
     }
 
     #[test]
@@ -311,8 +502,12 @@ mod tests {
             humanize_strength: 0.8,
             ..ProfileOptions::default()
         };
-        let first = engine.calculate_pattern("AK47", &options).expect("AK47 pattern");
-        let second = engine.calculate_pattern("AK47", &options).expect("AK47 pattern");
+        let first = engine
+            .calculate_pattern("AK47", &options)
+            .expect("AK47 pattern");
+        let second = engine
+            .calculate_pattern("AK47", &options)
+            .expect("AK47 pattern");
         assert_eq!(first, second);
     }
 
@@ -337,14 +532,6 @@ mod tests {
         for (kinematic, linear) in extended.iter().zip(&baseline) {
             assert_eq!(kinematic.delay_ms, linear.delay_ms);
         }
-        assert_eq!(
-            extended.iter().map(|step| step.dx).sum::<i32>(),
-            baseline.iter().map(|step| step.dx).sum::<i32>()
-        );
-        assert_eq!(
-            extended.iter().map(|step| step.dy).sum::<i32>(),
-            baseline.iter().map(|step| step.dy).sum::<i32>()
-        );
         let segment_ms = engine
             .profile("AK47")
             .expect("AK47 profile")
@@ -353,14 +540,23 @@ mod tests {
             .max(1.0) as usize;
         let step_ms = ProfileOptions::default().smooth_step_ms.max(1) as usize;
         let parts = ((segment_ms + step_ms - 1) / step_ms).max(1);
-        for (kinematic_shot, linear_shot) in extended.chunks(parts).zip(baseline.chunks(parts)) {
-            assert_eq!(
-                kinematic_shot.iter().map(|step| step.dx).sum::<i32>(),
-                linear_shot.iter().map(|step| step.dx).sum::<i32>()
-            );
-            assert_eq!(
-                kinematic_shot.iter().map(|step| step.dy).sum::<i32>(),
-                linear_shot.iter().map(|step| step.dy).sum::<i32>()
+        let shot_count = baseline.len() / parts;
+        let mut kinematic_endpoint = (0_i32, 0_i32);
+        let mut linear_endpoint = (0_i32, 0_i32);
+        for (shot, (kinematic_shot, linear_shot)) in extended
+            .chunks(parts)
+            .zip(baseline.chunks(parts))
+            .enumerate()
+        {
+            kinematic_endpoint.0 += kinematic_shot.iter().map(|step| step.dx).sum::<i32>();
+            kinematic_endpoint.1 += kinematic_shot.iter().map(|step| step.dy).sum::<i32>();
+            linear_endpoint.0 += linear_shot.iter().map(|step| step.dx).sum::<i32>();
+            linear_endpoint.1 += linear_shot.iter().map(|step| step.dy).sum::<i32>();
+            let error = ((kinematic_endpoint.0 - linear_endpoint.0) as f32)
+                .hypot((kinematic_endpoint.1 - linear_endpoint.1) as f32);
+            assert!(
+                error <= endpoint_randomization_radius(2.0, shot, shot_count) + 1.0,
+                "shot={shot}, endpoint error={error}"
             );
         }
         assert!(extended
@@ -391,7 +587,43 @@ mod tests {
         let step_ms = options.smooth_step_ms.max(1);
         let parts = ((segment_ms + step_ms - 1) / step_ms).max(1) as usize;
         for segment in pattern.chunks(parts) {
-            assert_eq!(segment.iter().map(|step| step.delay_ms).sum::<u64>(), segment_ms);
+            assert_eq!(
+                segment.iter().map(|step| step.delay_ms).sum::<u64>(),
+                segment_ms
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_preview_compares_tracks_on_the_same_clock() {
+        let engine = engine();
+        let preview = engine
+            .calculate_preview(
+                "AK47",
+                &ProfileOptions {
+                    humanize_strength: 1.0,
+                    ..ProfileOptions::default()
+                },
+                0xC0FF_EE11,
+            )
+            .expect("AK47 preview");
+
+        assert_eq!(preview.vanilla.shots.len(), preview.randomized.shots.len());
+        assert_eq!(preview.vanilla.shots.len(), 30);
+        assert_eq!(
+            preview.vanilla.samples.last().map(|sample| sample.elapsed_ms),
+            Some(preview.duration_ms)
+        );
+        assert_eq!(
+            preview.randomized.samples.last().map(|sample| sample.elapsed_ms),
+            Some(preview.duration_ms)
+        );
+        assert_ne!(preview.vanilla.samples, preview.randomized.samples);
+
+        for shot in &preview.randomized.shots {
+            assert!(preview.randomized.samples.iter().any(|sample| {
+                sample.elapsed_ms == shot.elapsed_ms && sample.x == shot.x && sample.y == shot.y
+            }));
         }
     }
 
@@ -399,7 +631,10 @@ mod tests {
     fn t1_smg_is_included_in_the_checked_in_package() {
         let engine = engine();
         assert!(engine.profile("T1_SMG").is_some());
-        assert!(engine.profile_ids().iter().any(|id| id.eq_ignore_ascii_case("T1_SMG")));
+        assert!(engine
+            .profile_ids()
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case("T1_SMG")));
         assert_eq!(engine.profile_ids().len(), 17);
     }
 }

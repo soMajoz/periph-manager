@@ -21,7 +21,10 @@ data class FirmwareProfile(
     val shots: Int,
     val shotPeriodMs: Float,
     val attackMs: Float,
+    val points: List<FirmwareVectorPoint> = emptyList(),
 )
+
+data class FirmwareVectorPoint(val x: Float, val y: Float)
 
 object ProfileFirmwareParser {
     private const val HEADER_BYTES = 16
@@ -79,8 +82,18 @@ object ProfileFirmwareParser {
             val label = payload.copyOfRange(cursor, cursor + labelLength).toString(Charsets.US_ASCII).ifEmpty { id }
             cursor += labelLength
             require(profiles.none { it.id.equals(id, ignoreCase = true) }) { "Duplicate PMFW profile: $id" }
+            val pointBuffer = ByteBuffer.wrap(payload, cursor, patternPoints * 8)
+                .slice()
+                .order(ByteOrder.LITTLE_ENDIAN)
+            val points = ArrayList<FirmwareVectorPoint>(patternPoints)
+            repeat(patternPoints) {
+                val x = pointBuffer.float
+                val y = pointBuffer.float
+                require(x.isFinite() && y.isFinite()) { "PMFW contains a non-finite point in $id" }
+                points += FirmwareVectorPoint(x, y)
+            }
             cursor += patternPoints * 8
-            profiles += FirmwareProfile(id, label, semiAuto, capabilities, patternPoints, shots, shotPeriodMs, attackMs)
+            profiles += FirmwareProfile(id, label, semiAuto, capabilities, patternPoints, shots, shotPeriodMs, attackMs, points)
         }
         require(cursor == payload.size) { "PMFW has trailing bytes" }
         return ProfileFirmware(bytes.copyOf(), profiles)

@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, pos2, Color32, FontId, Frame, Margin, RichText, Rounding, Stroke, TextStyle, Vec2,
@@ -51,7 +51,10 @@ use gamepad_mapping::{GamepadMappingSnapshot, TargetId};
 use macro_vault::MacroVault;
 use port_bus::{BusAbortHandle, BusInterface, ControllerRuntimeStatus, SharedBus};
 use presets::{MacroPreset, PresetStore};
-use profile_engine::{HumanizeMode, ProfileEngine, ProfileOptions};
+use profile_engine::{
+    HumanizeMode, PatternPreview, PatternPreviewSample, PatternPreviewTrack, ProfileEngine,
+    ProfileOptions,
+};
 use vector_profiles::{ControllerConfig, SharedState};
 
 const BACKGROUND: Color32 = Color32::from_rgb(7, 11, 19);
@@ -191,6 +194,7 @@ fn main() -> Result<(), eframe::Error> {
                 connection_receiver: None,
                 apex_action_binds_scroll_offset: 0.0,
                 apex_action_binds_scroll_drag_grab: None,
+                pattern_viewer: PatternViewerState::new(),
             }))
         }),
     )
@@ -306,6 +310,7 @@ struct PeriphDashboard {
     connection_receiver: Option<Receiver<Result<(String, String), String>>>,
     apex_action_binds_scroll_offset: f32,
     apex_action_binds_scroll_drag_grab: Option<f32>,
+    pattern_viewer: PatternViewerState,
 }
 
 impl Drop for PeriphDashboard {
@@ -516,6 +521,30 @@ struct ProfileTileEvents {
     clear_bind: bool,
 }
 
+struct PatternViewerState {
+    open: bool,
+    running: bool,
+    seed: u32,
+    cycle: u32,
+    cycle_started: Instant,
+    paused_elapsed_ms: f32,
+    preview: Option<PatternPreview>,
+}
+
+impl PatternViewerState {
+    fn new() -> Self {
+        Self {
+            open: false,
+            running: true,
+            seed: 0x41C6_4E6D,
+            cycle: 1,
+            cycle_started: Instant::now(),
+            paused_elapsed_ms: 0.0,
+            preview: None,
+        }
+    }
+}
+
 impl eframe::App for PeriphDashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Controller readers and UI actions wake the context through
@@ -533,6 +562,7 @@ impl eframe::App for PeriphDashboard {
                 || blocking_modal_open
                 || self.gamepad_binder.is_open()
                 || self.gamepad_worker_receiver.is_some()
+                || (self.pattern_viewer.open && self.pattern_viewer.running)
             {
                 16
             } else {
@@ -591,6 +621,7 @@ impl eframe::App for PeriphDashboard {
             });
         self.render_device_sync_modal(ctx);
         self.render_context_change_modal(ctx);
+        self.render_pattern_viewer(ctx);
         let gamepad_actions =
             render_gamepad_binder(ctx, &mut self.gamepad_binder, &self.gamepad_geometry);
         for action in gamepad_actions {
@@ -1163,27 +1194,20 @@ impl PeriphDashboard {
                             .size(12.5)
                             .color(TEXT),
                     );
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let capturing = this.binding_capture ==
-                                Some(BindCaptureTarget::GamepadUsbToggle);
-                            let label = if capturing {
-                                "PRESS KEY"
-                            } else {
-                                this.gamepad_usb_toggle_bind.as_str()
-                            };
-                            if render_bind_button(
-                                ui, label, Vec2::new(128.0, 28.0), capturing,
-                            )
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let capturing =
+                            this.binding_capture == Some(BindCaptureTarget::GamepadUsbToggle);
+                        let label = if capturing {
+                            "PRESS KEY"
+                        } else {
+                            this.gamepad_usb_toggle_bind.as_str()
+                        };
+                        if render_bind_button(ui, label, Vec2::new(128.0, 28.0), capturing)
                             .clicked()
-                            {
-                                this.start_bind_capture(
-                                    BindCaptureTarget::GamepadUsbToggle,
-                                );
-                            }
-                        },
-                    );
+                        {
+                            this.start_bind_capture(BindCaptureTarget::GamepadUsbToggle);
+                        }
+                    });
                 });
                 ui.label(
                     RichText::new(
@@ -2388,8 +2412,7 @@ impl PeriphDashboard {
                     bind.clone(),
                     self.connected,
                 );
-                self.binding_message =
-                    format!("Physical controller toggle: {bind}");
+                self.binding_message = format!("Physical controller toggle: {bind}");
             }
             BindCaptureTarget::Apex(field_id) => {
                 let bind = app_state::normalize_bind(&bind);
@@ -2505,8 +2528,9 @@ impl PeriphDashboard {
         };
         self.gamepad_worker_receiver = None;
         match result {
-            Ok(GamepadWorkerResult::Refreshed(snapshot)
-            | GamepadWorkerResult::Confirmed(snapshot)) => {
+            Ok(
+                GamepadWorkerResult::Refreshed(snapshot) | GamepadWorkerResult::Confirmed(snapshot),
+            ) => {
                 self.gamepad_binder.accept_confirmed(snapshot);
             }
             Ok(GamepadWorkerResult::CaptureArmed) => {
@@ -3852,7 +3876,7 @@ impl PeriphDashboard {
             },
         );
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Trajectory humanization").size(12.5).strong().color(TEXT)).on_hover_text("Continuous Hermite motion, bounded 10 Hz tremor, and per-spray endpoint randomization. The endpoint radius grows through the spray without cumulative drift.").changed();
+            changed |= ui.checkbox(&mut control.humanizer_enabled, RichText::new("Trajectory humanization").size(12.5).strong().color(TEXT)).on_hover_text("Bounded cumulative table randomization with a continuous WindMouse trajectory. The radius grows through the spray without uncontrolled drift.").changed();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 changed |= ui.add_enabled(control.humanizer_enabled, egui::DragValue::new(&mut control.humanizer_strength).range(0.1..=2.0).speed(0.05).min_decimals(2).max_decimals(2)).changed();
             });
@@ -3943,7 +3967,389 @@ impl PeriphDashboard {
                 Err(error) => format!("PC cleaner failed: {error}"),
             };
         }
+        ui.add_space(4.0);
+        if ui
+            .add_sized(
+                [ui.available_width(), 32.0],
+                egui::Button::new(RichText::new("PATTERN VIEWER").size(11.0).strong()),
+            )
+            .on_hover_text("Compare the real vanilla table with bounded cumulative randomization and its WindMouse trajectory.")
+            .clicked()
+        {
+            self.open_pattern_viewer();
+        }
     }
+
+    fn open_pattern_viewer(&mut self) {
+        self.pattern_viewer.seed = next_pattern_seed(self.pattern_viewer.seed);
+        self.pattern_viewer.cycle = 1;
+        self.pattern_viewer.running = true;
+        self.pattern_viewer.paused_elapsed_ms = 0.0;
+        self.pattern_viewer.cycle_started = Instant::now();
+        self.refresh_pattern_preview();
+        self.pattern_viewer.open = self.pattern_viewer.preview.is_some();
+        if !self.pattern_viewer.open {
+            self.log_status =
+                "Select a loaded Rust profile before opening the pattern viewer.".to_string();
+        }
+    }
+
+    fn refresh_pattern_preview(&mut self) {
+        self.pattern_viewer.preview = self.profile_engine.calculate_preview(
+            &self.selected_profile,
+            &self.active_profile_options(),
+            self.pattern_viewer.seed,
+        );
+    }
+
+    fn render_pattern_viewer(&mut self, ctx: &egui::Context) {
+        if !self.pattern_viewer.open {
+            return;
+        }
+        let now = Instant::now();
+        let mut elapsed_ms = if self.pattern_viewer.running {
+            now.duration_since(self.pattern_viewer.cycle_started)
+                .as_secs_f32()
+                * 1000.0
+        } else {
+            self.pattern_viewer.paused_elapsed_ms
+        };
+        let cycle_duration_ms = self
+            .pattern_viewer
+            .preview
+            .as_ref()
+            .map(|preview| preview.duration_ms + 850.0)
+            .unwrap_or(850.0);
+        if self.pattern_viewer.running && elapsed_ms >= cycle_duration_ms {
+            self.pattern_viewer.seed = next_pattern_seed(self.pattern_viewer.seed);
+            self.pattern_viewer.cycle = self.pattern_viewer.cycle.saturating_add(1);
+            self.pattern_viewer.cycle_started = now;
+            self.pattern_viewer.paused_elapsed_ms = 0.0;
+            self.refresh_pattern_preview();
+            elapsed_ms = 0.0;
+        }
+
+        let Some(preview) = self.pattern_viewer.preview.as_ref() else {
+            self.pattern_viewer.open = false;
+            return;
+        };
+        let active_ms = elapsed_ms.min(preview.duration_ms);
+        let visible_shots = preview
+            .randomized
+            .shots
+            .iter()
+            .filter(|shot| shot.elapsed_ms <= active_ms)
+            .count();
+        let mut open = self.pattern_viewer.open;
+        let mut toggle_running = false;
+        let mut reseed = false;
+        let running = self.pattern_viewer.running;
+        let cycle = self.pattern_viewer.cycle;
+        let strength = self.saved_control.control.humanizer_strength;
+
+        egui::Window::new("PATTERN VIEWER")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(pos2(28.0, 88.0))
+            .default_width(684.0)
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(BACKGROUND)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(&preview.profile_label)
+                                .size(18.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} shots · {:.0} ms per shot · WindMouse strength {:.2}",
+                                preview.randomized.shots.len(),
+                                preview.shot_period_ms,
+                                strength,
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("NEW SPREAD").clicked() {
+                            reseed = true;
+                        }
+                        if ui
+                            .button(if running { "PAUSE" } else { "CONTINUE" })
+                            .clicked()
+                        {
+                            toggle_running = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let bounds = pattern_preview_bounds(preview);
+                let gap = 8.0;
+                let lane_width = ((ui.available_width() - gap) / 2.0).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    render_pattern_lane(
+                        ui,
+                        lane_width,
+                        "VANILLA TABLE",
+                        "exact table points",
+                        &preview.vanilla,
+                        active_ms,
+                        bounds,
+                        Color32::from_rgb(56, 190, 255),
+                    );
+                    render_pattern_lane(
+                        ui,
+                        lane_width,
+                        "RANDOMIZED + WINDMOUSE",
+                        "bounded cumulative spread",
+                        &preview.randomized,
+                        active_ms,
+                        bounds,
+                        Color32::from_rgb(255, 104, 170),
+                    );
+                });
+                ui.add_space(7.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "CYCLE {cycle:02} · SHOT {visible_shots:02}/{:02}",
+                            preview.randomized.shots.len()
+                        ))
+                        .size(10.0)
+                        .strong()
+                        .color(ACCENT_BRIGHT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "same duration · {:.2} s",
+                                preview.duration_ms / 1000.0
+                            ))
+                            .size(10.0)
+                            .color(MUTED),
+                        );
+                    });
+                });
+            });
+
+        self.pattern_viewer.open = open;
+        if reseed {
+            self.pattern_viewer.seed = next_pattern_seed(self.pattern_viewer.seed);
+            self.pattern_viewer.cycle = self.pattern_viewer.cycle.saturating_add(1);
+            self.pattern_viewer.cycle_started = Instant::now();
+            self.pattern_viewer.paused_elapsed_ms = 0.0;
+            self.refresh_pattern_preview();
+        }
+        if toggle_running {
+            if self.pattern_viewer.running {
+                self.pattern_viewer.paused_elapsed_ms = active_ms;
+                self.pattern_viewer.running = false;
+            } else {
+                self.pattern_viewer.cycle_started = Instant::now()
+                    - Duration::from_secs_f32(self.pattern_viewer.paused_elapsed_ms / 1000.0);
+                self.pattern_viewer.running = true;
+            }
+        }
+        if self.pattern_viewer.open && self.pattern_viewer.running {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PatternPreviewBounds {
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    vertical_sign: f32,
+}
+
+fn next_pattern_seed(seed: u32) -> u32 {
+    seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+}
+
+fn pattern_preview_bounds(preview: &PatternPreview) -> PatternPreviewBounds {
+    let start = preview
+        .vanilla
+        .samples
+        .first()
+        .copied()
+        .unwrap_or(PatternPreviewSample {
+            x: 0.0,
+            y: 0.0,
+            elapsed_ms: 0.0,
+        });
+    let end_y = preview
+        .vanilla
+        .samples
+        .last()
+        .map(|sample| sample.y)
+        .unwrap_or(start.y);
+    let vertical_sign = if end_y >= start.y { 1.0 } else { -1.0 };
+    let mut min_x = 0.0_f32;
+    let mut max_x = 0.0_f32;
+    let mut min_y = 0.0_f32;
+    let mut max_y = 1.0_f32;
+    for sample in preview
+        .vanilla
+        .samples
+        .iter()
+        .chain(preview.randomized.samples.iter())
+    {
+        let x = sample.x - start.x;
+        let y = (sample.y - start.y) * vertical_sign;
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if max_x - min_x < 1.0 {
+        min_x -= 0.5;
+        max_x += 0.5;
+    }
+    if max_y - min_y < 1.0 {
+        min_y -= 0.5;
+        max_y += 0.5;
+    }
+    PatternPreviewBounds {
+        min_x,
+        max_x,
+        min_y,
+        max_y,
+        vertical_sign,
+    }
+}
+
+fn render_pattern_lane(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    track: &PatternPreviewTrack,
+    active_ms: f32,
+    bounds: PatternPreviewBounds,
+    color: Color32,
+) {
+    Frame::none()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(9.0))
+        .show(ui, |ui| {
+            ui.set_width(width - 18.0);
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, color);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).size(10.0).strong().color(TEXT));
+                    ui.label(RichText::new(subtitle).size(9.0).color(MUTED));
+                });
+            });
+            ui.add_space(5.0);
+            let (response, painter) =
+                ui.allocate_painter(Vec2::new(ui.available_width(), 566.0), egui::Sense::hover());
+            let rect = response.rect;
+            painter.rect_filled(rect, Rounding::same(7.0), SURFACE_RAISED);
+            painter.rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.0, BORDER));
+            for index in 1..9 {
+                let y = egui::lerp(rect.top()..=rect.bottom(), index as f32 / 9.0);
+                painter.line_segment(
+                    [pos2(rect.left(), y), pos2(rect.right(), y)],
+                    Stroke::new(0.7, Color32::from_rgba_unmultiplied(82, 110, 148, 55)),
+                );
+            }
+            for index in 1..5 {
+                let x = egui::lerp(rect.left()..=rect.right(), index as f32 / 5.0);
+                painter.line_segment(
+                    [pos2(x, rect.top()), pos2(x, rect.bottom())],
+                    Stroke::new(0.7, Color32::from_rgba_unmultiplied(82, 110, 148, 42)),
+                );
+            }
+
+            let map_sample = |sample: PatternPreviewSample| {
+                let padding = 18.0;
+                let inner = rect.shrink(padding);
+                let x_ratio = (sample.x - bounds.min_x) / (bounds.max_x - bounds.min_x);
+                let normalized_y = sample.y * bounds.vertical_sign;
+                let y_ratio = (normalized_y - bounds.min_y) / (bounds.max_y - bounds.min_y);
+                pos2(
+                    egui::lerp(inner.left()..=inner.right(), x_ratio),
+                    egui::lerp(inner.top()..=inner.bottom(), y_ratio),
+                )
+            };
+            let center_sample = PatternPreviewSample {
+                x: 0.0,
+                y: 0.0,
+                elapsed_ms: 0.0,
+            };
+            let center_x = map_sample(center_sample).x;
+            let mut dash_y = rect.top() + 8.0;
+            while dash_y < rect.bottom() - 8.0 {
+                painter.line_segment(
+                    [
+                        pos2(center_x, dash_y),
+                        pos2(center_x, (dash_y + 5.0).min(rect.bottom() - 8.0)),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(145, 171, 207, 80)),
+                );
+                dash_y += 11.0;
+            }
+
+            let mut visible = track
+                .samples
+                .iter()
+                .copied()
+                .take_while(|sample| sample.elapsed_ms <= active_ms)
+                .collect::<Vec<_>>();
+            if let Some(next) = track
+                .samples
+                .iter()
+                .copied()
+                .find(|sample| sample.elapsed_ms > active_ms)
+            {
+                if let Some(previous) = visible.last().copied() {
+                    let span = (next.elapsed_ms - previous.elapsed_ms).max(0.001);
+                    let factor = ((active_ms - previous.elapsed_ms) / span).clamp(0.0, 1.0);
+                    visible.push(PatternPreviewSample {
+                        x: previous.x + (next.x - previous.x) * factor,
+                        y: previous.y + (next.y - previous.y) * factor,
+                        elapsed_ms: active_ms,
+                    });
+                }
+            }
+            let points = visible.into_iter().map(map_sample).collect::<Vec<_>>();
+            if points.len() >= 2 {
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    Stroke::new(
+                        8.0,
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34),
+                    ),
+                ));
+                painter.add(egui::Shape::line(points, Stroke::new(2.2, color)));
+            }
+            for shot in track
+                .shots
+                .iter()
+                .filter(|shot| shot.elapsed_ms <= active_ms)
+            {
+                let position = map_sample(*shot);
+                painter.circle_filled(position, 3.5, color);
+                painter.circle_stroke(position, 4.2, Stroke::new(1.0, TEXT));
+            }
+        });
 }
 
 fn render_bind_button(
@@ -4515,11 +4921,10 @@ impl PeriphDashboard {
                 );
             }
             ControllerEvent::GamepadCapture(capture) => {
-                if self.gamepad_binder.accept_capture(
-                    capture.token,
-                    capture.source,
-                    capture.target,
-                ) {
+                if self
+                    .gamepad_binder
+                    .accept_capture(capture.token, capture.source, capture.target)
+                {
                     self.binding_capture = None;
                 }
                 self.console_log.push(
@@ -4811,8 +5216,7 @@ mod runtime_status_tests {
             binding_capture: None,
             binding_message: String::new(),
             gamepad_binder: GamepadBinderState::default(),
-            gamepad_geometry: GamepadGeometry::load_embedded()
-                .expect("embedded Xbox 360 geometry"),
+            gamepad_geometry: GamepadGeometry::load_embedded().expect("embedded Xbox 360 geometry"),
             gamepad_worker_receiver: None,
             profile_drag: None,
             profile_tile_positions: BTreeMap::new(),
@@ -4848,6 +5252,7 @@ mod runtime_status_tests {
             connection_receiver: None,
             apex_action_binds_scroll_offset: 0.0,
             apex_action_binds_scroll_drag_grab: None,
+            pattern_viewer: PatternViewerState::new(),
         }
     }
 

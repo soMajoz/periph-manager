@@ -7,15 +7,19 @@ fn workspace_file(relative: &str) -> PathBuf {
 
 #[test]
 fn active_kinematic_path_precomputes_bounded_spray_entropy_off_hot_ticks() {
-    let host = fs::read_to_string(workspace_file("src/profile_engine.rs")).expect("profile engine source");
-    let kinematic = fs::read_to_string(workspace_file("src/kinematic.rs")).expect("host kinematic source");
-    let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
-        .expect("ESP32 profile runtime source");
+    let host =
+        fs::read_to_string(workspace_file("src/profile_engine.rs")).expect("profile engine source");
+    let kinematic =
+        fs::read_to_string(workspace_file("src/kinematic.rs")).expect("host kinematic source");
+    let controller = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/main/profile_runtime.cpp",
+    ))
+    .expect("ESP32 profile runtime source");
 
     assert!(!host.contains("rand::thread_rng"));
     assert!(!controller.contains("esp_random"));
     assert!(!controller.contains("random_range_ms"));
-    assert!(host.contains("kinematic_segment_position"));
+    assert!(host.contains("wind_mouse_segment_position"));
     assert!(kinematic.contains("precompute_endpoint_offsets"));
     assert!(!kinematic.contains("RustBasic"));
     assert!(kinematic.contains("smootherstep"));
@@ -32,8 +36,10 @@ fn active_kinematic_path_precomputes_bounded_spray_entropy_off_hot_ticks() {
 
 #[test]
 fn controller_trajectory_spans_the_full_shot_period_without_pause() {
-    let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
-        .expect("ESP32 profile runtime source");
+    let controller = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/main/profile_runtime.cpp",
+    ))
+    .expect("ESP32 profile runtime source");
     assert!(controller.contains("ceilf(profile.shot_period_ms * timing_multiplier)"));
     assert!(controller.contains("next_due_us = now_us + 1000"));
     assert!(!controller.contains("inter_shot_pause_us"));
@@ -41,8 +47,10 @@ fn controller_trajectory_spans_the_full_shot_period_without_pause() {
 
 #[test]
 fn semi_auto_clicker_uses_profile_cadence_and_gas_delay() {
-    let controller = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/profile_runtime.cpp"))
-        .expect("ESP32 profile runtime source");
+    let controller = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/main/profile_runtime.cpp",
+    ))
+    .expect("ESP32 profile runtime source");
     assert!(controller.contains("clicker_should_run(profile)"));
     assert!(controller.contains("profile.semi_auto && profile.options.auto_clicker"));
     assert!(controller.contains("profile.shot_period_ms * fire_rate_multiplier(profile)"));
@@ -53,8 +61,10 @@ fn semi_auto_clicker_uses_profile_cadence_and_gas_delay() {
 
 #[test]
 fn bridge_serial_keeps_the_no_touch_namespace_and_fnv_avalanche() {
-    let source = fs::read_to_string(workspace_file("firmware/rp2040_mouse_bridge/src/serial_generator.c"))
-        .expect("RP2040 serial generator source");
+    let source = fs::read_to_string(workspace_file(
+        "firmware/rp2040_mouse_bridge/src/serial_generator.c",
+    ))
+    .expect("RP2040 serial generator source");
     assert!(source.contains("2166136261u"));
     assert!(source.contains("16777619u"));
     assert!(source.contains("0x85ebca6bu"));
@@ -65,8 +75,10 @@ fn bridge_serial_keeps_the_no_touch_namespace_and_fnv_avalanche() {
 fn bridge_interrupt_in_uses_report_id_and_descriptor_payload_size() {
     let source = fs::read_to_string(workspace_file("firmware/rp2040_mouse_bridge/src/main.c"))
         .expect("RP2040 bridge source");
-    let descriptors = fs::read_to_string(workspace_file("firmware/rp2040_mouse_bridge/src/usb_descriptors.c"))
-        .expect("RP2040 HID descriptors");
+    let descriptors = fs::read_to_string(workspace_file(
+        "firmware/rp2040_mouse_bridge/src/usb_descriptors.c",
+    ))
+    .expect("RP2040 HID descriptors");
     // The MI_01 descriptor declares Report ID 0x11 and 19 payload bytes. A
     // zero report ID or a 20-byte payload makes TinyUSB reject the IN report,
     // leaving the host's hidden-channel sync waiting until timeout.
@@ -97,7 +109,8 @@ fn legacy_firmware_and_dead_ui_paths_are_removed() {
     assert!(!desktop.contains("render_profile_drag_preview_legacy"));
     let android = fs::read_to_string(workspace_file(
         "android/app/src/main/java/com/periphmanager/android/ui/DashboardView.kt",
-    )).expect("Android dashboard source");
+    ))
+    .expect("Android dashboard source");
     assert!(!android.contains("drawMethodPacks"));
 }
 
@@ -112,7 +125,8 @@ fn removed_desktop_sara_runtime_is_not_in_active_sources() {
 
 #[test]
 fn desktop_does_not_generate_recoil_trajectories_outside_the_controller() {
-    let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs")).expect("event dispatcher source");
+    let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
+        .expect("event dispatcher source");
     assert!(!source.contains("ProfileCatalog::fetch_trajectory"));
     assert!(!source.contains("dispatch_vector("));
 }
@@ -134,10 +148,18 @@ fn desktop_keyboard_actions_are_controller_owned_without_os_hooks() {
     let source = fs::read_to_string(workspace_file("src/event_dispatcher.rs"))
         .expect("event dispatcher source");
     for forbidden in [
-        "RAWINPUT", "RegisterRawInputDevices", "SetWindowsHookExW", "WH_KEYBOARD_LL",
-        "WH_MOUSE_LL", "GetAsyncKeyState", "process_raw_keyboard_input",
+        "RAWINPUT",
+        "RegisterRawInputDevices",
+        "SetWindowsHookExW",
+        "WH_KEYBOARD_LL",
+        "WH_MOUSE_LL",
+        "GetAsyncKeyState",
+        "process_raw_keyboard_input",
     ] {
-        assert!(!source.contains(forbidden), "desktop must not contain {forbidden}");
+        assert!(
+            !source.contains(forbidden),
+            "desktop must not contain {forbidden}"
+        );
     }
     assert!(source.contains("begin_bind_capture(token)"));
     assert!(source.contains("accept_bind_capture"));
@@ -145,8 +167,7 @@ fn desktop_keyboard_actions_are_controller_owned_without_os_hooks() {
 
 #[test]
 fn desktop_binding_capture_has_no_local_egui_keyboard_fallback() {
-    let source = fs::read_to_string(workspace_file("src/main.rs"))
-        .expect("dashboard source");
+    let source = fs::read_to_string(workspace_file("src/main.rs")).expect("dashboard source");
     assert!(!source.contains("capture_egui_keyboard_bind"));
     assert!(!source.contains("GetAsyncKeyState"));
     assert!(source.contains("ControllerEvent::BindCapture"));
@@ -157,16 +178,22 @@ fn bridge_prioritizes_command_fragments_over_event_stream() {
     let source = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/main.cpp"))
         .expect("ESP32 bridge source");
     assert!(source.contains("active_stream == ResponseStream::Event"));
-    assert!(source.contains("uxQueueMessagesWaiting(rp_responses)"),
-        "a queued command response must preempt the unsolicited event stream");
+    assert!(
+        source.contains("uxQueueMessagesWaiting(rp_responses)"),
+        "a queued command response must preempt the unsolicited event stream"
+    );
 }
 
 #[test]
 fn hidden_reset_cancels_inflight_controller_responses_before_new_commands() {
-    let protocol = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.cpp"))
-        .expect("ESP32 state protocol source");
-    let header = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.hpp"))
-        .expect("ESP32 state protocol header");
+    let protocol = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/main/state_protocol.cpp",
+    ))
+    .expect("ESP32 state protocol source");
+    let header = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/main/state_protocol.hpp",
+    ))
+    .expect("ESP32 state protocol header");
     let main = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/main.cpp"))
         .expect("ESP32 main source");
     assert!(header.contains("state_protocol_cancel_route"));
@@ -183,7 +210,9 @@ fn weapon_module_edits_only_enqueue_the_selected_profile() {
     let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
     assert!(main.contains("hot_parameter_for_weapon_field"));
     assert!(main.contains("changed_fields"));
-    let render_start = main.find("fn render_weapon_modules_content").expect("weapon module renderer");
+    let render_start = main
+        .find("fn render_weapon_modules_content")
+        .expect("weapon module renderer");
     let render_end = main[render_start..]
         .find("fn render_macro_settings")
         .map(|offset| render_start + offset)
@@ -197,7 +226,9 @@ fn weapon_module_edits_only_enqueue_the_selected_profile() {
 #[test]
 fn weapon_module_combos_forward_inner_selection_changes() {
     let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
-    let render_start = main.find("fn render_weapon_modules_content").expect("weapon module renderer");
+    let render_start = main
+        .find("fn render_weapon_modules_content")
+        .expect("weapon module renderer");
     let render_end = main[render_start..]
         .find("fn render_macro_settings")
         .map(|offset| render_start + offset)
@@ -207,7 +238,12 @@ fn weapon_module_combos_forward_inner_selection_changes() {
     assert!(render.matches("let mut selection_changed = false;").count() >= 2);
     assert!(render.contains("selection_changed |= ui"));
     assert!(render.contains(".selectable_value"));
-    assert!(render.matches("let field_changed = selection_changed;").count() >= 2);
+    assert!(
+        render
+            .matches("let field_changed = selection_changed;")
+            .count()
+            >= 2
+    );
 }
 
 #[test]
@@ -302,7 +338,8 @@ fn weapon_module_hot_updates_are_published_to_the_execution_task() {
 
 #[test]
 fn apex_connection_sync_does_not_restore_rust_pmfw_or_hot_namespace() {
-    let source = fs::read_to_string(workspace_file("src/device_sync.rs")).expect("device sync source");
+    let source =
+        fs::read_to_string(workspace_file("src/device_sync.rs")).expect("device sync source");
     assert!(source.contains("let controller_game = interface"));
     assert!(source.contains("let apex_context = controller_game == GameId::Apex;"));
     assert!(source.contains("DeviceSyncResult::ContextReady"));
@@ -315,8 +352,10 @@ fn apex_connection_sync_does_not_restore_rust_pmfw_or_hot_namespace() {
 
 #[test]
 fn controller_serializes_event_lines_around_command_responses() {
-    let protocol = fs::read_to_string(workspace_file("firmware/esp32s3_controller/main/state_protocol.cpp"))
-        .expect("ESP32 state protocol source");
+    let protocol = fs::read_to_string(workspace_file(
+        "firmware/esp32s3_controller/main/state_protocol.cpp",
+    ))
+    .expect("ESP32 state protocol source");
     assert!(protocol.contains("route_stream_active"));
     assert!(protocol.contains("any_command_stream_active"));
     assert!(protocol.contains("if (any_command_stream_active()) return;"));
@@ -331,10 +370,8 @@ fn direct_pm1_uart_is_not_contaminated_by_esp_log_frames() {
         "firmware/esp32s3_controller/sdkconfig.defaults",
     ))
     .expect("ESP32 sdkconfig defaults");
-    let generated = fs::read_to_string(workspace_file(
-        "firmware/esp32s3_controller/sdkconfig",
-    ))
-    .expect("ESP32 generated sdkconfig");
+    let generated = fs::read_to_string(workspace_file("firmware/esp32s3_controller/sdkconfig"))
+        .expect("ESP32 generated sdkconfig");
     assert!(!main.contains("esp_log_level_set("));
     for required in [
         "CONFIG_LOG_DEFAULT_LEVEL_NONE=y",
@@ -354,10 +391,8 @@ fn controller_main_stack_covers_controller_owned_storage_restore() {
         "firmware/esp32s3_controller/sdkconfig.defaults",
     ))
     .expect("ESP32 sdkconfig defaults");
-    let generated = fs::read_to_string(workspace_file(
-        "firmware/esp32s3_controller/sdkconfig",
-    ))
-    .expect("ESP32 generated sdkconfig");
+    let generated = fs::read_to_string(workspace_file("firmware/esp32s3_controller/sdkconfig"))
+        .expect("ESP32 generated sdkconfig");
     for config in [&defaults, &generated] {
         assert!(config.contains("CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192"));
     }
@@ -373,7 +408,8 @@ fn event_capable_hidden_transport_stays_attached_after_sync_workers() {
 #[test]
 fn desktop_runtime_state_uses_event_drain_instead_of_periodic_polling() {
     let main = fs::read_to_string(workspace_file("src/main.rs")).expect("desktop source");
-    let sync = fs::read_to_string(workspace_file("src/device_sync.rs")).expect("device sync source");
+    let sync =
+        fs::read_to_string(workspace_file("src/device_sync.rs")).expect("device sync source");
     let bus = fs::read_to_string(workspace_file("src/port_bus.rs")).expect("transport source");
     assert!(main.contains("drain_controller_events"));
     assert!(!main.contains("poll_runtime_status"));
@@ -386,7 +422,8 @@ fn desktop_runtime_state_uses_event_drain_instead_of_periodic_polling() {
 #[test]
 fn runtime_vault_is_memory_only_and_does_not_create_a_session_directory() {
     let source = fs::read_to_string(workspace_file("src/macro_vault.rs")).expect("vault source");
-    let storage = fs::read_to_string(workspace_file("src/runtime_storage.rs")).expect("runtime storage source");
+    let storage = fs::read_to_string(workspace_file("src/runtime_storage.rs"))
+        .expect("runtime storage source");
     assert!(source.contains("OnceLock"));
     assert!(!source.contains("save_index"));
     assert!(!source.contains("fs::create_dir_all"));

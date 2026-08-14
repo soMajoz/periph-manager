@@ -170,6 +170,10 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             }
             is DashboardView.Action.DeleteMethodPack -> confirmMethodPackDelete(action.name)
             DashboardView.Action.OpenGamepadBinder -> Unit
+            DashboardView.Action.OpenPatternViewer,
+            DashboardView.Action.ClosePatternViewer,
+            DashboardView.Action.TogglePatternViewer,
+            DashboardView.Action.ReseedPatternViewer -> Unit
             is DashboardView.Action.Gamepad -> handleGamepadAction(action.action)
         }
     }

@@ -3,8 +3,10 @@ package com.periphmanager.android.ui
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import com.periphmanager.android.BleConnectionMode
@@ -83,6 +85,10 @@ class DashboardView(context: Context) : View(context) {
         data class ExportMethodPack(val name: String) : Action
         data class DeleteMethodPack(val name: String) : Action
         data object OpenGamepadBinder : Action
+        data object OpenPatternViewer : Action
+        data object ClosePatternViewer : Action
+        data object TogglePatternViewer : Action
+        data object ReseedPatternViewer : Action
         data class Gamepad(val action: GamepadBinderExternalAction) : Action
     }
 
@@ -100,10 +106,19 @@ class DashboardView(context: Context) : View(context) {
     private val gamepadGeometry by lazy { GamepadGeometry.load(context.assets) }
     private val gamepadRenderer by lazy { GamepadBinderRenderer(context.assets, density) }
     private val gamepadBinder = GamepadBinderState()
+    private var patternViewerOpen = false
+    private var patternViewerRunning = true
+    private var patternViewerSeed = 0x41C64E6Du
+    private var patternViewerCycle = 1
+    private var patternViewerCycleStarted = SystemClock.uptimeMillis()
+    private var patternViewerPausedMs = 0f
+    private var patternViewerSignature = ""
+    private var patternPreview: PatternPreviewModel? = null
 
     fun render(next: DeviceSnapshot) {
         val sessionLost = snapshot.connected && !next.connected
         snapshot = next
+        if (patternViewerOpen) ensurePatternPreview()
         if (gamepadBinder.open) {
             if (sessionLost) gamepadBinder.replaceSession()
             if (next.gamepadMappingFresh) {
@@ -181,7 +196,7 @@ class DashboardView(context: Context) : View(context) {
         // The cards below are deliberately sized from their real content.  In
         // particular, Active Controls is compact enough for a phone while the
         // profile/module cards still grow with the controller-owned package.
-        val controlHeight = 1208f + profileCount * 45f + moduleRows * 35f
+        val controlHeight = 1254f + profileCount * 45f + moduleRows * 35f
         val presetCardHeight = maxOf(190f, 128f + (snapshot.archive?.presets?.size ?: 0) * 94f)
         val methodCardHeight = maxOf(190f, 128f + snapshot.methodPacks.size * 94f)
         val firmwareCardHeight = maxOf(300f, 177f + (snapshot.firmware?.profiles?.size ?: 0) * 25f)
@@ -236,6 +251,7 @@ class DashboardView(context: Context) : View(context) {
             Page.CONSOLE -> drawConsole(canvas, width, padding)
             Page.SETTINGS -> drawSettings(canvas, width, padding)
         }
+        if (patternViewerOpen) drawPatternViewer(canvas, width)
         snapshot.transfer?.let { drawTransferOverlay(canvas, width, it) }
     }
 
@@ -380,7 +396,7 @@ class DashboardView(context: Context) : View(context) {
         // Keep this order and wording in sync with the desktop Active Controls
         // panel.  Every value is read from the ESP32 snapshot; the phone only
         // sends an explicit edit when the user taps a control.
-        val height = dp(370f)
+        val height = dp(416f)
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "ACTIVE CONTROLS", x + dp(14f), y + dp(25f))
         text(canvas, "Global behavior and input bindings", x + dp(14f), y + dp(45f), 10f, MUTED, false)
@@ -413,6 +429,12 @@ class DashboardView(context: Context) : View(context) {
         activeCheckboxRow(canvas, x, first + dp(180f), "Hip-fire mode", "hipfire_en")
         settingRow(canvas, x, first + dp(216f), width, "ST % (Crouch Timing)", "stp_crouch", 1.0)
         settingRow(canvas, x, first + dp(257f), width, "ST % (Stand Timing)", "stp_stand", 1.0)
+        button(
+            canvas,
+            RectF(x + dp(12f), first + dp(303f), x + width - dp(12f), first + dp(338f)),
+            "PATTERN VIEWER",
+            Action.OpenPatternViewer,
+        )
 
         return y + height
     }
@@ -446,6 +468,274 @@ class DashboardView(context: Context) : View(context) {
         )
         text(canvas, label, x + dp(40f), y + dp(21f), 12f, TEXT, false)
     }
+
+    private data class PreviewBounds(
+        val minX: Float,
+        val maxX: Float,
+        val minY: Float,
+        val maxY: Float,
+        val verticalSign: Float,
+    )
+
+    private fun openPatternViewer() {
+        patternViewerOpen = true
+        patternViewerRunning = true
+        patternViewerSeed = nextPatternSeed(patternViewerSeed)
+        patternViewerCycle = 1
+        patternViewerPausedMs = 0f
+        patternViewerCycleStarted = SystemClock.uptimeMillis()
+        ensurePatternPreview(force = true)
+        if (patternPreview == null) patternViewerOpen = false
+        postInvalidateOnAnimation()
+    }
+
+    private fun ensurePatternPreview(force: Boolean = false) {
+        val profile = profiles().firstOrNull { sameProfile(it.id, activeProfileId()) }
+        val signature = "${profile?.id}:${snapshot.params.hashCode()}:${snapshot.firmware?.sizeBytes}"
+        if (!force && signature == patternViewerSignature) return
+        patternViewerSignature = signature
+        patternPreview = profile?.let {
+            PatternPreviewBuilder.build(it, snapshot.params, patternViewerSeed)
+        }
+    }
+
+    private fun nextPatternSeed(seed: UInt): UInt = seed * 1_664_525u + 1_013_904_223u
+
+    private fun drawPatternViewer(canvas: Canvas, width: Float) {
+        ensurePatternPreview()
+        var preview = patternPreview ?: return
+        val parentView = parent as? View
+        val top = parentView?.scrollY?.toFloat() ?: 0f
+        val viewportHeight = parentView?.height?.toFloat()?.takeIf { it > 0f } ?: height.toFloat()
+        val viewport = RectF(0f, top, width, top + viewportHeight)
+        paint.color = PATTERN_OVERLAY
+        canvas.drawRect(viewport, paint)
+        hitTargets += viewport to Action.ClosePatternViewer
+
+        val margin = dp(10f)
+        val modal = RectF(margin, top + margin, width - margin, top + viewportHeight - margin)
+        paint.color = BACKGROUND
+        canvas.drawRoundRect(modal, dp(10f), dp(10f), paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(1f)
+        paint.color = BORDER
+        canvas.drawRoundRect(modal, dp(10f), dp(10f), paint)
+        paint.style = Paint.Style.FILL
+
+        val now = SystemClock.uptimeMillis()
+        var elapsedMs = if (patternViewerRunning) {
+            (now - patternViewerCycleStarted).toFloat()
+        } else patternViewerPausedMs
+        if (patternViewerRunning && elapsedMs >= preview.durationMs + 850f) {
+            patternViewerSeed = nextPatternSeed(patternViewerSeed)
+            patternViewerCycle += 1
+            patternViewerCycleStarted = now
+            patternViewerPausedMs = 0f
+            ensurePatternPreview(force = true)
+            preview = patternPreview ?: return
+            elapsedMs = 0f
+        }
+        val activeMs = elapsedMs.coerceAtMost(preview.durationMs)
+        val visibleShots = preview.randomized.shots.count { it.elapsedMs <= activeMs }
+
+        val left = modal.left + dp(12f)
+        val right = modal.right - dp(12f)
+        text(canvas, preview.profileLabel, left, modal.top + dp(27f), 17f, TEXT, true)
+        text(
+            canvas,
+            "${preview.randomized.shots.size} SHOTS · ${preview.shotPeriodMs.toInt()} MS · CYCLE ${patternViewerCycle.toString().padStart(2, '0')}",
+            left,
+            modal.top + dp(46f),
+            8f,
+            MUTED,
+            true,
+        )
+        button(
+            canvas,
+            RectF(right - dp(34f), modal.top + dp(10f), right, modal.top + dp(38f)),
+            "×",
+            Action.ClosePatternViewer,
+        )
+        val controlsY = modal.top + dp(58f)
+        button(
+            canvas,
+            RectF(left, controlsY, left + dp(92f), controlsY + dp(30f)),
+            if (patternViewerRunning) "PAUSE" else "CONTINUE",
+            Action.TogglePatternViewer,
+            patternViewerRunning,
+        )
+        button(
+            canvas,
+            RectF(left + dp(98f), controlsY, left + dp(218f), controlsY + dp(30f)),
+            "NEW SPREAD",
+            Action.ReseedPatternViewer,
+        )
+
+        val laneTop = controlsY + dp(42f)
+        val laneBottom = modal.bottom - dp(38f)
+        val gap = dp(7f)
+        val laneWidth = (right - left - gap) / 2f
+        val bounds = previewBounds(preview)
+        drawPatternLane(
+            canvas,
+            RectF(left, laneTop, left + laneWidth, laneBottom),
+            "VANILLA",
+            preview.vanilla,
+            activeMs,
+            bounds,
+            PATTERN_VANILLA,
+        )
+        drawPatternLane(
+            canvas,
+            RectF(left + laneWidth + gap, laneTop, right, laneBottom),
+            "RANDOM + WIND",
+            preview.randomized,
+            activeMs,
+            bounds,
+            PATTERN_RANDOM,
+        )
+        text(
+            canvas,
+            "SHOT ${visibleShots.toString().padStart(2, '0')}/${preview.randomized.shots.size.toString().padStart(2, '0')}",
+            left,
+            modal.bottom - dp(14f),
+            9f,
+            ACCENT,
+            true,
+        )
+        text(
+            canvas,
+            "SAME DURATION · ${String.format(Locale.US, "%.2f", preview.durationMs / 1000f)} S",
+            right,
+            modal.bottom - dp(14f),
+            8f,
+            MUTED,
+            true,
+            Paint.Align.RIGHT,
+        )
+        if (patternViewerRunning) postInvalidateOnAnimation()
+    }
+
+    private fun previewBounds(preview: PatternPreviewModel): PreviewBounds {
+        val endY = preview.vanilla.samples.lastOrNull()?.y ?: 0f
+        val verticalSign = if (endY >= 0f) 1f else -1f
+        var minX = 0f
+        var maxX = 0f
+        var minY = 0f
+        var maxY = 1f
+        (preview.vanilla.samples + preview.randomized.samples).forEach { sample ->
+            minX = minOf(minX, sample.x)
+            maxX = maxOf(maxX, sample.x)
+            val y = sample.y * verticalSign
+            minY = minOf(minY, y)
+            maxY = maxOf(maxY, y)
+        }
+        if (maxX - minX < 1f) {
+            minX -= 0.5f
+            maxX += 0.5f
+        }
+        if (maxY - minY < 1f) {
+            minY -= 0.5f
+            maxY += 0.5f
+        }
+        return PreviewBounds(minX, maxX, minY, maxY, verticalSign)
+    }
+
+    private fun drawPatternLane(
+        canvas: Canvas,
+        bounds: RectF,
+        title: String,
+        track: PatternPreviewTrack,
+        activeMs: Float,
+        previewBounds: PreviewBounds,
+        color: Int,
+    ) {
+        paint.color = SURFACE
+        canvas.drawRoundRect(bounds, dp(8f), dp(8f), paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(1f)
+        paint.color = BORDER
+        canvas.drawRoundRect(bounds, dp(8f), dp(8f), paint)
+        paint.style = Paint.Style.FILL
+        paint.color = color
+        canvas.drawCircle(bounds.left + dp(11f), bounds.top + dp(17f), dp(3.5f), paint)
+        text(canvas, title, bounds.left + dp(19f), bounds.top + dp(20f), 8f, TEXT, true)
+
+        val plot = RectF(
+            bounds.left + dp(7f),
+            bounds.top + dp(30f),
+            bounds.right - dp(7f),
+            bounds.bottom - dp(7f),
+        )
+        paint.color = SURFACE_RAISED
+        canvas.drawRoundRect(plot, dp(6f), dp(6f), paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(0.65f)
+        paint.color = PATTERN_GRID
+        repeat(8) { index ->
+            val y = plot.top + plot.height() * (index + 1) / 9f
+            canvas.drawLine(plot.left, y, plot.right, y, paint)
+        }
+        repeat(4) { index ->
+            val x = plot.left + plot.width() * (index + 1) / 5f
+            canvas.drawLine(x, plot.top, x, plot.bottom, paint)
+        }
+        paint.style = Paint.Style.FILL
+
+        fun map(sample: PatternPreviewSample): Pair<Float, Float> {
+            val inner = RectF(plot).apply { inset(dp(10f), dp(10f)) }
+            val x = inner.left + inner.width() *
+                ((sample.x - previewBounds.minX) / (previewBounds.maxX - previewBounds.minX))
+            val normalizedY = sample.y * previewBounds.verticalSign
+            val y = inner.top + inner.height() *
+                ((normalizedY - previewBounds.minY) / (previewBounds.maxY - previewBounds.minY))
+            return Pair(x, y)
+        }
+
+        val visible = track.samples.takeWhile { it.elapsedMs <= activeMs }.toMutableList()
+        track.samples.firstOrNull { it.elapsedMs > activeMs }?.let { next ->
+            visible.lastOrNull()?.let { previous ->
+                val span = maxOf(0.001f, next.elapsedMs - previous.elapsedMs)
+                val factor = ((activeMs - previous.elapsedMs) / span).coerceIn(0f, 1f)
+                visible += PatternPreviewSample(
+                    previous.x + (next.x - previous.x) * factor,
+                    previous.y + (next.y - previous.y) * factor,
+                    activeMs,
+                )
+            }
+        }
+        if (visible.size >= 2) {
+            val path = Path()
+            visible.forEachIndexed { index, sample ->
+                val point = map(sample)
+                if (index == 0) path.moveTo(point.first, point.second)
+                else path.lineTo(point.first, point.second)
+            }
+            paint.style = Paint.Style.STROKE
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.strokeJoin = Paint.Join.ROUND
+            paint.strokeWidth = dp(6f)
+            paint.color = color.withAlpha(44)
+            canvas.drawPath(path, paint)
+            paint.strokeWidth = dp(1.7f)
+            paint.color = color
+            canvas.drawPath(path, paint)
+            paint.style = Paint.Style.FILL
+            paint.strokeCap = Paint.Cap.BUTT
+        }
+        track.shots.filter { it.elapsedMs <= activeMs }.forEach { shot ->
+            val point = map(shot)
+            paint.color = color
+            canvas.drawCircle(point.first, point.second, dp(2.5f), paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dp(0.8f)
+            paint.color = TEXT
+            canvas.drawCircle(point.first, point.second, dp(3.2f), paint)
+            paint.style = Paint.Style.FILL
+        }
+    }
+
+    private fun Int.withAlpha(alpha: Int): Int = (this and 0x00FFFFFF) or (alpha.coerceIn(0, 255) shl 24)
 
     private fun bindingButton(canvas: Canvas, x: Float, y: Float, width: Float, key: String, title: String) {
         val value = snapshot.params[key]
@@ -953,6 +1243,42 @@ class DashboardView(context: Context) : View(context) {
         if (event.action != MotionEvent.ACTION_UP) return true
         val target = hitTargets.asReversed().firstOrNull { it.first.contains(event.x, event.y) }
         target?.second?.let { action ->
+            when (action) {
+                Action.OpenPatternViewer -> {
+                    openPatternViewer()
+                    performClick()
+                    return true
+                }
+                Action.ClosePatternViewer -> {
+                    patternViewerOpen = false
+                    invalidate()
+                    performClick()
+                    return true
+                }
+                Action.TogglePatternViewer -> {
+                    if (patternViewerRunning) {
+                        patternViewerPausedMs = (SystemClock.uptimeMillis() - patternViewerCycleStarted).toFloat()
+                        patternViewerRunning = false
+                    } else {
+                        patternViewerCycleStarted = SystemClock.uptimeMillis() - patternViewerPausedMs.toLong()
+                        patternViewerRunning = true
+                    }
+                    postInvalidateOnAnimation()
+                    performClick()
+                    return true
+                }
+                Action.ReseedPatternViewer -> {
+                    patternViewerSeed = nextPatternSeed(patternViewerSeed)
+                    patternViewerCycle += 1
+                    patternViewerCycleStarted = SystemClock.uptimeMillis()
+                    patternViewerPausedMs = 0f
+                    ensurePatternPreview(force = true)
+                    postInvalidateOnAnimation()
+                    performClick()
+                    return true
+                }
+                else -> Unit
+            }
             if (action == Action.OpenGamepadBinder) {
                 openGamepadBinder()
                 onAction?.invoke(action)
@@ -1061,5 +1387,9 @@ class DashboardView(context: Context) : View(context) {
         private const val ACCENT = 0xFF4EA3FF.toInt()
         private const val GREEN = 0xFF4ADC9C.toInt()
         private const val ERROR = 0xFFFF7474.toInt()
+        private const val PATTERN_VANILLA = 0xFF38BEFF.toInt()
+        private const val PATTERN_RANDOM = 0xFFFF68AA.toInt()
+        private const val PATTERN_GRID = 0x452E4A6E
+        private const val PATTERN_OVERLAY = 0xE8070B13.toInt()
     }
 }

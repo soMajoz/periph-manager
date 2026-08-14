@@ -21,6 +21,8 @@ class ProfileFirmwareTest {
         assertEquals(true, firmware.profiles[1].semiAuto)
         assertEquals(0x0103, firmware.profiles[1].capabilities)
         assertEquals(2, firmware.profiles[1].patternPoints)
+        assertEquals(FirmwareVectorPoint(0.5f, 3f), firmware.profiles[1].points[0])
+        assertEquals(FirmwareVectorPoint(-0.25f, 4f), firmware.profiles[1].points[1])
     }
 
     private fun packageBytes(): ByteArray {

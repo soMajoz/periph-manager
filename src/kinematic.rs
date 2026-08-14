@@ -1,9 +1,15 @@
-use std::f32::consts::PI;
-
-pub const TREMOR_FREQUENCY_HZ: f32 = 10.0;
-pub const MAX_TREMOR_UNITS: f32 = 2.0;
 pub const RANDOM_RADIUS_BASE_UNITS: f32 = 0.75;
 pub const RANDOM_RADIUS_PER_STRENGTH_UNITS: f32 = 0.75;
+pub const WIND_MOUSE_BASE_UNITS: f32 = 0.35;
+pub const WIND_MOUSE_PER_STRENGTH_UNITS: f32 = 0.35;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SprayRandomizationPoint {
+    pub endpoint_x: f32,
+    pub endpoint_y: f32,
+    pub wind_x: f32,
+    pub wind_y: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TremorMode {
@@ -12,12 +18,11 @@ pub enum TremorMode {
 }
 
 /// Maximum deviation of a cumulative recoil-table endpoint. The small first-
-/// shot radius grows smoothly through the spray; because this is an absolute
-/// endpoint bound, it cannot accumulate into an unbounded random walk.
+/// shot radius grows smoothly through the spray. Correlated offsets may build
+/// over adjacent shots, but this absolute bound prevents an unbounded walk.
 pub fn endpoint_randomization_radius(strength: f32, shot: usize, shots: usize) -> f32 {
     let bounded_strength = strength.clamp(0.1, 2.0);
-    let max_radius = RANDOM_RADIUS_BASE_UNITS
-        + RANDOM_RADIUS_PER_STRENGTH_UNITS * bounded_strength;
+    let max_radius = RANDOM_RADIUS_BASE_UNITS + RANDOM_RADIUS_PER_STRENGTH_UNITS * bounded_strength;
     let progress = if shots <= 1 {
         0.0
     } else {
@@ -39,12 +44,34 @@ fn signed_unit(raw: u16) -> f32 {
     (raw as f32 / 32767.5) - 1.0
 }
 
-/// Desktop verification mirror of the controller precomputation. Runtime
-/// execution remains controller-owned; a fresh seed is chosen before each
-/// real spray during its existing start delay.
-pub fn precompute_endpoint_offsets(shots: usize, strength: f32, seed: u32) -> Vec<(f32, f32)> {
+fn clamp_vector(x: f32, y: f32, limit: f32) -> (f32, f32) {
+    let length = x.hypot(y);
+    if length > limit && length > 0.000_001 {
+        let scale = limit / length;
+        (x * scale, y * scale)
+    } else {
+        (x, y)
+    }
+}
+
+/// Desktop mirror of the controller's spray precomputation. Endpoint offsets
+/// form a damped, correlated walk and WindMouse forces retain their inertia
+/// from one shot to the next. Both remain bounded for accuracy.
+pub fn precompute_spray_randomization(
+    shots: usize,
+    strength: f32,
+    seed: u32,
+) -> Vec<SprayRandomizationPoint> {
     let mut state = seed;
-    let mut offsets = Vec::with_capacity(shots);
+    let mut points = Vec::with_capacity(shots);
+    let mut impulse_x = 0.0_f32;
+    let mut impulse_y = 0.0_f32;
+    let mut offset_x = 0.0_f32;
+    let mut offset_y = 0.0_f32;
+    let mut wind_x = 0.0_f32;
+    let mut wind_y = 0.0_f32;
+    let bounded_strength = strength.clamp(0.1, 2.0);
+    let wind_limit = WIND_MOUSE_BASE_UNITS + WIND_MOUSE_PER_STRENGTH_UNITS * bounded_strength;
     for shot in 0..shots {
         let mut unit = (1.0, 0.0);
         for _ in 0..32 {
@@ -57,14 +84,41 @@ pub fn precompute_endpoint_offsets(shots: usize, strength: f32, seed: u32) -> Ve
             }
         }
         let radius = endpoint_randomization_radius(strength, shot, shots);
-        offsets.push((unit.0 * radius, unit.1 * radius));
+        impulse_x = impulse_x * 0.62 + unit.0 * radius * 0.28;
+        impulse_y = impulse_y * 0.62 + unit.1 * radius * 0.28;
+        offset_x = offset_x * 0.88 + impulse_x;
+        offset_y = offset_y * 0.88 + impulse_y;
+        (offset_x, offset_y) = clamp_vector(offset_x, offset_y, radius);
+
+        // This is the classic WindMouse recurrence: existing wind decays by
+        // sqrt(3), while a new bounded random force enters through sqrt(5).
+        wind_x = wind_x / 3.0_f32.sqrt() + unit.0 * wind_limit / 5.0_f32.sqrt();
+        wind_y = wind_y / 3.0_f32.sqrt() + unit.1 * wind_limit / 5.0_f32.sqrt();
+        (wind_x, wind_y) = clamp_vector(wind_x, wind_y, wind_limit);
+
+        points.push(SprayRandomizationPoint {
+            // Keep the initial click anchored. Correlated accumulation starts
+            // immediately afterwards and remains inside the growing radius.
+            endpoint_x: if shot == 0 { 0.0 } else { offset_x },
+            endpoint_y: if shot == 0 { 0.0 } else { offset_y },
+            wind_x,
+            wind_y,
+        });
     }
-    offsets
+    points
 }
 
-/// Quintic ease-in/out used by the Rust advanced mode.  Its first and second
-/// derivatives are zero at both ends, so a shot segment joins the next one
-/// without an artificial pause or a velocity discontinuity.
+/// Compatibility helper used by tests and preview callers that only need the
+/// randomized table endpoints.
+pub fn precompute_endpoint_offsets(shots: usize, strength: f32, seed: u32) -> Vec<(f32, f32)> {
+    precompute_spray_randomization(shots, strength, seed)
+        .into_iter()
+        .map(|point| (point.endpoint_x, point.endpoint_y))
+        .collect()
+}
+
+/// Quintic ease-in/out retained for the growing randomization envelope and
+/// compatibility diagnostics.
 pub fn smootherstep(progress: f32) -> f32 {
     let u = progress.clamp(0.0, 1.0);
     u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
@@ -80,8 +134,9 @@ pub fn smootherstep_acceleration(progress: f32) -> f32 {
     60.0 * u * (u - 1.0) * (2.0 * u - 1.0)
 }
 
-/// Deterministic Rust-only trajectory model.  Apex never calls this path;
-/// its controller runtime owns a separate action state machine.
+/// Compatibility entry point for single-segment diagnostics. The phase seed
+/// selects a deterministic WindMouse force; elapsed time is kept in the
+/// signature for older callers but the trajectory is time-normalized.
 pub fn kinematic_position_with_mode(
     target_x: f32,
     target_y: f32,
@@ -89,44 +144,31 @@ pub fn kinematic_position_with_mode(
     strength: f32,
     mode: TremorMode,
     phase_seed: u32,
-    elapsed_ms: f32,
+    _elapsed_ms: f32,
 ) -> (f32, f32) {
-    let u = progress.clamp(0.0, 1.0);
-    if mode == TremorMode::Off {
-        return (target_x * u, target_y * u);
-    }
-    if u <= 0.0 {
-        return (0.0, 0.0);
-    }
-    if u >= 1.0 {
-        return (target_x, target_y);
-    }
-
-    let (envelope, velocity, acceleration) = match mode {
-        TremorMode::RustAdvanced => (
-            smootherstep(u),
-            smootherstep_velocity(u),
-            smootherstep_acceleration(u),
-        ),
-        TremorMode::Off => (u, 1.0, 0.0),
-    };
-    let velocity_gate = (velocity / 1.875).clamp(0.0, 1.0);
-    let acceleration_gate = (acceleration.abs() / 5.8).clamp(0.0, 1.0);
-    let tremor_gate = (PI * u).sin().powi(2)
-        * (0.55 + 0.30 * velocity_gate + 0.15 * acceleration_gate);
-    let amplitude = (MAX_TREMOR_UNITS * (strength.clamp(0.1, 2.0) / 2.0)).min(MAX_TREMOR_UNITS);
-    let phase = elapsed_ms * (2.0 * PI * TREMOR_FREQUENCY_HZ / 1000.0)
-        + phase_seed as f32 * 0.7548777;
-    let offset_x = phase.sin() * amplitude * tremor_gate;
-    let offset_y = (phase + 1.173).sin() * amplitude * tremor_gate;
-    (target_x * envelope + offset_x, target_y * envelope + offset_y)
+    let wind = precompute_spray_randomization(1, strength, phase_seed)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    wind_mouse_segment_position(
+        0.0,
+        0.0,
+        target_x,
+        target_y,
+        target_x,
+        target_y,
+        target_x + wind.wind_x,
+        target_y + wind.wind_y,
+        progress,
+        mode,
+    )
 }
 
-/// Sample one segment of the complete trajectory.  The endpoint velocities
-/// are expressed in units per segment; carrying the previous segment's
-/// velocity into the next one removes the zero-velocity reset that otherwise
-/// looks like a pause between consecutive points.
-pub fn kinematic_segment_position(
+/// Time-normalized segment of one spray-wide WindMouse trajectory. The caller
+/// carries the same wind-adjusted endpoint velocity into the next segment, so
+/// shot boundaries do not reset motion. Exact positions and deadlines remain
+/// fixed while the full path stays continuously differentiable.
+pub fn wind_mouse_segment_position(
     start_x: f32,
     start_y: f32,
     end_x: f32,
@@ -136,14 +178,15 @@ pub fn kinematic_segment_position(
     end_velocity_x: f32,
     end_velocity_y: f32,
     progress: f32,
-    strength: f32,
     mode: TremorMode,
-    phase_seed: u32,
-    elapsed_ms: f32,
 ) -> (f32, f32) {
     let u = progress.clamp(0.0, 1.0);
-    if u <= 0.0 { return (start_x, start_y); }
-    if u >= 1.0 { return (end_x, end_y); }
+    if u <= 0.0 {
+        return (start_x, start_y);
+    }
+    if u >= 1.0 {
+        return (end_x, end_y);
+    }
     if mode == TremorMode::Off {
         return (
             start_x + (end_x - start_x) * u,
@@ -151,9 +194,9 @@ pub fn kinematic_segment_position(
         );
     }
 
-    // Cubic Hermite interpolation preserves both position and velocity at a
-    // segment boundary.  The tremor remains a bounded, zero-at-endpoint
-    // offset, so it cannot introduce a timing gap or endpoint error.
+    // Cubic Hermite interpolation is the gravity/arrival component. Wind is
+    // already present in the shared endpoint velocities produced for the full
+    // spray, rather than being restarted inside every segment.
     let u2 = u * u;
     let u3 = u2 * u;
     let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
@@ -162,27 +205,16 @@ pub fn kinematic_segment_position(
     let h11 = u3 - u2;
     let base_x = h00 * start_x + h10 * start_velocity_x + h01 * end_x + h11 * end_velocity_x;
     let base_y = h00 * start_y + h10 * start_velocity_y + h01 * end_y + h11 * end_velocity_y;
-    let velocity = 6.0 * u * (1.0 - u);
-    let acceleration = 6.0 * (1.0 - 2.0 * u);
-    let velocity_gate = (velocity / 1.5).clamp(0.0, 1.0);
-    let acceleration_gate = (acceleration.abs() / 6.0).clamp(0.0, 1.0);
-    let tremor_gate = (PI * u).sin().powi(2)
-        * (0.55 + 0.30 * velocity_gate + 0.15 * acceleration_gate);
-    let amplitude = (MAX_TREMOR_UNITS * (strength.clamp(0.1, 2.0) / 2.0)).min(MAX_TREMOR_UNITS);
-    let phase = elapsed_ms * (2.0 * PI * TREMOR_FREQUENCY_HZ / 1000.0)
-        + phase_seed as f32 * 0.7548777;
-    (
-        base_x + phase.sin() * amplitude * tremor_gate,
-        base_y + (phase + 1.173).sin() * amplitude * tremor_gate,
-    )
+    (base_x, base_y)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        endpoint_randomization_radius, kinematic_position_with_mode,
-        kinematic_segment_position, precompute_endpoint_offsets, smootherstep,
-        smootherstep_velocity, TremorMode, MAX_TREMOR_UNITS,
+        endpoint_randomization_radius, kinematic_position_with_mode, precompute_endpoint_offsets,
+        precompute_spray_randomization, smootherstep, smootherstep_velocity,
+        wind_mouse_segment_position, TremorMode, WIND_MOUSE_BASE_UNITS,
+        WIND_MOUSE_PER_STRENGTH_UNITS,
     };
 
     #[test]
@@ -196,15 +228,7 @@ mod tests {
     #[test]
     fn disabled_kinematic_motion_is_the_linear_baseline() {
         assert_eq!(
-            kinematic_position_with_mode(
-                100.0,
-                -50.0,
-                0.25,
-                1.0,
-                TremorMode::Off,
-                0,
-                25.0,
-            ),
+            kinematic_position_with_mode(100.0, -50.0, 0.25, 1.0, TremorMode::Off, 0, 25.0,),
             (25.0, -12.5)
         );
     }
@@ -212,27 +236,11 @@ mod tests {
     #[test]
     fn enabled_kinematic_motion_preserves_the_exact_endpoint() {
         assert_eq!(
-            kinematic_position_with_mode(
-                100.0,
-                -50.0,
-                0.0,
-                1.0,
-                TremorMode::RustAdvanced,
-                0,
-                25.0,
-            ),
+            kinematic_position_with_mode(100.0, -50.0, 0.0, 1.0, TremorMode::RustAdvanced, 0, 25.0,),
             (0.0, 0.0)
         );
         assert_eq!(
-            kinematic_position_with_mode(
-                100.0,
-                -50.0,
-                1.0,
-                1.0,
-                TremorMode::RustAdvanced,
-                0,
-                25.0,
-            ),
+            kinematic_position_with_mode(100.0, -50.0, 1.0, 1.0, TremorMode::RustAdvanced, 0, 25.0,),
             (100.0, -50.0)
         );
     }
@@ -251,41 +259,77 @@ mod tests {
                 7,
                 25.0,
             );
-            let envelope = smootherstep(u);
-            let baseline = (target.0 * envelope, target.1 * envelope);
-            assert!((actual.0 - baseline.0).abs() <= MAX_TREMOR_UNITS);
-            assert!((actual.1 - baseline.1).abs() <= MAX_TREMOR_UNITS);
+            let baseline = (target.0 * u, target.1 * u);
+            let limit = WIND_MOUSE_BASE_UNITS + WIND_MOUSE_PER_STRENGTH_UNITS * 2.0;
+            assert!((actual.0 - baseline.0).abs() <= limit);
+            assert!((actual.1 - baseline.1).abs() <= limit);
         }
     }
 
     #[test]
-    fn independent_tremor_phases_do_not_force_a_diagonal_line() {
-        let actual = kinematic_position_with_mode(
-            0.0,
-            0.0,
-            0.4,
-            1.0,
-            TremorMode::RustAdvanced,
-            3,
-            25.0,
-        );
-        assert!((actual.0 + actual.1).abs() > 0.001);
+    fn wind_mouse_force_is_not_locked_to_a_diagonal() {
+        let point = precompute_spray_randomization(1, 1.0, 3)[0];
+        assert!((point.wind_x - point.wind_y).abs() > 0.001);
     }
 
     #[test]
     fn segment_endpoints_and_velocity_are_continuous() {
-        let first = kinematic_segment_position(0.0, 0.0, 20.0, 10.0, 0.0, 0.0, 20.0, 10.0, 1.0, 1.0, TremorMode::RustAdvanced, 1, 20.0);
-        let second = kinematic_segment_position(20.0, 10.0, 30.0, 12.0, 20.0, 10.0, 10.0, 2.0, 0.0, 1.0, TremorMode::RustAdvanced, 2, 20.0);
+        let first = wind_mouse_segment_position(
+            0.0,
+            0.0,
+            20.0,
+            10.0,
+            0.0,
+            0.0,
+            20.6,
+            9.8,
+            1.0,
+            TremorMode::RustAdvanced,
+        );
+        let second = wind_mouse_segment_position(
+            20.0,
+            10.0,
+            30.0,
+            12.0,
+            20.6,
+            9.8,
+            9.6,
+            2.3,
+            0.0,
+            TremorMode::RustAdvanced,
+        );
         assert_eq!(first, (20.0, 10.0));
         assert_eq!(second, (20.0, 10.0));
-        let before = kinematic_segment_position(0.0, 0.0, 20.0, 10.0, 0.0, 0.0, 20.0, 10.0, 0.99, 1.0, TremorMode::RustAdvanced, 1, 19.0);
-        let after = kinematic_segment_position(20.0, 10.0, 30.0, 12.0, 20.0, 10.0, 10.0, 2.0, 0.01, 1.0, TremorMode::RustAdvanced, 2, 21.0);
+        let before = wind_mouse_segment_position(
+            0.0,
+            0.0,
+            20.0,
+            10.0,
+            0.0,
+            0.0,
+            20.6,
+            9.8,
+            0.99,
+            TremorMode::RustAdvanced,
+        );
+        let after = wind_mouse_segment_position(
+            20.0,
+            10.0,
+            30.0,
+            12.0,
+            20.6,
+            9.8,
+            9.6,
+            2.3,
+            0.01,
+            TremorMode::RustAdvanced,
+        );
         assert!((after.0 - before.0).abs() < 1.0);
         assert!((after.1 - before.1).abs() < 1.0);
     }
 
     #[test]
-    fn endpoint_randomization_is_bounded_and_grows_without_random_walk() {
+    fn cumulative_endpoint_randomization_is_correlated_but_bounded() {
         let shots = 128;
         let offsets = precompute_endpoint_offsets(shots, 2.0, 0x1234_5678);
         assert_eq!(offsets.len(), shots);
@@ -293,9 +337,17 @@ mod tests {
             let radius = endpoint_randomization_radius(2.0, shot, shots);
             assert!(x * x + y * y <= radius * radius + 0.000_01);
         }
-        assert!(endpoint_randomization_radius(1.0, 0, shots)
-            < endpoint_randomization_radius(1.0, shots - 1, shots));
+        assert!(
+            endpoint_randomization_radius(1.0, 0, shots)
+                < endpoint_randomization_radius(1.0, shots - 1, shots)
+        );
         assert!(endpoint_randomization_radius(2.0, shots - 1, shots) <= 2.25);
+        let points = precompute_endpoint_offsets(shots, 2.0, 0x1234_5678);
+        let aligned_neighbors = points
+            .windows(2)
+            .filter(|pair| pair[0].0 * pair[1].0 + pair[0].1 * pair[1].1 > 0.0)
+            .count();
+        assert!(aligned_neighbors > shots / 2);
     }
 
     #[test]
@@ -311,14 +363,30 @@ mod tests {
     fn kinematic_segments_reduce_the_linear_boundary_velocity_jump() {
         let sample = |first_segment: bool, u: f32| {
             if first_segment {
-                kinematic_segment_position(
-                    0.0, 0.0, 20.0, 10.0, 0.0, 0.0, 20.0, 10.0,
-                    u, 1.0, TremorMode::RustAdvanced, 1, u * 100.0,
+                wind_mouse_segment_position(
+                    0.0,
+                    0.0,
+                    20.0,
+                    10.0,
+                    0.0,
+                    0.0,
+                    20.5,
+                    9.8,
+                    u,
+                    TremorMode::RustAdvanced,
                 )
             } else {
-                kinematic_segment_position(
-                    20.0, 10.0, 30.0, 12.0, 20.0, 10.0, 10.0, 2.0,
-                    u, 1.0, TremorMode::RustAdvanced, 2, 100.0 + u * 100.0,
+                wind_mouse_segment_position(
+                    20.0,
+                    10.0,
+                    30.0,
+                    12.0,
+                    20.5,
+                    9.8,
+                    9.7,
+                    2.4,
+                    u,
+                    TremorMode::RustAdvanced,
                 )
             }
         };
@@ -326,11 +394,19 @@ mod tests {
         let before = sample(true, 1.0 - epsilon);
         let boundary = sample(true, 1.0);
         let after = sample(false, epsilon);
-        let incoming = ((boundary.0 - before.0) / epsilon, (boundary.1 - before.1) / epsilon);
-        let outgoing = ((after.0 - boundary.0) / epsilon, (after.1 - boundary.1) / epsilon);
+        let incoming = (
+            (boundary.0 - before.0) / epsilon,
+            (boundary.1 - before.1) / epsilon,
+        );
+        let outgoing = (
+            (after.0 - boundary.0) / epsilon,
+            (after.1 - boundary.1) / epsilon,
+        );
         let advanced_jump = (incoming.0 - outgoing.0).hypot(incoming.1 - outgoing.1);
         let linear_jump = (20.0_f32 - 10.0).hypot(10.0_f32 - 2.0);
-        assert!(advanced_jump < linear_jump * 0.1,
-            "advanced={advanced_jump}, linear={linear_jump}");
+        assert!(
+            advanced_jump < linear_jump * 0.1,
+            "advanced={advanced_jump}, linear={linear_jump}"
+        );
     }
 }

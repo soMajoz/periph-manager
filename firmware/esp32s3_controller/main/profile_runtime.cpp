@@ -30,11 +30,10 @@ constexpr size_t MAX_SHOTS = 512;
 // that shot's recoil table. Keep the same phase when clicks are generated as
 // HID reports by the controller.
 constexpr int64_t SEMI_AUTO_CLICK_TO_RECOIL_US = 20000;
-constexpr float TREMOR_FREQUENCY_HZ = 10.0f;
-constexpr float MAX_TREMOR_UNITS = 2.0f;
 constexpr float RANDOM_RADIUS_BASE_UNITS = 0.75f;
 constexpr float RANDOM_RADIUS_PER_STRENGTH_UNITS = 0.75f;
-constexpr float KINEMATIC_PI = 3.14159265358979323846f;
+constexpr float WIND_MOUSE_BASE_UNITS = 0.35f;
+constexpr float WIND_MOUSE_PER_STRENGTH_UNITS = 0.35f;
 
 constexpr uint16_t CAP_HOLOSIGHT = 1u << 0;
 constexpr uint16_t CAP_SIMPLE_SIGHT = 1u << 1;
@@ -61,6 +60,8 @@ struct RawPoint {
 struct RandomizedEndpointOffset {
     float x;
     float y;
+    float wind_x;
+    float wind_y;
 };
 
 struct ProfileOptions {
@@ -158,10 +159,10 @@ int32_t sent_x = 0;
 int32_t sent_y = 0;
 int32_t segment_start_x = 0;
 int32_t segment_start_y = 0;
-int32_t segment_start_velocity_x = 0;
-int32_t segment_start_velocity_y = 0;
-int32_t previous_delta_x = 0;
-int32_t previous_delta_y = 0;
+float segment_start_velocity_x = 0.0f;
+float segment_start_velocity_y = 0.0f;
+float previous_delta_x = 0.0f;
+float previous_delta_y = 0.0f;
 float residual_x = 0;
 float residual_y = 0;
 RandomizedEndpointOffset randomized_endpoint_offsets[MAX_SHOTS] = {};
@@ -290,6 +291,15 @@ void generate_endpoint_offsets(RandomizedEndpointOffset *output,
                                uint32_t seed) {
     if (output == nullptr) return;
     uint32_t sequence = seed;
+    float impulse_x = 0.0f;
+    float impulse_y = 0.0f;
+    float offset_x = 0.0f;
+    float offset_y = 0.0f;
+    float wind_x = 0.0f;
+    float wind_y = 0.0f;
+    const float bounded_strength = fminf(2.0f, fmaxf(0.1f, strength));
+    const float wind_limit = WIND_MOUSE_BASE_UNITS +
+        WIND_MOUSE_PER_STRENGTH_UNITS * bounded_strength;
     for (uint16_t shot = 0; shot < shots; ++shot) {
         float unit_x = 1.0f;
         float unit_y = 0.0f;
@@ -307,9 +317,30 @@ void generate_endpoint_offsets(RandomizedEndpointOffset *output,
         }
         const float radius = endpoint_randomization_radius(
             strength, shot, shots);
+        impulse_x = impulse_x * 0.62f + unit_x * radius * 0.28f;
+        impulse_y = impulse_y * 0.62f + unit_y * radius * 0.28f;
+        offset_x = offset_x * 0.88f + impulse_x;
+        offset_y = offset_y * 0.88f + impulse_y;
+        const float offset_length = sqrtf(offset_x * offset_x + offset_y * offset_y);
+        if (offset_length > radius && offset_length > 0.000001f) {
+            const float scale = radius / offset_length;
+            offset_x *= scale;
+            offset_y *= scale;
+        }
+        // Classic WindMouse recurrence, precomputed outside the 1 ms hot path.
+        wind_x = wind_x / sqrtf(3.0f) + unit_x * wind_limit / sqrtf(5.0f);
+        wind_y = wind_y / sqrtf(3.0f) + unit_y * wind_limit / sqrtf(5.0f);
+        const float wind_length = sqrtf(wind_x * wind_x + wind_y * wind_y);
+        if (wind_length > wind_limit && wind_length > 0.000001f) {
+            const float scale = wind_limit / wind_length;
+            wind_x *= scale;
+            wind_y *= scale;
+        }
         output[shot] = {
-            unit_x * radius,
-            unit_y * radius,
+            shot == 0U ? 0.0f : offset_x,
+            shot == 0U ? 0.0f : offset_y,
+            wind_x,
+            wind_y,
         };
     }
 }
@@ -328,14 +359,13 @@ struct KinematicPosition {
     float y;
 };
 
-KinematicPosition kinematic_segment_position(float start_x, float start_y,
-                                             float end_x, float end_y,
-                                             float start_velocity_x, float start_velocity_y,
-                                             float end_velocity_x, float end_velocity_y,
-                                             float progress, float strength,
-                                             bool enabled, uint32_t phase_seed,
-                                             float elapsed_ms) {
-    // Rust owns this continuous Hermite segment and bounded tremor path.
+KinematicPosition wind_mouse_segment_position(float start_x, float start_y,
+                                              float end_x, float end_y,
+                                              float start_velocity_x, float start_velocity_y,
+                                              float end_velocity_x, float end_velocity_y,
+                                              float progress, bool enabled) {
+    // Rust owns this continuous, spray-wide WindMouse path. Adjacent
+    // segments share their wind-adjusted boundary velocity.
     // Apex does not enter profile_runtime; it has a separate state machine.
     const float u = fminf(1.0f, fmaxf(0.0f, progress));
     if (u <= 0.0f) return {start_x, start_y};
@@ -351,21 +381,7 @@ KinematicPosition kinematic_segment_position(float start_x, float start_y,
     const float h11 = u3 - u2;
     const float base_x = h00 * start_x + h10 * start_velocity_x + h01 * end_x + h11 * end_velocity_x;
     const float base_y = h00 * start_y + h10 * start_velocity_y + h01 * end_y + h11 * end_velocity_y;
-    const float velocity = 6.0f * u * (1.0f - u);
-    const float acceleration = 6.0f * (1.0f - 2.0f * u);
-    const float velocity_gate = fminf(1.0f, fmaxf(0.0f, velocity / 1.5f));
-    const float acceleration_gate = fminf(1.0f, fmaxf(0.0f, fabsf(acceleration) / 6.0f));
-    const float tremor_sine = sinf(KINEMATIC_PI * u);
-    const float tremor_gate = tremor_sine * tremor_sine *
-        (0.55f + 0.30f * velocity_gate + 0.15f * acceleration_gate);
-    const float bounded_strength = fminf(2.0f, fmaxf(0.1f, strength));
-    const float amplitude = fminf(MAX_TREMOR_UNITS, MAX_TREMOR_UNITS * bounded_strength / 2.0f);
-    const float phase = elapsed_ms * (2.0f * KINEMATIC_PI * TREMOR_FREQUENCY_HZ / 1000.0f)
-        + static_cast<float>(phase_seed) * 0.7548777f;
-    return {
-        base_x + sinf(phase) * amplitude * tremor_gate,
-        base_y + sinf(phase + 1.173f) * amplitude * tremor_gate,
-    };
+    return {base_x, base_y};
 }
 
 bool is_pressed(uint8_t button) {
@@ -416,8 +432,8 @@ void reset_sequence() {
     target_x = target_y = sent_x = sent_y = 0;
     base_target_x = base_target_y = 0;
     segment_start_x = segment_start_y = 0;
-    segment_start_velocity_x = segment_start_velocity_y = 0;
-    previous_delta_x = previous_delta_y = 0;
+    segment_start_velocity_x = segment_start_velocity_y = 0.0f;
+    previous_delta_x = previous_delta_y = 0.0f;
     residual_x = residual_y = 0.0f;
     randomized_endpoint_count = 0;
     next_due_us = 0;
@@ -657,8 +673,8 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance) {
     target_y = round_kinematic(static_cast<float>(base_target_y) + endpoint.y);
     segment_start_velocity_x = previous_delta_x;
     segment_start_velocity_y = previous_delta_y;
-    previous_delta_x = target_x - segment_start_x;
-    previous_delta_y = target_y - segment_start_y;
+    previous_delta_x = static_cast<float>(target_x - segment_start_x) + endpoint.wind_x;
+    previous_delta_y = static_cast<float>(target_y - segment_start_y) + endpoint.wind_y;
     // Follow the trajectory until the next shot boundary instead of ending
     // the movement at attack_ms and idling through the rest of the period.
     smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(profile.shot_period_ms * timing_multiplier)));
@@ -707,11 +723,10 @@ ProfileRuntimeKinematicBenchmark profile_runtime_run_kinematic_benchmark(uint32_
         portENTER_CRITICAL(&profile_runtime_mux);
         const int64_t tick_started_us = esp_timer_get_time();
         const float progress = static_cast<float>(index % 32u) / 31.0f;
-        position = kinematic_segment_position(
+        position = wind_mouse_segment_position(
             0.0f, 0.0f, 96.0f, -48.0f,
             80.0f, -40.0f, 96.0f, -48.0f,
-            progress, 1.0f, true, index % 17u,
-            static_cast<float>(index));
+            progress, true);
         elapsed_us = static_cast<uint32_t>(
             fmaxf(0.0f, static_cast<float>(esp_timer_get_time() - tick_started_us)));
         portEXIT_CRITICAL(&profile_runtime_mux);
@@ -1071,14 +1086,12 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     }
     const int64_t kinematic_started_us = esp_timer_get_time();
     const float progress = static_cast<float>(smoothing_tick) / static_cast<float>(smoothing_ticks_total);
-    const float elapsed_ms = static_cast<float>(bullet_index) * profile.shot_period_ms * fire_rate_multiplier(profile)
-        + static_cast<float>(smoothing_tick);
-    const KinematicPosition position = kinematic_segment_position(
+    const KinematicPosition position = wind_mouse_segment_position(
         static_cast<float>(segment_start_x), static_cast<float>(segment_start_y),
         static_cast<float>(target_x), static_cast<float>(target_y),
         static_cast<float>(segment_start_velocity_x), static_cast<float>(segment_start_velocity_y),
         static_cast<float>(previous_delta_x), static_cast<float>(previous_delta_y),
-        progress, settings.humanizer_strength, settings.humanizer_enabled, bullet_index, elapsed_ms);
+        progress, settings.humanizer_enabled);
     const int32_t intended_x = round_kinematic(position.x);
     const int32_t intended_y = round_kinematic(position.y);
     const uint32_t kinematic_elapsed_us = static_cast<uint32_t>(
