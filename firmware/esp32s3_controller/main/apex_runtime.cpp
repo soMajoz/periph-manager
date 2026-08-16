@@ -91,6 +91,11 @@ struct ApexState {
     int64_t next_keyboard_us = 0;
     int64_t last_now_us = 0;
     bool changed = true;
+    // Debug counter: incremented each time ACTION_MOVEMENT is requested
+    // but deferred because keyboard_pending is already set. A nonzero
+    // value confirms that 'у' presses are blocked by an active apex
+    // keyboard sequence rather than dropped by the queue purge path.
+    uint32_t movement_blocked_count = 0;
     char bindings[BINDING_COUNT][MAX_BIND_BYTES + 1] = {};
 };
 
@@ -308,6 +313,9 @@ void request_one_shot(KeyboardAction action, int64_t now_us)
     if (action == ACTION_NONE) return;
     if (state.armor_active && action != ACTION_ARMOR_TAB) return;
     if (state.keyboard_pending) {
+        if (action == ACTION_MOVEMENT) {
+            ++state.movement_blocked_count;
+        }
         if (priority_for_action(action) > priority_for_action(state.pending_one_shot)) {
             state.pending_one_shot = action;
         }
@@ -838,4 +846,9 @@ bool apex_runtime_take_runtime_change(ApexRuntimeSnapshot *snapshot)
     snapshot->keys_released = state.keys_released;
     state.changed = false;
     return true;
+}
+
+uint32_t apex_runtime_movement_blocked_count()
+{
+    return state.movement_blocked_count;
 }

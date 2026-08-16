@@ -68,6 +68,8 @@ constexpr const char *GLOBAL_PARAMETER_GAME = "global";
 constexpr const char *GAMEPAD_USB_TOGGLE_BIND_KEY =
     "gamepad_usb_toggle_bind";
 constexpr const char *DEFAULT_GAMEPAD_USB_TOGGLE_BIND = "F8";
+constexpr const char *JOYSTICK_ENABLED_KEY = "joystick_enabled";
+constexpr const char *DEFAULT_JOYSTICK_ENABLED = "1";
 // Opaque wire opcode table. Meanings exist only in controller/client source.
 constexpr char OP_EVENT_SUBSCRIBE[] = "QS";
 constexpr char OP_EVENT_UNSUBSCRIBE[] = "QW";
@@ -211,6 +213,8 @@ state_protocol_gamepad_mapping_apply_fn mapping_apply_callback = nullptr;
 void *mapping_apply_context = nullptr;
 state_protocol_gamepad_usb_bind_apply_fn gamepad_usb_bind_apply_callback = nullptr;
 void *gamepad_usb_bind_apply_context = nullptr;
+state_protocol_joystick_enabled_apply_fn joystick_enabled_apply_callback = nullptr;
+bool pending_joystick_enabled = true;
 char gamepad_usb_toggle_bind[BIND_LABEL_MAX_LEN + 1] = "F8";
 pm_gamepad_mapping_t confirmed_gamepad_mapping = {};
 
@@ -891,7 +895,8 @@ bool hot_parameter_string_for_game(const char *game, const char *base,
 bool global_parameter_key(const char *key)
 {
     return key != nullptr &&
-           strcmp(key, GAMEPAD_USB_TOGGLE_BIND_KEY) == 0;
+           (strcmp(key, GAMEPAD_USB_TOGGLE_BIND_KEY) == 0 ||
+            strcmp(key, JOYSTICK_ENABLED_KEY) == 0);
 }
 
 bool hot_parameter_file_present_for_game(const char *game, const char *base)
@@ -1073,6 +1078,11 @@ void migrate_hot_parameters_to_littlefs()
             for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
                 if (!migrate_hot_parameter_value_to_littlefs(game, PARAM_KEYS[index], changed)) return;
             }
+            // joystick_enabled used to be Rust-scoped. Keep that value
+            // available long enough for state_protocol_init() to migrate it
+            // into the global device namespace.
+            if (!migrate_hot_parameter_value_to_littlefs(
+                    game, JOYSTICK_ENABLED_KEY, changed)) return;
         }
         if (strcmp(game, "rust") == 0) {
             char key[PARAM_KEY_MAX_LEN + 1] = {};
@@ -1123,6 +1133,10 @@ void remove_hot_parameter_files()
     char global_path[PARAM_KEY_MAX_LEN + 64] = {};
     hot_parameter_path_for_game(
         GLOBAL_PARAMETER_GAME, GAMEPAD_USB_TOGGLE_BIND_KEY,
+        global_path, sizeof(global_path));
+    remove(global_path);
+    hot_parameter_path_for_game(
+        GLOBAL_PARAMETER_GAME, JOYSTICK_ENABLED_KEY,
         global_path, sizeof(global_path));
     remove(global_path);
     memset(hot_parameter_cache, 0, sizeof(hot_parameter_cache));
@@ -1620,6 +1634,10 @@ void clear_legacy_controller_state()
     if (gamepad_usb_bind_apply_callback != nullptr) {
         (void)gamepad_usb_bind_apply_callback(
             gamepad_usb_toggle_bind, gamepad_usb_bind_apply_context);
+    }
+    pending_joystick_enabled = true;
+    if (joystick_enabled_apply_callback != nullptr) {
+        joystick_enabled_apply_callback(true);
     }
     if (keep_firmware) {
         remove(firmware_path_for_slot(active_slot == 'a' ? 'b' : 'a'));
@@ -2130,12 +2148,20 @@ void apply_hot_parameter_to_runtime(bool neutral, uint8_t neutral_context,
                                     const char *value)
 {
     if (global_parameter_key(key)) {
-        strncpy(gamepad_usb_toggle_bind, value,
-                sizeof(gamepad_usb_toggle_bind) - 1);
-        gamepad_usb_toggle_bind[sizeof(gamepad_usb_toggle_bind) - 1] = '\0';
-        if (gamepad_usb_bind_apply_callback != nullptr) {
-            (void)gamepad_usb_bind_apply_callback(
-                gamepad_usb_toggle_bind, gamepad_usb_bind_apply_context);
+        if (strcmp(key, GAMEPAD_USB_TOGGLE_BIND_KEY) == 0) {
+            strncpy(gamepad_usb_toggle_bind, value,
+                    sizeof(gamepad_usb_toggle_bind) - 1);
+            gamepad_usb_toggle_bind[sizeof(gamepad_usb_toggle_bind) - 1] = '\0';
+            if (gamepad_usb_bind_apply_callback != nullptr) {
+                (void)gamepad_usb_bind_apply_callback(
+                    gamepad_usb_toggle_bind, gamepad_usb_bind_apply_context);
+            }
+        } else if (strcmp(key, JOYSTICK_ENABLED_KEY) == 0) {
+            pending_joystick_enabled =
+                value[0] == 't' || value[0] == 'T' || value[0] == '1';
+            if (joystick_enabled_apply_callback != nullptr) {
+                joystick_enabled_apply_callback(pending_joystick_enabled);
+            }
         }
         return;
     }
@@ -2239,7 +2265,7 @@ void send_hot_params()
     if (command_route_cancelled()) return;
     if (active_game_is_apex()) {
         protocol_print("PM1 PARAMS %u\n",
-                       static_cast<unsigned>(apex_parameter_count() + 1U));
+                       static_cast<unsigned>(apex_parameter_count() + 2U));
         for (size_t index = 0; index < apex_parameter_count(); ++index) {
             if (command_route_cancelled()) return;
             send_apex_effective_parameter(index);
@@ -2247,6 +2273,8 @@ void send_hot_params()
         }
         protocol_print("%s %s\n", GAMEPAD_USB_TOGGLE_BIND_KEY,
                        gamepad_usb_toggle_bind);
+        protocol_print("%s %u\n", JOYSTICK_ENABLED_KEY,
+                       pending_joystick_enabled ? 1U : 0U);
         protocol_print("PM1 PARAMS END\n");
         return;
     }
@@ -2269,9 +2297,11 @@ void send_hot_params()
             if ((field & 0x0Fu) == 0) vTaskDelay(1);
         }
     }
-    protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count + 1U));
+    protocol_print("PM1 PARAMS %u\n", static_cast<unsigned>(count + 2U));
     protocol_print("%s %s\n", GAMEPAD_USB_TOGGLE_BIND_KEY,
                    gamepad_usb_toggle_bind);
+    protocol_print("%s %u\n", JOYSTICK_ENABLED_KEY,
+                   pending_joystick_enabled ? 1U : 0U);
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
         if (command_route_cancelled()) return;
         send_hot_param_if_present(PARAM_KEYS[index]);
@@ -2313,7 +2343,10 @@ void send_host_status()
                    " ble_tx_bytes=%" PRIu32 " ble_reply_drop=%" PRIu32 " ble_event_drop=%" PRIu32
                    " ble_security_reject=%" PRIu32 " ble_alloc_fail=%" PRIu32
                    " ble_start_fail=%" PRIu32 " ble_error_stage=%" PRIu32 " ble_error=%" PRId32
-                   " reset_reason=%" PRIu32 "\n",
+                   " reset_reason=%" PRIu32
+                   " kbd_supersede_drop=%" PRIu32 " kbd_stale_events=%" PRIu32
+                   " apex_movement_blocked=%" PRIu32
+                   " kbd_raw_e=%" PRIu32 " kbd_norm_e=%" PRIu32 "\n",
                    status.ready ? 1u : 0u, status.mouse_active ? 1u : 0u, status.address,
                    status.interface_number, status.button_count, status.event_count, status.last_event,
                    status.keyboard_active ? 1u : 0u, status.keyboard_address,
@@ -2363,7 +2396,12 @@ void send_host_status()
                    status.ble_start_failure_count,
                    status.ble_last_start_error_stage,
                    status.ble_last_start_error_code,
-                   status.reset_reason);
+                   status.reset_reason,
+                   status.keyboard_supersede_drop_count,
+                   status.keyboard_stale_event_count,
+                   apex_runtime_movement_blocked_count(),
+                   status.kbd_raw_e_press_count,
+                   status.kbd_norm_e_press_count);
 }
 
 void send_runtime_status()
@@ -2810,6 +2848,27 @@ bool state_protocol_init()
                 sizeof(gamepad_usb_toggle_bind) - 1);
         gamepad_usb_toggle_bind[sizeof(gamepad_usb_toggle_bind) - 1] = '\0';
     }
+    char joystick_enabled_value[8] = {};
+    if (!hot_parameter_string_for_game(
+            GLOBAL_PARAMETER_GAME, JOYSTICK_ENABLED_KEY,
+            joystick_enabled_value, sizeof(joystick_enabled_value))) {
+        // Preserve installations that stored this hardware-wide switch in
+        // the old Rust namespace, then make the migrated value authoritative
+        // for both Rust and Apex.
+        if (!hot_parameter_string_for_game(
+                "rust", JOYSTICK_ENABLED_KEY,
+                joystick_enabled_value, sizeof(joystick_enabled_value))) {
+            strncpy(joystick_enabled_value, DEFAULT_JOYSTICK_ENABLED,
+                    sizeof(joystick_enabled_value) - 1);
+        }
+        (void)hot_parameter_set_string_for_game(
+            GLOBAL_PARAMETER_GAME, JOYSTICK_ENABLED_KEY,
+            joystick_enabled_value);
+    }
+    pending_joystick_enabled =
+        joystick_enabled_value[0] == 't' ||
+        joystick_enabled_value[0] == 'T' ||
+        joystick_enabled_value[0] == '1';
     char configured_game[sizeof(active_game)] = {};
     if (nvs_string("active_game", configured_game, sizeof(configured_game)) &&
         (strcmp(configured_game, "RUST") == 0 || strcmp(configured_game, "APEX") == 0)) {
@@ -2924,6 +2983,22 @@ void state_protocol_set_gamepad_usb_bind_apply_callback(
     if (callback != nullptr) {
         (void)callback(gamepad_usb_toggle_bind, context);
     }
+}
+
+void state_protocol_set_joystick_enabled_callback(
+    state_protocol_joystick_enabled_apply_fn callback)
+{
+    joystick_enabled_apply_callback = callback;
+}
+
+void state_protocol_store_joystick_enabled(bool enabled)
+{
+    pending_joystick_enabled = enabled;
+    const char *value = enabled ? "1" : "0";
+    schedule_hot_parameter_commit_for_game(
+        GLOBAL_PARAMETER_GAME, JOYSTICK_ENABLED_KEY, value);
+    state_protocol_mark_parameter_changed(JOYSTICK_ENABLED_KEY, value);
+    state_protocol_mark_runtime_changed();
 }
 
 bool state_protocol_copy_gamepad_mapping(pm_gamepad_mapping_t *mapping)
@@ -3155,6 +3230,11 @@ const char *state_protocol_active_game()
 bool state_protocol_input_mode_is_joystick()
 {
     return input_mode_joystick;
+}
+
+bool state_protocol_joystick_is_enabled()
+{
+    return pending_joystick_enabled;
 }
 
 void state_protocol_process_line(const uint8_t *bytes, size_t length,

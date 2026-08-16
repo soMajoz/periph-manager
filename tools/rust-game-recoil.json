@@ -1,0 +1,2366 @@
+{
+  "source": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Rust",
+  "asset_scene": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Rust\\Bundles\\shared\\assetscenes.bundle",
+  "content_bundle": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Rust\\Bundles\\shared\\content.bundle",
+  "content_mtime": 1786116946.9404674,
+  "profiles": [
+    {
+      "profile_id": "AK47",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/ak47u/ak47u.entity.prefab",
+      "prefab_id": 1978739833,
+      "repeat_delay_s": 0.13330000638961792,
+      "automatic": true,
+      "reload_time_s": 4.400000095367432,
+      "magazine_size": 30,
+      "recoil_properties": {
+        "m_Name": "AR.Recoil",
+        "recoilYawMin": -2.0,
+        "recoilYawMax": 8.0,
+        "recoilPitchMin": -4.0,
+        "recoilPitchMax": -30.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 1,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.0476679727435112,
+            "value": 0.16332782804965973,
+            "in_slope": -6.5535078048706055,
+            "out_slope": -6.5535078048706055
+          },
+          {
+            "time": 0.12967877089977264,
+            "value": 0.6297505497932434,
+            "in_slope": 1.853388786315918,
+            "out_slope": 1.853388786315918
+          },
+          {
+            "time": 0.450390100479126,
+            "value": -0.645051121711731,
+            "in_slope": -0.08712585270404816,
+            "out_slope": -0.08712585270404816
+          },
+          {
+            "time": 0.801452100276947,
+            "value": 0.999671995639801,
+            "in_slope": 0.37407371401786804,
+            "out_slope": 0.37407371401786804
+          },
+          {
+            "time": 1.0,
+            "value": 0.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.084455728530884,
+            "out_slope": 2.084455728530884
+          },
+          {
+            "time": 0.33850687742233276,
+            "value": 0.407755047082901,
+            "in_slope": 0.25563880801200867,
+            "out_slope": 0.25563880801200867
+          },
+          {
+            "time": 0.7064922451972961,
+            "value": 0.7545874118804932,
+            "in_slope": 0.05295747146010399,
+            "out_slope": 0.05295747146010399
+          },
+          {
+            "time": 1.0,
+            "value": 0.998077392578125,
+            "in_slope": 0.4056554436683655,
+            "out_slope": 0.4056554436683655
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "ak47.recoil.nopattern",
+        "recoilYawMin": 1.5,
+        "recoilYawMax": 2.5,
+        "recoilPitchMin": -2.5,
+        "recoilPitchMax": -3.5,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.75,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 10,
+        "maxRecoilRadius": 20.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.25,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.5,
+            "value": 1.0,
+            "in_slope": 0.027903109788894653,
+            "out_slope": 0.027903109788894653
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.3383560180664062,
+            "out_slope": 2.3383560180664062
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": -0.07673642039299011,
+            "out_slope": -0.07673642039299011
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "LR300",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/lr300/lr300.entity.prefab",
+      "prefab_id": 844375121,
+      "repeat_delay_s": 0.11999999731779099,
+      "automatic": true,
+      "reload_time_s": 4.0,
+      "magazine_size": 30,
+      "recoil_properties": {
+        "m_Name": "lr300.recoil",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 5.0,
+        "recoilPitchMin": -2.5,
+        "recoilPitchMax": -12.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.75,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 1,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.07034394145011902,
+            "value": 0.07611441612243652,
+            "in_slope": 1.853388786315918,
+            "out_slope": 1.853388786315918
+          },
+          {
+            "time": 0.25833946466445923,
+            "value": 0.604744553565979,
+            "in_slope": 0.04448280856013298,
+            "out_slope": 0.04448280856013298
+          },
+          {
+            "time": 0.444844126701355,
+            "value": -0.0005576610565185547,
+            "in_slope": 0.05036592483520508,
+            "out_slope": 0.05036592483520508
+          },
+          {
+            "time": 0.830382764339447,
+            "value": 0.9851303696632385,
+            "in_slope": 0.37407371401786804,
+            "out_slope": 0.37407371401786804
+          },
+          {
+            "time": 1.0,
+            "value": 0.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.084455728530884,
+            "out_slope": 2.084455728530884
+          },
+          {
+            "time": 0.16275615990161896,
+            "value": 0.479440838098526,
+            "in_slope": 2.2630186080932617,
+            "out_slope": 2.2630186080932617
+          },
+          {
+            "time": 0.42188531160354614,
+            "value": 0.8100683689117432,
+            "in_slope": 0.542224645614624,
+            "out_slope": 0.542224645614624
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.4056554436683655,
+            "out_slope": 0.4056554436683655
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "lr300.recoil.nopattern",
+        "recoilYawMin": -0.5,
+        "recoilYawMax": 0.5,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -3.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.75,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 15,
+        "maxRecoilRadius": 1.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.25,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.5805253982543945,
+            "out_slope": 6.5805253982543945
+          },
+          {
+            "time": 0.25,
+            "value": 1.0,
+            "in_slope": 0.027903109788894653,
+            "out_slope": 0.027903109788894653
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.3383560180664062,
+            "out_slope": 2.3383560180664062
+          },
+          {
+            "time": 0.08416156470775604,
+            "value": 0.7238125801086426,
+            "in_slope": 0.9224315881729126,
+            "out_slope": 0.9224315881729126
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": -0.07673642039299011,
+            "out_slope": -0.07673642039299011
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "MP5A4",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/mp5/mp5.entity.prefab",
+      "prefab_id": 2545523575,
+      "repeat_delay_s": 0.10000000149011612,
+      "automatic": true,
+      "reload_time_s": 4.0,
+      "magazine_size": 30,
+      "recoil_properties": {
+        "m_Name": "mp5Recoil",
+        "recoilYawMin": -1.25,
+        "recoilYawMax": 6.0,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -10.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 1,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.09999999403953552,
+            "value": 0.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.25044894218444824,
+            "value": -0.6764053106307983,
+            "in_slope": 0.0290069542825222,
+            "out_slope": 0.0290069542825222
+          },
+          {
+            "time": 0.38739916682243347,
+            "value": -0.2104591429233551,
+            "in_slope": 0.04036131128668785,
+            "out_slope": 0.04036131128668785
+          },
+          {
+            "time": 0.6048402786254883,
+            "value": -0.7077900767326355,
+            "in_slope": -0.008228234946727753,
+            "out_slope": -0.008228234946727753
+          },
+          {
+            "time": 1.0,
+            "value": 0.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.0,
+            "out_slope": 2.0
+          },
+          {
+            "time": 0.21503698825836182,
+            "value": 0.7054337859153748,
+            "in_slope": 1.4460086822509766,
+            "out_slope": 1.4460086822509766
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "mp5.recoil.nopattern",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -1.0,
+        "recoilPitchMax": -3.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 10,
+        "maxRecoilRadius": 0.5,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.10976642370223999,
+            "value": 1.0128313302993774,
+            "in_slope": 0.5275965332984924,
+            "out_slope": 0.5275965332984924
+          },
+          {
+            "time": 0.21039517223834991,
+            "value": 1.2847299575805664,
+            "in_slope": 3.3156609535217285,
+            "out_slope": 3.3156609535217285
+          },
+          {
+            "time": 0.5091054439544678,
+            "value": 1.56607186794281,
+            "in_slope": 1.7549278736114502,
+            "out_slope": 1.7549278736114502
+          },
+          {
+            "time": 0.75,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "THOMPSON",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/thompson/thompson.entity.prefab",
+      "prefab_id": 3243900999,
+      "repeat_delay_s": 0.12999999523162842,
+      "automatic": true,
+      "reload_time_s": 4.0,
+      "magazine_size": 20,
+      "recoil_properties": {
+        "m_Name": "SMGRecoil",
+        "recoilYawMin": -1.5,
+        "recoilYawMax": 10.0,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -15.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.0,
+        "clampPitch": null,
+        "useCurves": 1,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.0,
+            "out_slope": 2.0
+          },
+          {
+            "time": 0.10969475656747818,
+            "value": 0.10162465274333954,
+            "in_slope": -0.02316332422196865,
+            "out_slope": -0.02316332422196865
+          },
+          {
+            "time": 0.33818569779396057,
+            "value": -0.09872851520776749,
+            "in_slope": 0.01999872736632824,
+            "out_slope": 0.01999872736632824
+          },
+          {
+            "time": 0.5587593913078308,
+            "value": 0.09852320700883865,
+            "in_slope": 0.03068951889872551,
+            "out_slope": 0.03068951889872551
+          },
+          {
+            "time": 0.8041695356369019,
+            "value": -0.09944610297679901,
+            "in_slope": 0.020202068611979485,
+            "out_slope": 0.020202068611979485
+          },
+          {
+            "time": 1.0,
+            "value": 0.0,
+            "in_slope": 0.13250376284122467,
+            "out_slope": 0.13250376284122467
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.084455728530884,
+            "out_slope": 2.084455728530884
+          },
+          {
+            "time": 0.30005472898483276,
+            "value": 0.5479222536087036,
+            "in_slope": 1.2325495481491089,
+            "out_slope": 1.2325495481491089
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.4056554436683655,
+            "out_slope": 0.4056554436683655
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "smg.recoil.nopattern",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -1.5,
+        "recoilPitchMax": -2.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 0.75,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.5,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.10976642370223999,
+            "value": 1.0128313302993774,
+            "in_slope": 0.5275965332984924,
+            "out_slope": 0.5275965332984924
+          },
+          {
+            "time": 0.21039517223834991,
+            "value": 1.2847299575805664,
+            "in_slope": 3.3156609535217285,
+            "out_slope": 3.3156609535217285
+          },
+          {
+            "time": 0.5091054439544678,
+            "value": 1.56607186794281,
+            "in_slope": 1.7549278736114502,
+            "out_slope": 1.7549278736114502
+          },
+          {
+            "time": 0.75,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "Custom SMG",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/smg/smg.entity.prefab",
+      "prefab_id": 3759841439,
+      "repeat_delay_s": 0.10000000149011612,
+      "automatic": true,
+      "reload_time_s": 4.0,
+      "magazine_size": 30,
+      "recoil_properties": {
+        "m_Name": "SMGRecoil",
+        "recoilYawMin": -1.5,
+        "recoilYawMax": 10.0,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -15.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.0,
+        "clampPitch": null,
+        "useCurves": 1,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.0,
+            "out_slope": 2.0
+          },
+          {
+            "time": 0.10969475656747818,
+            "value": 0.10162465274333954,
+            "in_slope": -0.02316332422196865,
+            "out_slope": -0.02316332422196865
+          },
+          {
+            "time": 0.33818569779396057,
+            "value": -0.09872851520776749,
+            "in_slope": 0.01999872736632824,
+            "out_slope": 0.01999872736632824
+          },
+          {
+            "time": 0.5587593913078308,
+            "value": 0.09852320700883865,
+            "in_slope": 0.03068951889872551,
+            "out_slope": 0.03068951889872551
+          },
+          {
+            "time": 0.8041695356369019,
+            "value": -0.09944610297679901,
+            "in_slope": 0.020202068611979485,
+            "out_slope": 0.020202068611979485
+          },
+          {
+            "time": 1.0,
+            "value": 0.0,
+            "in_slope": 0.13250376284122467,
+            "out_slope": 0.13250376284122467
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.084455728530884,
+            "out_slope": 2.084455728530884
+          },
+          {
+            "time": 0.30005472898483276,
+            "value": 0.5479222536087036,
+            "in_slope": 1.2325495481491089,
+            "out_slope": 1.2325495481491089
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.4056554436683655,
+            "out_slope": 0.4056554436683655
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "smg.recoil.nopattern",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -1.5,
+        "recoilPitchMax": -2.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 0.75,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.5,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.10976642370223999,
+            "value": 1.0128313302993774,
+            "in_slope": 0.5275965332984924,
+            "out_slope": 0.5275965332984924
+          },
+          {
+            "time": 0.21039517223834991,
+            "value": 1.2847299575805664,
+            "in_slope": 3.3156609535217285,
+            "out_slope": 3.3156609535217285
+          },
+          {
+            "time": 0.5091054439544678,
+            "value": 1.56607186794281,
+            "in_slope": 1.7549278736114502,
+            "out_slope": 1.7549278736114502
+          },
+          {
+            "time": 0.75,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "T1_SMG",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/t1 smg/t1_smg.entity.prefab",
+      "prefab_id": 4251501342,
+      "repeat_delay_s": 0.14000000059604645,
+      "automatic": true,
+      "reload_time_s": 4.0,
+      "magazine_size": 18,
+      "recoil_properties": {
+        "m_Name": "t1SMGRecoil",
+        "recoilYawMin": -1.5,
+        "recoilYawMax": 10.0,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -15.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.0,
+        "clampPitch": null,
+        "useCurves": 1,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.0,
+            "out_slope": 2.0
+          },
+          {
+            "time": 0.10969475656747818,
+            "value": 0.10162465274333954,
+            "in_slope": -0.02316332422196865,
+            "out_slope": -0.02316332422196865
+          },
+          {
+            "time": 0.33818569779396057,
+            "value": -0.09872851520776749,
+            "in_slope": 0.01999872736632824,
+            "out_slope": 0.01999872736632824
+          },
+          {
+            "time": 0.5587593913078308,
+            "value": 0.09852320700883865,
+            "in_slope": 0.03068951889872551,
+            "out_slope": 0.03068951889872551
+          },
+          {
+            "time": 0.8041695356369019,
+            "value": -0.09944610297679901,
+            "in_slope": 0.020202068611979485,
+            "out_slope": 0.020202068611979485
+          },
+          {
+            "time": 1.0,
+            "value": 0.0,
+            "in_slope": 0.13250376284122467,
+            "out_slope": 0.13250376284122467
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.084455728530884,
+            "out_slope": 2.084455728530884
+          },
+          {
+            "time": 0.30005472898483276,
+            "value": 0.5479222536087036,
+            "in_slope": 1.2325495481491089,
+            "out_slope": 1.2325495481491089
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.4056554436683655,
+            "out_slope": 0.4056554436683655
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "t1SMG.recoil.nopattern",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -2.5,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 0.75,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.5,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.10976642370223999,
+            "value": 1.0128313302993774,
+            "in_slope": 0.5275965332984924,
+            "out_slope": 0.5275965332984924
+          },
+          {
+            "time": 0.21039517223834991,
+            "value": 1.2847299575805664,
+            "in_slope": 3.3156609535217285,
+            "out_slope": 3.3156609535217285
+          },
+          {
+            "time": 0.5091054439544678,
+            "value": 1.56607186794281,
+            "in_slope": 1.7549278736114502,
+            "out_slope": 1.7549278736114502
+          },
+          {
+            "time": 0.75,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "HMLMG",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/hmlmg/hmlmg.entity.prefab",
+      "prefab_id": 3459133190,
+      "repeat_delay_s": 0.125,
+      "automatic": true,
+      "reload_time_s": 6.5,
+      "magazine_size": 60,
+      "recoil_properties": {
+        "m_Name": "hmlmgrecoil",
+        "recoilYawMin": 0.5,
+        "recoilYawMax": 0.75,
+        "recoilPitchMin": -3.0,
+        "recoilPitchMax": -4.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 1.0,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 10,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.5,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 0.5,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 0.10000000149011612,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.5,
+            "value": 1.0,
+            "in_slope": 0.027903109788894653,
+            "out_slope": 0.027903109788894653
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "HMLMGrecoil.nopattern",
+        "recoilYawMin": -1.25,
+        "recoilYawMax": -2.5,
+        "recoilPitchMin": -3.0,
+        "recoilPitchMax": -4.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 1.25,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 20,
+        "maxRecoilRadius": 20.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 4.25,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 0.10000000149011612,
+            "in_slope": 8.97118091583252,
+            "out_slope": 8.97118091583252
+          },
+          {
+            "time": 0.19633789360523224,
+            "value": 0.4000000059604645,
+            "in_slope": -0.9537010788917542,
+            "out_slope": -0.9537010788917542
+          },
+          {
+            "time": 0.6000000238418579,
+            "value": 0.4000000059604645,
+            "in_slope": 0.9549171328544617,
+            "out_slope": 0.9549171328544617
+          },
+          {
+            "time": 1.0,
+            "value": 0.75,
+            "in_slope": 0.09350394457578659,
+            "out_slope": 0.09350394457578659
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "M249",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/m249/m249.entity.prefab",
+      "prefab_id": 1440914039,
+      "repeat_delay_s": 0.11999999731779099,
+      "automatic": true,
+      "reload_time_s": 7.5,
+      "magazine_size": 100,
+      "recoil_properties": {
+        "m_Name": "m249Recoil",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -5.0,
+        "recoilPitchMax": -6.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 1.25,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "m249recoil.nopattern",
+        "recoilYawMin": 1.25,
+        "recoilYawMax": 2.25,
+        "recoilPitchMin": -3.0,
+        "recoilPitchMax": -4.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.5,
+        "movementPenalty": 1.25,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 20,
+        "maxRecoilRadius": 20.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 2.5,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 0.05000000074505806,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.05000000074505806,
+            "value": 0.5,
+            "in_slope": 3.0280702114105225,
+            "out_slope": 3.0280702114105225
+          },
+          {
+            "time": 0.4126880168914795,
+            "value": 1.0065248012542725,
+            "in_slope": 0.07201361656188965,
+            "out_slope": 0.07201361656188965
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.13034020364284515,
+            "out_slope": 0.13034020364284515
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "SAR",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/semi auto rifle/semi_auto_rifle.entity.prefab",
+      "prefab_id": 4231282088,
+      "repeat_delay_s": 0.17499999701976776,
+      "automatic": false,
+      "reload_time_s": 4.400000095367432,
+      "magazine_size": 16,
+      "recoil_properties": {
+        "m_Name": "semiautorifle.recoil",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -5.0,
+        "recoilPitchMax": -6.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "semiautorifle.recoil.nopattern",
+        "recoilYawMin": -0.5,
+        "recoilYawMax": 0.5,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -3.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 3,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.5,
+            "value": 1.0,
+            "in_slope": 0.027903109788894653,
+            "out_slope": 0.027903109788894653
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "M39",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/m39 emr/m39.entity.prefab",
+      "prefab_id": 1517089664,
+      "repeat_delay_s": 0.17499999701976776,
+      "automatic": false,
+      "reload_time_s": 3.25,
+      "magazine_size": 20,
+      "recoil_properties": {
+        "m_Name": "m39Recoil",
+        "recoilYawMin": -1.5,
+        "recoilYawMax": 1.5,
+        "recoilPitchMin": -5.0,
+        "recoilPitchMax": -7.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "m39Recoil.nopattern",
+        "recoilYawMin": 1.5,
+        "recoilYawMax": 2.5,
+        "recoilPitchMin": -3.0,
+        "recoilPitchMax": -4.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 4,
+        "maxRecoilRadius": 50.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.5,
+            "value": 1.0,
+            "in_slope": 0.027903109788894653,
+            "out_slope": 0.027903109788894653
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "P250",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/semi auto pistol/pistol_semiauto.entity.prefab",
+      "prefab_id": 563371667,
+      "repeat_delay_s": 0.15000000596046448,
+      "automatic": false,
+      "reload_time_s": 2.9000000953674316,
+      "magazine_size": 10,
+      "recoil_properties": {
+        "m_Name": "sap.recoil",
+        "recoilYawMin": -2.0,
+        "recoilYawMax": 2.0,
+        "recoilPitchMin": -6.0,
+        "recoilPitchMax": -8.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "sap.recoil.nopattern",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -2.0,
+        "recoilPitchMax": -2.5,
+        "timeToTakeMin": 0.05000000074505806,
+        "timeToTakeMax": 0.05000000074505806,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.20000000298023224,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 10,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 2.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "M92",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/m92/m92.entity.prefab",
+      "prefab_id": 2293870814,
+      "repeat_delay_s": 0.15000000596046448,
+      "automatic": false,
+      "reload_time_s": 2.390000104904175,
+      "magazine_size": 15,
+      "recoil_properties": {
+        "m_Name": "m92recoil",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -7.0,
+        "recoilPitchMax": -8.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.20000000298023224,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.0,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 7.729977369308472e-06,
+            "in_slope": -0.029393507167696953,
+            "out_slope": -0.029393507167696953
+          },
+          {
+            "time": 0.13182437419891357,
+            "value": 0.0022657252848148346,
+            "in_slope": 0.03670578822493553,
+            "out_slope": 0.03670578822493553
+          },
+          {
+            "time": 0.3771515488624573,
+            "value": -0.39818909764289856,
+            "in_slope": 0.046218447387218475,
+            "out_slope": 0.046218447387218475
+          },
+          {
+            "time": 0.6684064269065857,
+            "value": 0.23066866397857666,
+            "in_slope": 0.9394437074661255,
+            "out_slope": 0.9394437074661255
+          },
+          {
+            "time": 1.0,
+            "value": 1.1786818504333496e-05,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 0.0,
+            "in_slope": 2.0,
+            "out_slope": 2.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "m92.recoil.nopattern",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -7.0,
+        "recoilPitchMax": -8.0,
+        "timeToTakeMin": 0.05000000074505806,
+        "timeToTakeMax": 0.05000000074505806,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 10,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.25,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "PROTOTYPE 17",
+      "available_in_client_bundle": false,
+      "reason": "item is listed, but no entity prefab is present in assetscenes.bundle"
+    },
+    {
+      "profile_id": "PYTHON",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/python/python.entity.prefab",
+      "prefab_id": 3305012504,
+      "repeat_delay_s": 0.15000000596046448,
+      "automatic": false,
+      "reload_time_s": 3.75,
+      "magazine_size": 6,
+      "recoil_properties": {
+        "m_Name": "pythonrecoil",
+        "recoilYawMin": -2.0,
+        "recoilYawMax": 2.0,
+        "recoilPitchMin": -15.0,
+        "recoilPitchMax": -16.0,
+        "timeToTakeMin": 0.05000000074505806,
+        "timeToTakeMax": 0.05000000074505806,
+        "ADSScale": 0.5,
+        "movementPenalty": 0.0,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": null
+    },
+    {
+      "profile_id": "REVOLVER",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/revolver/pistol_revolver.entity.prefab",
+      "prefab_id": 2477536592,
+      "repeat_delay_s": 0.17499999701976776,
+      "automatic": false,
+      "reload_time_s": 3.4000000953674316,
+      "magazine_size": 8,
+      "recoil_properties": {
+        "m_Name": "revolverrecoil",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -3.0,
+        "recoilPitchMax": -6.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.0,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": null
+    },
+    {
+      "profile_id": "MINIGUN",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/minigun/minigun.entity.prefab",
+      "prefab_id": 4007138847,
+      "repeat_delay_s": 0.10000000149011612,
+      "automatic": true,
+      "reload_time_s": 3.5,
+      "magazine_size": 300,
+      "recoil_properties": {
+        "m_Name": "minigun.recoil.nopattern",
+        "recoilYawMin": 0.0,
+        "recoilYawMax": 0.0,
+        "recoilPitchMin": -0.5,
+        "recoilPitchMax": -1.0,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.5,
+        "movementPenalty": 3.0,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 1,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 0.75,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.5,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.10000000149011612,
+            "value": 1.0,
+            "in_slope": 0.010926924645900726,
+            "out_slope": 0.010926924645900726
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 0.10976642370223999,
+            "value": 1.0128313302993774,
+            "in_slope": 0.5275965332984924,
+            "out_slope": 0.5275965332984924
+          },
+          {
+            "time": 0.21039517223834991,
+            "value": 1.2847299575805664,
+            "in_slope": 3.3156609535217285,
+            "out_slope": 3.3156609535217285
+          },
+          {
+            "time": 0.5091054439544678,
+            "value": 1.56607186794281,
+            "in_slope": 1.7549278736114502,
+            "out_slope": 1.7549278736114502
+          },
+          {
+            "time": 0.75,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 2.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": null
+    },
+    {
+      "profile_id": "SKS",
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/sks/sks.entity.prefab",
+      "prefab_id": 4228529517,
+      "repeat_delay_s": 0.15000000596046448,
+      "automatic": false,
+      "reload_time_s": 4.400000095367432,
+      "magazine_size": 15,
+      "recoil_properties": {
+        "m_Name": "SKS.recoil",
+        "recoilYawMin": -1.0,
+        "recoilYawMax": 1.0,
+        "recoilPitchMin": -5.0,
+        "recoilPitchMax": -6.0,
+        "timeToTakeMin": 0.15000000596046448,
+        "timeToTakeMax": 0.15000000596046448,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 30,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 0,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      },
+      "new_recoil_override": {
+        "m_Name": "sks.recoil.nopattern",
+        "recoilYawMin": -0.30000001192092896,
+        "recoilYawMax": 0.30000001192092896,
+        "recoilPitchMin": -3.0,
+        "recoilPitchMax": -3.5,
+        "timeToTakeMin": 0.10000000149011612,
+        "timeToTakeMax": 0.10000000149011612,
+        "ADSScale": 0.6000000238418579,
+        "movementPenalty": 0.5,
+        "clampPitch": null,
+        "useCurves": 0,
+        "curvesAsScalar": 0,
+        "shotsUntilMax": 3,
+        "maxRecoilRadius": 5.0,
+        "overrideAimconeWithCurve": 1,
+        "aimconeCurveScale": 1.0,
+        "aimconeCurve": [
+          {
+            "time": 0.0,
+            "value": -0.00054931640625,
+            "in_slope": 6.562916278839111,
+            "out_slope": 6.562916278839111
+          },
+          {
+            "time": 0.5,
+            "value": 1.0,
+            "in_slope": 0.027903109788894653,
+            "out_slope": 0.027903109788894653
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "yawCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ],
+        "pitchCurve": [
+          {
+            "time": 0.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          },
+          {
+            "time": 1.0,
+            "value": 1.0,
+            "in_slope": 0.0,
+            "out_slope": 0.0
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -209,10 +209,15 @@ bool apex_look_translator_service(apex_look_translator_t *translator,
         stick_magnitude = inverse_speed_lut((uint32_t)speed_magnitude);
     }
 
-    output_x = (motion_x * (int64_t)stick_magnitude) /
-               (int64_t)motion_magnitude;
-    output_y = (motion_y * (int64_t)stick_magnitude) /
-               (int64_t)motion_magnitude;
+    if (motion_magnitude == 0) {
+        output_x = 0;
+        output_y = 0;
+    } else {
+        output_x = (motion_x * (int64_t)stick_magnitude) /
+                   (int64_t)motion_magnitude;
+        output_y = (motion_y * (int64_t)stick_magnitude) /
+                   (int64_t)motion_magnitude;
+    }
     translator->output_x = (int16_t)output_x;
     translator->output_y = (int16_t)output_y;
 

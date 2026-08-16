@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Synchronize the checked-in Rust PMFW vectors with the canonical Lua table.
+"""Synchronize the checked-in Rust PMFW package with canonical source data.
 
 The PMFW record order, labels and capability flags stay controller-owned. Only
-the recoil points, shot counts and timings are taken from the Lua source. This
-makes accidental profile substitutions visible without keeping a second hand-
-maintained copy of all vectors in source code.
+the recoil points, shot counts and timings are imported. RecoilPatterns.json is
+authoritative for weapons it contains; Lua remains the compatibility source for
+profiles absent from JSON. This makes accidental profile substitutions visible
+without keeping a second hand-maintained copy of all vectors in source code.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import struct
 import zlib
@@ -35,6 +37,42 @@ PROFILE_SOURCE = {
     "REVOLVER": (14, "REVOLVER"),
     "MINIGUN": (15, "MINIGUN"),
     "SKS": (16, "SKS"),
+}
+
+JSON_WEAPONS = {
+    "AK47": "rifle.ak",
+    "LR300": "rifle.lr300",
+    "MP5A4": "smg.mp5",
+    "THOMPSON": "smg.thompson",
+    "Custom SMG": "smg.2",
+    "T1_SMG": "t1_smg",
+    "HMLMG": "hmlmg",
+    "M249": "lmg.m249",
+    "SAR": "rifle.semiauto",
+    "M39": "rifle.m39",
+    "P250": "pistol.semiauto",
+    "M92": "pistol.m92",
+    "PYTHON": "pistol.python",
+    "REVOLVER": "pistol.revolver",
+    "MINIGUN": "minigun",
+    "SKS": "rifle.sks",
+}
+
+EXPECTED_MODIFIERS = {
+    "BaseRecoilModifiers": {
+        "weapon.mod.8x.scope": 1.5,
+        "weapon.mod.small.scope": 1.5,
+        "weapon.mod.burstmodule": 0.65,
+        "weapon.mod.muzzlebrake": 0.5,
+        "weapon.mod.gascompressionovedrive": 1.1,
+        "weapon.mod.silencer": 1.0,
+    },
+    "BaseFireRateModifiers": {
+        "weapon.mod.burstmodule": 0.7,
+        "weapon.mod.muzzleboost": 0.9,
+        "weapon.mod.gascompressionovedrive": 1.2,
+        "weapon.mod.silencer": 1.0,
+    },
 }
 
 TABLE_RECORD = re.compile(
@@ -156,9 +194,25 @@ def encode_pmfw(profiles: list[Profile]) -> bytes:
     return b"PMFW" + struct.pack("<HHII", 2, len(profiles), len(payload), zlib.crc32(payload)) + payload
 
 
+def validate_modifiers(path: Path) -> None:
+    source = json.loads(path.read_text(encoding="utf-8-sig"))
+    for group, expected_values in EXPECTED_MODIFIERS.items():
+        actual_group = source.get(group)
+        if not isinstance(actual_group, dict):
+            raise ValueError(f"{path}: modifier group {group} is missing")
+        for key, expected in expected_values.items():
+            actual = actual_group.get(key)
+            if actual is None or abs(float(actual) - expected) > 1e-6:
+                raise ValueError(
+                    f"{path}: {group}.{key} is {actual!r}, expected {expected}"
+                )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("lua", type=Path, help="canonical Rust_Macro_Universal_Modules.lua")
+    parser.add_argument("--json", type=Path, help="RecoilPatterns.json to override Lua patterns")
+    parser.add_argument("--modifiers", type=Path, help="RecoilModifiers.json to validate runtime constants")
     parser.add_argument(
         "--package",
         type=Path,
@@ -168,6 +222,29 @@ def main() -> None:
     args = parser.parse_args()
 
     tables, metadata = parse_lua(args.lua)
+
+    if args.json:
+        json_data = json.loads(args.json.read_text(encoding="utf-8-sig"))
+        for profile_id, json_key in JSON_WEAPONS.items():
+            weapon = json_data.get(json_key)
+            if not isinstance(weapon, dict):
+                raise ValueError(f"{args.json}: weapon {json_key} is missing")
+            points = [(float(point["x"]), float(point["y"])) for point in weapon["Pattern"]]
+            shots = int(weapon["MaxAmmo"])
+            period_ms = float(weapon["RepeatDelay"]) * 1000.0
+            if not points or shots != len(points) or period_ms <= 0.0:
+                raise ValueError(
+                    f"{profile_id}: invalid JSON metadata "
+                    f"(shots={shots}, points={len(points)}, period_ms={period_ms})"
+                )
+            table_index, _ = PROFILE_SOURCE[profile_id]
+            tables[table_index] = points
+            _, _, attack_ms = metadata[profile_id]
+            metadata[profile_id] = (shots, period_ms, attack_ms)
+
+    if args.modifiers:
+        validate_modifiers(args.modifiers)
+
     profiles = parse_pmfw(args.package)
     if set(profile.profile_id for profile in profiles) != set(PROFILE_SOURCE):
         raise ValueError("PMFW profile identifiers do not match the canonical mapping")
@@ -176,7 +253,7 @@ def main() -> None:
         shots, period_ms, attack_ms = metadata[profile.profile_id]
         points = tables[table_index]
         if shots != len(points):
-            raise ValueError(f"{profile.profile_id}: {shots} shots but {len(points)} Lua vectors")
+            raise ValueError(f"{profile.profile_id}: {shots} shots but {len(points)} source vectors")
         profile.shots = shots
         profile.period_ms = period_ms
         profile.attack_ms = attack_ms
@@ -185,7 +262,12 @@ def main() -> None:
     updated = encode_pmfw(profiles)
     current = args.package.read_bytes()
     if updated == current:
-        print(f"PMFW already matches {args.lua}")
+        sources = [str(args.lua)]
+        if args.json:
+            sources.append(str(args.json))
+        if args.modifiers:
+            sources.append(str(args.modifiers))
+        print(f"PMFW already matches {', '.join(sources)}")
         return
     if args.check:
         raise SystemExit(f"PMFW does not match {args.lua}")

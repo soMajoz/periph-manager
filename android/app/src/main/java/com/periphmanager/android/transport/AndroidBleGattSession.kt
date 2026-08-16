@@ -38,6 +38,13 @@ class AndroidBleGattSession private constructor(
     private val writeGuard = Any()
     private val pendingGuard = Any()
 
+    // 133 = GATT_ERROR: Android returns this transiently during BLE parameter
+    // renegotiation (e.g. right after requestConnectionPriority). Retry a few
+    // times with a short backoff before declaring the session broken.
+    private val GATT_ERROR_TRANSIENT = 133
+    private val MAX_WRITE_RETRIES = 3
+    private val WRITE_RETRY_DELAY_MS = 120L
+
     @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var rxCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile private var txCharacteristic: BluetoothGattCharacteristic? = null
@@ -68,13 +75,9 @@ class AndroidBleGattSession private constructor(
         }
         when (newState) {
             BluetoothProfile.STATE_CONNECTED -> {
-                // Best effort only: a high connection priority substantially
-                // reduces long PM1 response gaps on phones that otherwise
-                // keep the GATT link in a power-saving interval.
-                runCatching {
-                    activeGatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                }
-                perform(activeGatt, setup.onConnected())
+                handler.postDelayed({
+                    perform(activeGatt, setup.onConnected())
+                }, 500)
             }
             BluetoothProfile.STATE_DISCONNECTED -> disconnectFromRemote("BLE controller disconnected")
         }
@@ -163,6 +166,30 @@ class AndroidBleGattSession private constructor(
 
     @Throws(IOException::class)
     private fun writeChunk(bytes: ByteArray, remainingNanos: Long) {
+        var attempt = 0
+        while (true) {
+            val remainingAtAttempt = remainingNanos -
+                attempt * TimeUnit.MILLISECONDS.toNanos(WRITE_RETRY_DELAY_MS)
+            if (remainingAtAttempt <= 0) throw IOException("BLE write timed out")
+            val status = writeChunkOnce(bytes, remainingAtAttempt)
+            if (status == BluetoothGatt.GATT_SUCCESS) return
+            if (status == GATT_ERROR_TRANSIENT && attempt < MAX_WRITE_RETRIES && !closed.get()) {
+                ++attempt
+                try {
+                    Thread.sleep(WRITE_RETRY_DELAY_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("BLE write interrupted")
+                }
+                continue
+            }
+            throw IOException("BLE write failed ($status)")
+        }
+    }
+
+    /** Single write attempt; returns the GATT status code (0 = success). */
+    @Throws(IOException::class)
+    private fun writeChunkOnce(bytes: ByteArray, remainingNanos: Long): Int {
         val activeGatt = gatt ?: throw IOException("BLE GATT is unavailable")
         val characteristic = rxCharacteristic ?: throw IOException("BLE RX characteristic is unavailable")
         val completion = CountDownLatch(1)
@@ -198,9 +225,7 @@ class AndroidBleGattSession private constructor(
                 throw IOException("BLE write timed out")
             }
             if (closed.get()) throw IOException("BLE controller connection is closed")
-            if (pendingWriteStatus != BluetoothGatt.GATT_SUCCESS) {
-                throw IOException("BLE write failed ($pendingWriteStatus)")
-            }
+            return pendingWriteStatus
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw IOException("BLE write interrupted")
@@ -236,7 +261,16 @@ class AndroidBleGattSession private constructor(
                 BleGattSetupAction.Ready -> {
                     if (readyDelivered.compareAndSet(false, true)) {
                         handler.removeCallbacks(setupTimeout)
-                        listener.onReady(this, BlePm1Duplex(this, incoming))
+                        // Request high priority first, then wait for the L2CAP
+                        // Connection Parameter Update to settle before delivering
+                        // the ready event. Writes sent during the update window
+                        // fail with status 133 (GATT_ERROR) on many Android stacks.
+                        runCatching {
+                            activeGatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                        }
+                        handler.postDelayed({
+                            listener.onReady(this, BlePm1Duplex(this, incoming))
+                        }, 800)
                     }
                 }
                 is BleGattSetupAction.Fail -> fail(action.message)

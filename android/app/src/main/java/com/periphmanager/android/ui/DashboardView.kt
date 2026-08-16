@@ -45,6 +45,7 @@ class DashboardView(context: Context) : View(context) {
         data object ToggleMacro : Action
         data class Adjust(val key: String, val amount: Double) : Action
         data class SetParam(val key: String, val title: String, val current: String) : Action
+        data class SetBooleanParam(val key: String, val value: Boolean) : Action
         data class ToggleParam(val key: String) : Action
         data class SelectProfile(val profileId: String) : Action
         data class RenameProfile(val profileId: String, val currentName: String) : Action
@@ -177,6 +178,8 @@ class DashboardView(context: Context) : View(context) {
     fun acceptGamepadMutation(result: Result<Long>) {
         result.onFailure { error ->
             gamepadBinder.rejectPending(error.message ?: "Gamepad mapping change failed")
+        }.onSuccess {
+            onAction?.invoke(Action.Gamepad(GamepadBinderExternalAction.Refresh))
         }
         postInvalidateOnAnimation()
     }
@@ -201,9 +204,10 @@ class DashboardView(context: Context) : View(context) {
         val methodCardHeight = maxOf(190f, 128f + snapshot.methodPacks.size * 94f)
         val firmwareCardHeight = maxOf(300f, 177f + (snapshot.firmware?.profiles?.size ?: 0) * 25f)
         val desiredDp = when (page) {
-            Page.CONTROL -> controlHeight + 45f
+            Page.CONTROL -> controlHeight + 85f
             Page.PRESETS -> 240f + presetCardHeight + methodCardHeight
             Page.PROFILE_FIRMWARE -> 210f + firmwareCardHeight
+            Page.CONSOLE -> 2000f
             else -> 980f
         }
         val desiredHeight = dp(desiredDp).toInt()
@@ -241,7 +245,7 @@ class DashboardView(context: Context) : View(context) {
 
         text(canvas, "PERIPHERAL MANAGER", padding, dp(30f), 20f, TEXT, true)
         text(canvas, "DEVICE CONTROL PANEL · ESP32 IS STATE AUTHORITY", padding, dp(51f), 10f, MUTED, false)
-        statusPill(canvas, width - dp(141f), dp(20f), if (snapshot.connected) "CONNECTED" else "WAITING", snapshot.connected)
+        statusPill(canvas, width - dp(141f), dp(12f), if (snapshot.connected) "CONNECTED" else "WAITING", snapshot.connected)
         drawTabs(canvas, width, dp(67f), padding)
 
         when (page) {
@@ -319,7 +323,7 @@ class DashboardView(context: Context) : View(context) {
     }
 
     private fun baseSettingsCard(canvas: Canvas, x: Float, y: Float, width: Float): Float {
-        val height = dp(170f)
+        val height = dp(182f)
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "BASE SETTINGS", x + dp(14f), y + dp(25f))
         text(canvas, "Global parameters for the active prepared profile", x + dp(14f), y + dp(45f), 10f, MUTED, false)
@@ -396,7 +400,7 @@ class DashboardView(context: Context) : View(context) {
         // Keep this order and wording in sync with the desktop Active Controls
         // panel.  Every value is read from the ESP32 snapshot; the phone only
         // sends an explicit edit when the user taps a control.
-        val height = dp(416f)
+        val height = dp(452f)
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "ACTIVE CONTROLS", x + dp(14f), y + dp(25f))
         text(canvas, "Global behavior and input bindings", x + dp(14f), y + dp(45f), 10f, MUTED, false)
@@ -454,7 +458,7 @@ class DashboardView(context: Context) : View(context) {
         checkbox(canvas, x + dp(14f), y + dp(9f), boolParam(toggleKey), Action.ToggleParam(toggleKey))
         text(canvas, label, x + dp(40f), y + dp(21f), 12f, TEXT, false)
         val value = displayParam(numericKey)
-        button(canvas, RectF(x + width - dp(190f), y + dp(4f), x + width - dp(12f), y + dp(34f)), value, Action.SetParam(numericKey, label, value), false)
+        button(canvas, RectF(x + width - dp(80f), y + dp(4f), x + width - dp(12f), y + dp(34f)), value, Action.SetParam(numericKey, label, value), false)
     }
 
     private fun activeCheckboxRow(canvas: Canvas, x: Float, y: Float, label: String, key: String) {
@@ -828,18 +832,8 @@ class DashboardView(context: Context) : View(context) {
     private fun drawConsole(canvas: Canvas, width: Float, padding: Float) {
         val cardWidth = width - padding * 2f
         val y = dp(150f)
-        card(canvas, padding, y, cardWidth, dp(760f))
-        sectionTitle(canvas, "DEVICE CONSOLE", padding + dp(14f), y + dp(25f))
-        text(canvas, "${consoleEntries.size} session entries", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
-        button(canvas, RectF(padding + cardWidth - dp(105f), y + dp(14f), padding + cardWidth - dp(12f), y + dp(44f)), "CLEAR", Action.ClearConsole)
+        
         val filters = ConsoleViewFilter.values()
-        val gap = dp(3f)
-        val filterWidth = (cardWidth - dp(28f) - gap * (filters.size - 1)) / filters.size
-        filters.forEachIndexed { index, filter ->
-            val left = padding + dp(14f) + index * (filterWidth + gap)
-            button(canvas, RectF(left, y + dp(62f), left + filterWidth, y + dp(90f)), filter.name,
-                Action.ConsoleFilter(filter), consoleFilter == filter)
-        }
         val visible = consoleEntries.filter { entry ->
             when (consoleFilter) {
                 ConsoleViewFilter.ALL -> true
@@ -849,9 +843,50 @@ class DashboardView(context: Context) : View(context) {
                 ConsoleViewFilter.WARN -> entry.kind == SessionConsoleKind.WARN
                 ConsoleViewFilter.ERRORS -> entry.kind == SessionConsoleKind.ERROR
             }
-        }.takeLast(32)
-        visible.forEachIndexed { index, entry ->
-            val rowY = y + dp(118f + index * 18f)
+        }.takeLast(40)
+
+        val textPaint = android.text.TextPaint(paint).apply {
+            typeface = Typeface.DEFAULT
+            textSize = dp(8f)
+            textAlign = Paint.Align.LEFT
+        }
+        val maxTextWidth = (cardWidth - dp(28f)).toInt()
+        val layouts = visible.map { entry ->
+            val seconds = entry.elapsedMillis / 1000
+            val millis = entry.elapsedMillis % 1000
+            val prefix = String.format(Locale.US, "%02d:%02d.%03d %04d", seconds / 60, seconds % 60, millis, entry.sequence)
+            val fullText = "$prefix  ${entry.kind.name}  ${entry.text}"
+            
+            val layout = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                android.text.StaticLayout.Builder.obtain(fullText, 0, fullText.length, textPaint, maxTextWidth)
+                    .setAlignment(android.text.Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(0f, 1f)
+                    .setIncludePad(false)
+                    .build()
+            } else {
+                @Suppress("DEPRECATION")
+                android.text.StaticLayout(fullText, textPaint, maxTextWidth, android.text.Layout.Alignment.ALIGN_NORMAL, 1f, 0f, false)
+            }
+            Pair(entry, layout)
+        }
+        
+        val contentHeight = layouts.sumOf { it.second.height.toInt() + dp(6f).toInt() }
+        val cardHeight = maxOf(dp(760f), dp(138f) + contentHeight.toFloat())
+
+        card(canvas, padding, y, cardWidth, cardHeight)
+        sectionTitle(canvas, "DEVICE CONSOLE", padding + dp(14f), y + dp(25f))
+        text(canvas, "${consoleEntries.size} session entries", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
+        button(canvas, RectF(padding + cardWidth - dp(105f), y + dp(14f), padding + cardWidth - dp(12f), y + dp(44f)), "CLEAR", Action.ClearConsole)
+        val gap = dp(3f)
+        val filterWidth = (cardWidth - dp(28f) - gap * (filters.size - 1)) / filters.size
+        filters.forEachIndexed { index, filter ->
+            val left = padding + dp(14f) + index * (filterWidth + gap)
+            button(canvas, RectF(left, y + dp(62f), left + filterWidth, y + dp(90f)), filter.name,
+                Action.ConsoleFilter(filter), consoleFilter == filter)
+        }
+        
+        var rowY = y + dp(118f)
+        layouts.forEach { (entry, layout) ->
             val color = when (entry.kind) {
                 SessionConsoleKind.ERROR -> ERROR
                 SessionConsoleKind.WARN -> 0xFFF4C460.toInt()
@@ -859,10 +894,12 @@ class DashboardView(context: Context) : View(context) {
                 SessionConsoleKind.RX -> GREEN
                 SessionConsoleKind.INFO -> TEXT
             }
-            val seconds = entry.elapsedMillis / 1000
-            val millis = entry.elapsedMillis % 1000
-            val prefix = String.format(Locale.US, "%02d:%02d.%03d %04d", seconds / 60, seconds % 60, millis, entry.sequence)
-            text(canvas, "$prefix  ${entry.kind.name}  ${entry.text}".take(110), padding + dp(14f), rowY, 8f, color, false)
+            textPaint.color = color
+            canvas.save()
+            canvas.translate(padding + dp(14f), rowY)
+            layout.draw(canvas)
+            canvas.restore()
+            rowY += layout.height + dp(6f)
         }
     }
 
@@ -901,15 +938,49 @@ class DashboardView(context: Context) : View(context) {
             Action.OpenGamepadBinder,
         )
         text(canvas, "Physical controller toggle", padding + dp(14f), y + dp(244f), 11f, TEXT, false)
-        bindingButton(
+        val toggleBounds = RectF(padding + cardWidth - dp(158f), y + dp(224f), padding + cardWidth - dp(14f), y + dp(256f))
+        segmentedToggleRow(
             canvas,
-            padding + cardWidth - dp(158f),
-            y + dp(224f),
-            dp(144f),
-            "gamepad_usb_toggle_bind",
-            "Physical controller toggle",
+            toggleBounds,
+            "joystick_enabled",
+            "ENABLE",
+            "DISABLE"
         )
         text(canvas, "Briefly reconnects USB HID while Windows removes/restores XInput", padding + dp(14f), y + dp(274f), 9f, MUTED, false)
+    }
+
+    private fun segmentedToggleRow(canvas: Canvas, bounds: RectF, key: String, trueLabel: String, falseLabel: String) {
+        val enabled = boolParam(key)
+        val leftBounds = RectF(bounds.left, bounds.top, bounds.centerX(), bounds.bottom)
+        val rightBounds = RectF(bounds.centerX(), bounds.top, bounds.right, bounds.bottom)
+        
+        // Background
+        paint.color = SURFACE_RAISED
+        paint.style = Paint.Style.FILL
+        canvas.drawRoundRect(bounds, dp(6f), dp(6f), paint)
+        
+        // Active highlight
+        paint.color = SELECTED
+        if (enabled) {
+            canvas.drawRoundRect(RectF(leftBounds.left, leftBounds.top, leftBounds.right, leftBounds.bottom), dp(6f), dp(6f), paint)
+        } else {
+            canvas.drawRoundRect(RectF(rightBounds.left, rightBounds.top, rightBounds.right, rightBounds.bottom), dp(6f), dp(6f), paint)
+        }
+        
+        // Border
+        paint.color = BORDER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(1f)
+        canvas.drawRoundRect(bounds, dp(6f), dp(6f), paint)
+        canvas.drawLine(bounds.centerX(), bounds.top, bounds.centerX(), bounds.bottom, paint)
+        
+        // Text
+        paint.style = Paint.Style.FILL
+        text(canvas, trueLabel, leftBounds.centerX(), leftBounds.centerY() + dp(4f), 11f, if (enabled) TEXT else MUTED, true, Paint.Align.CENTER)
+        text(canvas, falseLabel, rightBounds.centerX(), rightBounds.centerY() + dp(4f), 11f, if (!enabled) TEXT else MUTED, true, Paint.Align.CENTER)
+        
+        hitTargets += leftBounds to Action.SetBooleanParam(key, true)
+        hitTargets += rightBounds to Action.SetBooleanParam(key, false)
     }
 
     private fun drawPresets(canvas: Canvas, width: Float, padding: Float) {

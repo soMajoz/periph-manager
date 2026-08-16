@@ -1180,6 +1180,31 @@ impl PeriphDashboard {
                         .size(11.0)
                         .color(TEXT),
                 );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Virtual controller USB")
+                            .size(12.5)
+                            .color(TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let enabled = this.saved_control.control.joystick_enabled;
+                        if ui
+                            .selectable_label(!enabled, RichText::new("DISABLE").size(11.0))
+                            .clicked()
+                            && enabled
+                        {
+                            this.set_joystick_enabled(false);
+                        }
+                        if ui
+                            .selectable_label(enabled, RichText::new("ENABLE").size(11.0))
+                            .clicked()
+                            && !enabled
+                        {
+                            this.set_joystick_enabled(true);
+                        }
+                    });
+                });
                 if ui.button("OPEN GAMEPAD BINDINGS").clicked() {
                     let snapshot = this.bus.lock().confirmed_gamepad_mapping().cloned();
                     this.gamepad_binder.open(snapshot);
@@ -3058,6 +3083,24 @@ impl PeriphDashboard {
                 self.connected,
             );
         }
+    }
+
+    fn set_joystick_enabled(&mut self, enabled: bool) {
+        if self.saved_control.control.joystick_enabled == enabled {
+            return;
+        }
+        self.saved_control.control.joystick_enabled = enabled;
+        self.device_sync.queue_hot_parameter_for_key(
+            ProtocolContext::Primary,
+            "joystick_enabled",
+            if enabled { "1" } else { "0" },
+            self.connected,
+        );
+        self.profile_status = if enabled {
+            "Virtual Xbox 360 controller enable requested".to_string()
+        } else {
+            "Virtual Xbox 360 controller disable requested".to_string()
+        };
     }
 
     fn request_apex_parameter(&mut self, field_id: u16, value: impl Into<String>) {
@@ -5012,6 +5055,10 @@ impl PeriphDashboard {
                 changed = true;
                 Some(())
             }
+            "joystick_enabled" => flag(value).map(|v| {
+                self.saved_control.control.joystick_enabled = v;
+                changed = true;
+            }),
             "humanizer_enabled" => flag(value).map(|v| {
                 self.saved_control.control.humanizer_enabled = v;
                 changed = true;

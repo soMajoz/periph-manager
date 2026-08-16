@@ -409,6 +409,23 @@ else()
 endif()
 add_test(NAME gamepad_runtime COMMAND test_gamepad_runtime)
 
+add_executable(test_gamepad_presence_toggle
+    ../esp32s3_controller/main/gamepad_runtime.cpp
+    tests/test_gamepad_presence_toggle.cpp
+)
+target_include_directories(test_gamepad_presence_toggle PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp32s3_controller/main
+)
+target_compile_features(test_gamepad_presence_toggle PRIVATE cxx_std_11)
+target_link_libraries(test_gamepad_presence_toggle PRIVATE test_gamepad_runtime_common)
+if(MSVC)
+    target_compile_options(test_gamepad_presence_toggle PRIVATE /W4 /WX)
+else()
+    target_compile_options(test_gamepad_presence_toggle PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME gamepad_presence_toggle COMMAND test_gamepad_presence_toggle)
+
 add_executable(test_gamepad_store
     pm_gamepad_state.c
     pm_gamepad_mapping.c

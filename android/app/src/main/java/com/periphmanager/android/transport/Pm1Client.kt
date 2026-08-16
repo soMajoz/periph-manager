@@ -131,7 +131,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
     @Throws(IOException::class)
     fun beginBindCapture(token: Long) {
         require(token in 1..0xffff_ffffL) { "Binding capture token must be nonzero UInt32" }
-        val response = requestExpected("$OP_BIND_CAPTURE_START $token", resendOnIdle = false) { line ->
+        val response = requestExpected("$OP_BIND_CAPTURE_START $token", resendOnIdle = true) { line ->
             line == "PM1 $OP_BIND_CAPTURE_START $token" || line.startsWith("PM1 ERROR")
         }
         if (response != "PM1 $OP_BIND_CAPTURE_START $token") {
@@ -186,7 +186,7 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
     fun beginGamepadCapture(token: Long, target: GamepadTargetId) {
         require(token in 1..0xffff_ffffL) { "Gamepad capture token must be nonzero UInt32" }
         val command = "$OP_BIND_CAPTURE_START $token ${target.value}"
-        val response = requestExpected(command, resendOnIdle = false) { line ->
+        val response = requestExpected(command, resendOnIdle = true) { line ->
             line == "PM1 $command" || line.startsWith("PM1 ERROR")
         }
         if (response != "PM1 $command") {
@@ -695,8 +695,8 @@ class Pm1Client(private val port: Pm1Duplex) : Closeable {
         private const val MAX_COMMAND_RESYNC_LINES = 64
         private const val MAX_STREAM_RESYNC_LINES = MAX_TRANSFER_BYTES / CHUNK_RAW_BYTES + MAX_PARAM_LINES + 128
         private const val MAX_STREAM_IDLE_TIMEOUTS = 6
-        private const val USB_BACKGROUND_IDLE_TIMEOUTS = 2
-        private const val BLE_BACKGROUND_IDLE_TIMEOUTS = 3
+        private const val USB_BACKGROUND_IDLE_TIMEOUTS = 8
+        private const val BLE_BACKGROUND_IDLE_TIMEOUTS = 16
         private const val BLE_TRANSFER_IDLE_TIMEOUTS = 2
         private const val MAX_INTERLEAVED_LOG_LINES = 32
         private const val READ_TIMEOUT_MESSAGE = "ESP32 did not answer in time"

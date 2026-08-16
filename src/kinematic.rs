@@ -3,6 +3,10 @@ pub const RANDOM_RADIUS_PER_STRENGTH_UNITS: f32 = 0.75;
 pub const WIND_MOUSE_BASE_UNITS: f32 = 0.35;
 pub const WIND_MOUSE_PER_STRENGTH_UNITS: f32 = 0.35;
 pub const WIND_MOUSE_ARC_GAIN: f32 = 2.0;
+pub const WIND_MOUSE_ARC_FORCE_BASE_UNITS: f32 = 0.45;
+pub const WIND_MOUSE_ARC_FORCE_PER_STRENGTH_UNITS: f32 = 0.25;
+const WIND_MOUSE_TURN_GAIN: f32 = 0.65;
+const WIND_MOUSE_TURN_NORMALIZER: f32 = 3.5;
 const SEMI_AUTO_ENDPOINT_SCALE: f32 = 0.40;
 const SEMI_AUTO_ENDPOINT_X_SCALE: f32 = 0.25;
 const SEMI_AUTO_WIND_SCALE: f32 = 0.90;
@@ -14,6 +18,8 @@ pub struct SprayRandomizationPoint {
     pub endpoint_y: f32,
     pub wind_x: f32,
     pub wind_y: f32,
+    pub arc_x: f32,
+    pub arc_y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +137,21 @@ pub fn precompute_spray_randomization_for_profile(
         } else {
             1.0
         };
+        let scaled_wind_x = wind_x * wind_scale * wind_x_scale;
+        let scaled_wind_y = wind_y * wind_scale;
+        let minimum_arc_force = WIND_MOUSE_ARC_FORCE_BASE_UNITS
+            + WIND_MOUSE_ARC_FORCE_PER_STRENGTH_UNITS * bounded_strength;
+        let arc_length = scaled_wind_x.hypot(scaled_wind_y);
+        let (arc_x, arc_y) = if arc_length > 0.000_001 {
+            let scale = (minimum_arc_force / arc_length).max(1.0);
+            (scaled_wind_x * scale, scaled_wind_y * scale)
+        } else {
+            let unit_length = unit.0.hypot(unit.1).max(0.000_001);
+            (
+                unit.0 * minimum_arc_force / unit_length,
+                unit.1 * minimum_arc_force / unit_length,
+            )
+        };
         points.push(SprayRandomizationPoint {
             // Keep the initial click anchored. Correlated accumulation starts
             // immediately afterwards and remains inside the growing radius.
@@ -144,8 +165,10 @@ pub fn precompute_spray_randomization_for_profile(
             } else {
                 offset_y * endpoint_scale
             },
-            wind_x: wind_x * wind_scale * wind_x_scale,
-            wind_y: wind_y * wind_scale,
+            wind_x: scaled_wind_x,
+            wind_y: scaled_wind_y,
+            arc_x,
+            arc_y,
         });
     }
     points
@@ -202,8 +225,8 @@ pub fn kinematic_position_with_mode(
         target_y,
         target_x + wind.wind_x,
         target_y + wind.wind_y,
-        wind.wind_x,
-        wind.wind_y,
+        wind.arc_x,
+        wind.arc_y,
         progress,
         mode,
     )
@@ -222,8 +245,8 @@ pub fn wind_mouse_segment_position(
     start_velocity_y: f32,
     end_velocity_x: f32,
     end_velocity_y: f32,
-    wind_x: f32,
-    wind_y: f32,
+    arc_force_x: f32,
+    arc_force_y: f32,
     progress: f32,
     mode: TremorMode,
 ) -> (f32, f32) {
@@ -257,9 +280,14 @@ pub fn wind_mouse_segment_position(
     // force survive integer HID quantization. It returns exactly to the shot
     // endpoint and cannot introduce a centre drift or a boundary jerk.
     let returning_arc = 16.0 * u2 * (1.0 - u) * (1.0 - u);
+    let turning_arc = WIND_MOUSE_TURN_NORMALIZER * returning_arc * (2.0 * u - 1.0);
     (
-        base_x + wind_x * WIND_MOUSE_ARC_GAIN * returning_arc,
-        base_y + wind_y * WIND_MOUSE_ARC_GAIN * returning_arc,
+        base_x
+            + (arc_force_x * returning_arc - arc_force_y * WIND_MOUSE_TURN_GAIN * turning_arc)
+                * WIND_MOUSE_ARC_GAIN,
+        base_y
+            + (arc_force_y * returning_arc + arc_force_x * WIND_MOUSE_TURN_GAIN * turning_arc)
+                * WIND_MOUSE_ARC_GAIN,
     )
 }
 
@@ -433,9 +461,44 @@ mod tests {
             .iter()
             .all(|point| point.endpoint_y.abs() <= 0.900_001));
         assert!(points.iter().any(|point| {
-            (point.wind_x * WIND_MOUSE_ARC_GAIN).abs().round() >= 1.0
-                || (point.wind_y * WIND_MOUSE_ARC_GAIN).abs().round() >= 1.0
+            (point.arc_x * WIND_MOUSE_ARC_GAIN).abs().round() >= 1.0
+                || (point.arc_y * WIND_MOUSE_ARC_GAIN).abs().round() >= 1.0
         }));
+    }
+
+    #[test]
+    fn perpendicular_returning_arc_survives_hid_rounding_without_endpoint_drift() {
+        let positions = (0..=150)
+            .map(|tick| {
+                wind_mouse_segment_position(
+                    0.0,
+                    0.0,
+                    0.0,
+                    20.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    20.0,
+                    0.0,
+                    0.7,
+                    tick as f32 / 150.0,
+                    TremorMode::RustAdvanced,
+                )
+            })
+            .collect::<Vec<_>>();
+        let minimum_x = positions
+            .iter()
+            .map(|point| point.0.round() as i32)
+            .min()
+            .unwrap();
+        let maximum_x = positions
+            .iter()
+            .map(|point| point.0.round() as i32)
+            .max()
+            .unwrap();
+        assert!(minimum_x <= -1 && maximum_x >= 1);
+        assert_eq!(positions.first().copied(), Some((0.0, 0.0)));
+        assert_eq!(positions.last().copied(), Some((0.0, 20.0)));
     }
 
     #[test]

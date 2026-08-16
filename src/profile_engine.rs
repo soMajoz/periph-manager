@@ -7,6 +7,10 @@ use crate::kinematic::{
 use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
 
+const RUST_MOUSE_INPUT_SCALE: f32 = 3.0;
+const CROUCH_RECOIL_SCALE: f32 = 0.5;
+const MAGNIFIED_SCOPE_RECOIL_SCALE: f32 = 1.5;
+
 // The renderer treats the complete spray as one continuous trajectory: adjacent
 // shot segments share the same WindMouse-adjusted boundary velocity instead of
 // resetting the motion at every recoil-table point.
@@ -173,16 +177,12 @@ impl ProfileEngine {
         let divisor = (-0.03
             * options.sensitivity.max(0.01)
             * options.ads_sensitivity.max(0.01)
-            * 3.6
+            * RUST_MOUSE_INPUT_SCALE
             * options.fov.max(1.0)
             / 100.0)
             .min(-0.01);
         let sight_multiplier = sight_multiplier(&availability, &profile.id, &options.sight);
         let mut recoil_multiplier = if options.muzzle_brake { 0.5 } else { 1.0 };
-        let smg = matches!(profile.id.as_str(), "THOMPSON" | "Custom SMG");
-        if options.silencer && availability.silencer && smg {
-            recoil_multiplier *= 0.9;
-        }
         if options.burst {
             recoil_multiplier *= 0.65;
         }
@@ -202,12 +202,13 @@ impl ProfileEngine {
         let segment_ms = (profile.shot_period_ms * fire_rate_multiplier)
             .round()
             .max(1.0) as u64;
-        let standing_multiplier = if options.crouch {
-            1.0
-        } else if smg {
-            2.0
+        // RecoilPatterns.json stores the actual standing recoil angles. The
+        // legacy Lua vectors were crouched values and needed a ~1.98 factor;
+        // retaining that factor after importing JSON doubled the correction.
+        let stance_multiplier = if options.crouch {
+            CROUCH_RECOIL_SCALE
         } else {
-            1.98
+            1.0
         };
         let mut residual_x = 0.0;
         let mut residual_y = 0.0;
@@ -236,19 +237,19 @@ impl ProfileEngine {
         };
         for bullet in 0..bullets {
             let point = profile.points[bullet];
-            let delta_x = point.x * standing_multiplier * sight_multiplier * recoil_multiplier
+            let delta_x = point.x * stance_multiplier * sight_multiplier * recoil_multiplier
                 / divisor
                 + residual_x;
-            let delta_y = point.y * standing_multiplier * sight_multiplier * recoil_multiplier
+            let delta_y = point.y * stance_multiplier * sight_multiplier * recoil_multiplier
                 / divisor
                 + residual_y;
             let delta_x = delta_x.round() as i32;
             let delta_y = delta_y.round() as i32;
-            residual_x = (point.x * standing_multiplier * sight_multiplier * recoil_multiplier
+            residual_x = (point.x * stance_multiplier * sight_multiplier * recoil_multiplier
                 / divisor
                 + residual_x)
                 - delta_x as f32;
-            residual_y = (point.y * standing_multiplier * sight_multiplier * recoil_multiplier
+            residual_y = (point.y * stance_multiplier * sight_multiplier * recoil_multiplier
                 / divisor
                 + residual_y)
                 - delta_y as f32;
@@ -281,8 +282,8 @@ impl ProfileEngine {
                     start_velocity_y,
                     end_velocity_x,
                     end_velocity_y,
-                    spray_point.wind_x,
-                    spray_point.wind_y,
+                    spray_point.arc_x,
+                    spray_point.arc_y,
                     progress,
                     tremor_mode,
                 );
@@ -445,12 +446,12 @@ fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: 
     match sight {
         "Holosight" => 1.2,
         "Simple Sight" | "Handmade" => 0.8,
-        "Small Scope" => 3.8,
+        "Small Scope" => 3.8 * MAGNIFIED_SCOPE_RECOIL_SCALE,
         "X8 Scope" => {
             if matches!(profile_id, "LR300" | "MP5A4" | "M249") {
-                6.9
+                6.9 * MAGNIFIED_SCOPE_RECOIL_SCALE
             } else {
-                7.35
+                7.35 * MAGNIFIED_SCOPE_RECOIL_SCALE
             }
         }
         "X16 Scope" => {
@@ -467,7 +468,7 @@ fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: 
 
 #[cfg(test)]
 mod tests {
-    use super::{HumanizeMode, ProfileEngine, ProfileOptions};
+    use super::{sight_multiplier, HumanizeMode, ProfileEngine, ProfileOptions};
     use crate::kinematic::endpoint_randomization_radius;
 
     fn engine() -> ProfileEngine {
@@ -498,6 +499,63 @@ mod tests {
         let hmlmg = engine.module_availability("HMLMG").expect("HMLMG fixture");
         assert!(hmlmg.gas);
         assert!(!hmlmg.burst && !hmlmg.extended_mags);
+    }
+
+    #[test]
+    fn json_recoil_angles_use_rust_mouse_input_scaling_once() {
+        let engine = engine();
+        let standing_options = ProfileOptions {
+            sensitivity: 1.0,
+            ads_sensitivity: 1.0,
+            fov: 100.0,
+            crouch: false,
+            ..ProfileOptions::default()
+        };
+        let standing = engine
+            .calculate_preview("AK47", &standing_options, 1)
+            .expect("AK47 standing preview");
+        assert_eq!(standing.vanilla.shots[0].x, 0.0);
+        assert_eq!(standing.vanilla.shots[0].y, 33.0);
+
+        let crouched = engine
+            .calculate_preview(
+                "AK47",
+                &ProfileOptions {
+                    crouch: true,
+                    ..standing_options.clone()
+                },
+                1,
+            )
+            .expect("AK47 crouched preview");
+        assert_eq!(crouched.vanilla.shots[0].y, 17.0);
+
+        let lower_sensitivity = engine
+            .calculate_preview(
+                "AK47",
+                &ProfileOptions {
+                    sensitivity: 0.5,
+                    ..standing_options
+                },
+                1,
+            )
+            .expect("AK47 lower-sensitivity preview");
+        assert_eq!(lower_sensitivity.vanilla.shots[0].y, 67.0);
+    }
+
+    #[test]
+    fn magnified_scopes_include_canonical_recoil_modifiers() {
+        let engine = engine();
+        let mut availability = engine
+            .module_availability("AK47")
+            .expect("AK47 module availability");
+        if !availability.sights.contains(&"Small Scope") {
+            availability.sights.push("Small Scope");
+        }
+        assert_eq!(sight_multiplier(&availability, "AK47", "Small Scope"), 5.7);
+        assert_eq!(
+            sight_multiplier(&availability, "AK47", "X8 Scope"),
+            11.025
+        );
     }
 
     #[test]
@@ -570,6 +628,28 @@ mod tests {
             .iter()
             .zip(&baseline)
             .any(|(kinematic, linear)| kinematic.dx != linear.dx || kinematic.dy != linear.dy));
+    }
+
+    #[test]
+    fn semi_auto_wind_survives_hid_quantization_and_returns_to_the_table_axis() {
+        let engine = engine();
+        let pattern = engine
+            .calculate_pattern(
+                "SKS",
+                &ProfileOptions {
+                    smooth_step_ms: 1,
+                    humanize: HumanizeMode::Advanced,
+                    humanize_strength: 1.0,
+                    ..ProfileOptions::default()
+                },
+            )
+            .expect("SKS pattern");
+        let lateral_steps = pattern.iter().filter(|step| step.dx != 0).count();
+        assert!(
+            lateral_steps >= 40,
+            "only {lateral_steps} lateral HID reports survived"
+        );
+        assert_eq!(pattern.iter().map(|step| step.dx).sum::<i32>(), 0);
     }
 
     #[test]

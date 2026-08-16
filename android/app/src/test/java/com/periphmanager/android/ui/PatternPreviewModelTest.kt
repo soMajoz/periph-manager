@@ -58,8 +58,44 @@ class PatternPreviewModelTest {
     }
 
     @Test
+    fun jsonRecoilAnglesUseRustMouseInputScalingOnce() {
+        val canonical = profile.copy(
+            shots = 1,
+            patternPoints = 1,
+            points = listOf(FirmwareVectorPoint(0f, -3f)),
+        )
+        val standing = PatternPreviewBuilder.build(
+            canonical,
+            params + mapOf(
+                "sensitivity" to "1",
+                "ads_sensitivity" to "1",
+                "fov" to "100",
+                "crouch_enabled" to "0",
+            ),
+            1u,
+        )!!
+        assertEquals(33f, standing.vanilla.shots.single().y)
+
+        val crouched = PatternPreviewBuilder.build(
+            canonical,
+            params + mapOf(
+                "sensitivity" to "1",
+                "ads_sensitivity" to "1",
+                "fov" to "100",
+                "crouch_enabled" to "1",
+            ),
+            1u,
+        )!!
+        assertEquals(17f, crouched.vanilla.shots.single().y)
+    }
+
+    @Test
     fun semiAutoKeepsShotEndpointsLaterallyStableButHasReturningMicroMotion() {
-        val semiAuto = profile.copy(semiAuto = true)
+        val semiAuto = profile.copy(
+            id = "SKS",
+            semiAuto = true,
+            points = profile.points.map { point -> point.copy(x = 0f) },
+        )
         val preview = PatternPreviewBuilder.build(
             semiAuto,
             params + ("humanizer_strength" to "2.00"),
@@ -71,6 +107,8 @@ class PatternPreviewModelTest {
         assertTrue(preview.vanilla.samples.zip(preview.randomized.samples).any { (vanilla, randomized) ->
             vanilla.x != randomized.x || vanilla.y != randomized.y
         })
+        assertTrue(preview.randomized.samples.minOf { it.x } <= -1f)
+        assertTrue(preview.randomized.samples.maxOf { it.x } >= 1f)
     }
 
     @Test

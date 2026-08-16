@@ -1544,6 +1544,7 @@ pub fn hot_parameters_for_control_state(state: &SavedControlState) -> Vec<(Strin
         ("toggle_bind".to_string(), state.control.macro_toggle_bind.clone()),
         ("ads_only".to_string(), flag(state.control.ads_only_enabled)),
         ("ads_bind".to_string(), state.control.ads_bind.clone()),
+        ("joystick_enabled".to_string(), flag(state.control.joystick_enabled)),
     ];
     if let Some(active) = state.selected_weapon.as_deref().filter(|value| !value.is_empty()) {
         params.push(("active_weapon".to_string(), active.to_string()));

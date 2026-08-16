@@ -26,6 +26,8 @@ private data class SprayPoint(
     val endpointY: Float = 0f,
     val windX: Float = 0f,
     val windY: Float = 0f,
+    val arcX: Float = 0f,
+    val arcY: Float = 0f,
 )
 
 object PatternPreviewBuilder {
@@ -34,6 +36,10 @@ object PatternPreviewBuilder {
     private const val WIND_BASE = 0.35f
     private const val WIND_PER_STRENGTH = 0.35f
     private const val WIND_ARC_GAIN = 2f
+    private const val WIND_ARC_FORCE_BASE = 0.45f
+    private const val WIND_ARC_FORCE_PER_STRENGTH = 0.25f
+    private const val WIND_TURN_GAIN = 0.65f
+    private const val WIND_TURN_NORMALIZER = 3.5f
     private const val SEMI_AUTO_ENDPOINT_SCALE = 0.40f
     private const val SEMI_AUTO_ENDPOINT_X_SCALE = 0.25f
     private const val SEMI_AUTO_WIND_SCALE = 0.90f
@@ -78,15 +84,14 @@ object PatternPreviewBuilder {
         val sensitivity = max(0.01f, params["sensitivity"]?.toFloatOrNull() ?: 0.7f)
         val adsSensitivity = max(0.01f, params["ads_sensitivity"]?.toFloatOrNull() ?: 0.7f)
         val fov = max(1f, params["fov"]?.toFloatOrNull() ?: 90f)
-        val divisor = -0.03f * sensitivity * adsSensitivity * 3.6f * fov / 100f
+        val divisor = -0.03f * sensitivity * adsSensitivity * 3.0f * fov / 100f
         val sight = params["${keyBase}_sight"] ?: "None"
         val muzzle = params["${keyBase}_muzzle"] ?: "None"
         var recoilMultiplier = if (muzzle.equals("Muzzle Brake", true)) 0.5f else 1f
         if (params["${keyBase}_burst"].asBool()) recoilMultiplier *= 0.65f
         if (params["${keyBase}_gas"].asBool()) recoilMultiplier *= 1.10f
-        if (muzzle.equals("Silencer", true) && isSmg(profile.id)) recoilMultiplier *= 0.9f
         val crouch = params["crouch_enabled"].asBool(default = true)
-        val stanceMultiplier = if (crouch) 1f else if (isSmg(profile.id)) 2f else 1.98f
+        val stanceMultiplier = if (crouch) 0.5f else 1f
         val coefficient = stanceMultiplier * sightMultiplier(profile.id, sight) * recoilMultiplier / divisor
 
         var residualX = 0f
@@ -132,7 +137,7 @@ object PatternPreviewBuilder {
                         startX, startY, targetX, targetY,
                         previousDeltaX, previousDeltaY,
                         endVelocityX, endVelocityY,
-                        point.windX, point.windY,
+                        point.arcX, point.arcY,
                         progress,
                     )
                 }
@@ -158,8 +163,8 @@ object PatternPreviewBuilder {
         startVelocityY: Float,
         endVelocityX: Float,
         endVelocityY: Float,
-        windX: Float,
-        windY: Float,
+        arcForceX: Float,
+        arcForceY: Float,
         progress: Float,
     ): Pair<Float, Float> {
         val u = progress.coerceIn(0f, 1f)
@@ -172,11 +177,12 @@ object PatternPreviewBuilder {
         val h01 = -2f * u3 + 3f * u2
         val h11 = u3 - u2
         val returningArc = 16f * u2 * (1f - u) * (1f - u)
+        val turningArc = WIND_TURN_NORMALIZER * returningArc * (2f * u - 1f)
         return Pair(
             h00 * startX + h10 * startVelocityX + h01 * endX + h11 * endVelocityX +
-                windX * WIND_ARC_GAIN * returningArc,
+                (arcForceX * returningArc - arcForceY * WIND_TURN_GAIN * turningArc) * WIND_ARC_GAIN,
             h00 * startY + h10 * startVelocityY + h01 * endY + h11 * endVelocityY +
-                windY * WIND_ARC_GAIN * returningArc,
+                (arcForceY * returningArc + arcForceX * WIND_TURN_GAIN * turningArc) * WIND_ARC_GAIN,
         )
     }
 
@@ -222,11 +228,19 @@ object PatternPreviewBuilder {
             val endpointXScale = if (semiAuto) SEMI_AUTO_ENDPOINT_X_SCALE else 1f
             val windScale = if (semiAuto) SEMI_AUTO_WIND_SCALE else 1f
             val windXScale = if (semiAuto) SEMI_AUTO_WIND_X_SCALE else 1f
+            val scaledWindX = windX * windScale * windXScale
+            val scaledWindY = windY * windScale
+            val minimumArcForce = WIND_ARC_FORCE_BASE + WIND_ARC_FORCE_PER_STRENGTH * strength
+            val arcLength = hypot(scaledWindX, scaledWindY)
+            val arcScale = if (arcLength > 0.000001f) max(1f, minimumArcForce / arcLength) else 0f
+            val unitLength = hypot(unitX, unitY).coerceAtLeast(0.000001f)
             SprayPoint(
                 endpointX = if (shot == 0) 0f else offsetX * endpointScale * endpointXScale,
                 endpointY = if (shot == 0) 0f else offsetY * endpointScale,
-                windX = windX * windScale * windXScale,
-                windY = windY * windScale,
+                windX = scaledWindX,
+                windY = scaledWindY,
+                arcX = if (arcScale > 0f) scaledWindX * arcScale else unitX * minimumArcForce / unitLength,
+                arcY = if (arcScale > 0f) scaledWindY * arcScale else unitY * minimumArcForce / unitLength,
             )
         }
     }
@@ -252,17 +266,14 @@ object PatternPreviewBuilder {
     private fun sightMultiplier(profileId: String, sight: String): Float = when (sight.lowercase()) {
         "holosight" -> 1.2f
         "simple sight", "handmade" -> 0.8f
-        "small scope" -> 3.8f
-        "x8 scope" -> if (usesShortScope(profileId)) 6.9f else 7.35f
+        "small scope" -> 3.8f * 1.5f
+        "x8 scope" -> (if (usesShortScope(profileId)) 6.9f else 7.35f) * 1.5f
         "x16 scope" -> if (usesShortScope(profileId)) 13.5f else 14.7f
         else -> 1f
     }
 
     private fun usesShortScope(profileId: String): Boolean =
         profileId.equals("LR300", true) || profileId.equals("MP5A4", true) || profileId.equals("M249", true)
-
-    private fun isSmg(profileId: String): Boolean =
-        profileId.equals("THOMPSON", true) || profileId.equals("Custom SMG", true)
 
     private fun roundAwayFromZero(value: Float): Float {
         val rounded = if (value >= 0f) kotlin.math.floor(value + 0.5f) else kotlin.math.ceil(value - 0.5f)

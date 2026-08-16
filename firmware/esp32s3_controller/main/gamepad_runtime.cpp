@@ -195,7 +195,7 @@ bool publish_effective(gamepad_runtime_t *runtime)
           (previous.right_y < 0) != (runtime->effective.right_y < 0)));
     if (released && !runtime->release_pending &&
         runtime->transition == GAMEPAD_RUNTIME_TRANSITION_NONE) {
-        runtime->release_state = runtime->effective;
+        runtime->release_state = previous;
         runtime->release_pending = true;
     }
     return pm_gamepad_mailbox_publish(&runtime->mailbox,

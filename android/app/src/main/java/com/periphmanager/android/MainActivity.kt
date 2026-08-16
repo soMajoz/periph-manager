@@ -40,6 +40,10 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.navigationBarColor = 0xFF070B13.toInt()
+        window.statusBarColor = 0xFF070B13.toInt()
+        window.decorView.setBackgroundColor(0xFF070B13.toInt())
+        
         connectionStore = BleConnectionStore(this)
         dashboard = DashboardView(this)
         dashboard.setConnectionMode(connectionStore.mode())
@@ -47,6 +51,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             clipToPadding = false
+            setBackgroundColor(0xFF070B13.toInt())
             setPadding(0, 0, 0, dp(48f).toInt())
             addView(dashboard, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
@@ -59,6 +64,13 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         }
         usbTransport = UsbCh343Transport(this, this)
         bleTransport = BlePm1Transport(this, connectionStore, this)
+        
+        val intent = android.content.Intent(this, TransportService::class.java)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
     }
 
     override fun onStart() {
@@ -76,7 +88,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
     }
 
     override fun onStop() {
-        if (connectionStore.mode() == BleConnectionMode.BLE) bleTransport.stop()
         super.onStop()
     }
 
@@ -113,6 +124,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         runOnUiThread { toast(message, true) }
 
     private fun handleAction(action: DashboardView.Action) {
+
         when (action) {
             DashboardView.Action.Refresh -> repository.refresh()
             DashboardView.Action.ToggleMacro -> repository.toggleMacro()
@@ -122,6 +134,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             } else editValue(action.title, action.current) { value ->
                 sendParameter(action.key, value)
             }
+            is DashboardView.Action.SetBooleanParam -> sendParameter(action.key, if (action.value) "1" else "0")
             is DashboardView.Action.ToggleParam -> repository.toggleParameter(action.key)
             is DashboardView.Action.SelectProfile -> repository.selectProfile(action.profileId)
             is DashboardView.Action.RenameProfile -> promptProfileRename(action.profileId, action.currentName)

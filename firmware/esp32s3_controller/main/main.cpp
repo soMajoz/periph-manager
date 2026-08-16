@@ -76,7 +76,7 @@ static constexpr uint8_t KEYBOARD_PACKET_PAYLOAD_LENGTH = 8;
 static constexpr uint8_t MOUSE_FLAG_REPORT_PROTOCOL = 1u << 1;
 static constexpr size_t MOUSE_EVENT_QUEUE_LENGTH = 64;
 static constexpr size_t KEYBOARD_EVENT_QUEUE_LENGTH = 64;
-static constexpr UBaseType_t RELEASE_BACKLOG_LIMIT = 8;
+static constexpr UBaseType_t RELEASE_BACKLOG_LIMIT = 32;
 static constexpr uint32_t MOUSE_HEARTBEAT_MS = 2000;
 static constexpr uint32_t HID_CLOSE_RETRY_MS = 250;
 static constexpr uint32_t HID_TRANSFER_RECOVERY_RETRY_MS = 250;
@@ -269,6 +269,23 @@ static std::atomic<uint32_t> bloody_boot_transfer_error_count{0};
 static std::atomic<uint32_t> bloody_nkro_transfer_error_count{0};
 static std::atomic<uint32_t> mouse_queue_drop_count{0};
 static std::atomic<uint32_t> keyboard_queue_drop_count{0};
+// Counts drops caused specifically by the supersede-backlog purge path
+// (release event arrives while queue >= RELEASE_BACKLOG_LIMIT). Kept
+// separate from keyboard_queue_drop_count so we can distinguish the two
+// drop mechanisms without changing any existing semantics.
+static std::atomic<uint32_t> keyboard_supersede_drop_count{0};
+// Counts keyboard events processed after sitting in the queue > 5 ms,
+// which indicates the drain task was delayed (e.g. by apex_runtime load).
+static std::atomic<uint32_t> keyboard_stale_event_count{0};
+// Debug: counts every raw USB HID packet that contains keycode 0x08 (physical
+// E key = Russian 'у') BEFORE normalize_keyboard_input, i.e. straight from the
+// keyboard hardware. Compare with kbd_norm_e_press_count to locate the loss.
+static std::atomic<uint32_t> kbd_raw_e_press_count{0};
+// Debug: counts every time keycode 0x08 is present in the NORMALIZED report
+// (after hid_keyboard_normalize_boot / pm_hid_keyboard_normalize_nkro).
+// If this is lower than kbd_raw_e_press_count, normalize drops it.
+// If equal to raw but the key still misses, loss is downstream.
+static std::atomic<uint32_t> kbd_norm_e_press_count{0};
 static std::atomic<uint32_t> mouse_queue_high_water{0};
 static std::atomic<uint32_t> keyboard_queue_high_water{0};
 static std::atomic<uint32_t> unsupported_report_count{0};
@@ -1105,6 +1122,14 @@ static bool apply_gamepad_usb_toggle_bind(const char *bind, void *)
     return true;
 }
 
+static void apply_joystick_enabled(bool enabled)
+{
+    portENTER_CRITICAL(&gamepad_runtime_mux);
+    const bool pending = gamepad_runtime_set_xinput_enabled(&gamepad_runtime, enabled);
+    portEXIT_CRITICAL(&gamepad_runtime_mux);
+    if (pending) notify_gamepad_tx();
+}
+
 static void gamepad_tx_task(void *)
 {
     while (true) {
@@ -1166,6 +1191,9 @@ static bool enqueue_keyboard_event(const KeyboardEvent &event, bool supersede_ba
     const UBaseType_t pending = uxQueueMessagesWaiting(keyboard_events);
     if (supersede_backlog && pending >= RELEASE_BACKLOG_LIMIT) {
         saturating_add(keyboard_queue_drop_count, static_cast<uint32_t>(pending));
+        saturating_add(keyboard_supersede_drop_count, static_cast<uint32_t>(pending));
+        ESP_LOGW("kbd_dbg", "supersede purge: dropped %u queued events",
+                 static_cast<unsigned>(pending));
         xQueueReset(keyboard_events);
     }
     if (xQueueSend(keyboard_events, &event, 0) != pdPASS) {
@@ -1819,16 +1847,18 @@ static void process_physical_key_edge(uint8_t usage, bool pressed)
     if (pressed) {
         bool toggled = false;
         bool pending = false;
+        bool joystick_enabled = true;
         portENTER_CRITICAL(&gamepad_runtime_mux);
         if (strcmp(label, gamepad_usb_toggle_bind) == 0) {
             toggled = gamepad_runtime_set_xinput_enabled(
                 &gamepad_runtime, !gamepad_runtime.xinput_enabled);
             pending = gamepad_runtime_has_pending_tx(&gamepad_runtime);
+            joystick_enabled = gamepad_runtime.xinput_enabled;
         }
         portEXIT_CRITICAL(&gamepad_runtime_mux);
         if (toggled) {
             if (pending) notify_gamepad_tx();
-            state_protocol_mark_runtime_changed();
+            state_protocol_store_joystick_enabled(joystick_enabled);
         }
     }
     if (apex_active) {
@@ -1907,6 +1937,19 @@ static void mouse_uart_task(void *)
         KeyboardEvent keyboard_event = {};
         while (xQueueReceive(keyboard_events, &keyboard_event, 0) == pdPASS) {
             record_report_age(keyboard_event.received_us);
+            // Debug: detect stale events that sat in the queue > 5 ms,
+            // which would indicate the drain loop was blocked by apex load.
+            if (keyboard_event.received_us > 0) {
+                const int64_t age_us =
+                    esp_timer_get_time() - keyboard_event.received_us;
+                if (age_us > 5000) {
+                    saturating_increment(keyboard_stale_event_count);
+                    ESP_LOGW("kbd_dbg",
+                             "stale kbd event: age=%lld us src=%u",
+                             age_us,
+                             static_cast<unsigned>(keyboard_event.source_index));
+                }
+            }
             if (keyboard_event.source_index >= MAX_KEYBOARD_INTERFACES) {
                 continue;
             }
@@ -2942,10 +2985,27 @@ static void hid_interface_callback(hid_host_device_handle_t handle,
             saturating_increment(bloody_nkro_raw_report_count);
         }
         KeyboardEvent keyboard_event = {};
+        // Debug: check raw USB data for keycode 0x08 (physical E = Russian у)
+        // before any normalization to detect keyboard-side drops.
+        {
+            bool raw_has_e = false;
+            // Boot-format: bytes 2..7 hold keycodes; NKRO has its own bitmap
+            // but the raw bytes at offset 2+ may still contain 0x08 in the
+            // common Bloody layout, so scan all bytes after the report-id/mod.
+            const size_t scan_from = (report_length == sizeof(keyboard_event.report.bytes) + 1U) ? 1U : 0U;
+            for (size_t bi = scan_from + 2; bi < report_length; ++bi) {
+                if (report[bi] == 0x08U) { raw_has_e = true; break; }
+            }
+            if (raw_has_e) saturating_increment(kbd_raw_e_press_count);
+        }
         if (!normalize_keyboard_input(source_index, report, report_length,
                                       &keyboard_event.report)) {
             saturating_increment(unsupported_report_count);
             return;
+        }
+        // Debug: check normalized report for keycode 0x08.
+        if (keyboard_report_contains(keyboard_event.report, 0x08U)) {
+            saturating_increment(kbd_norm_e_press_count);
         }
         keyboard_event.received_us = esp_timer_get_time();
         keyboard_event.source_index = static_cast<uint8_t>(source_index);
@@ -3327,6 +3387,14 @@ HostBridgeStatus host_bridge_status()
         .mouse_report_count = physical_mouse_report_count.load(std::memory_order_relaxed),
         .mouse_queue_drop_count = mouse_queue_drop_count.load(std::memory_order_relaxed),
         .keyboard_queue_drop_count = keyboard_queue_drop_count.load(std::memory_order_relaxed),
+        .keyboard_supersede_drop_count =
+            keyboard_supersede_drop_count.load(std::memory_order_relaxed),
+        .keyboard_stale_event_count =
+            keyboard_stale_event_count.load(std::memory_order_relaxed),
+        .kbd_raw_e_press_count =
+            kbd_raw_e_press_count.load(std::memory_order_relaxed),
+        .kbd_norm_e_press_count =
+            kbd_norm_e_press_count.load(std::memory_order_relaxed),
         .mouse_queue_high_water = mouse_queue_high_water.load(std::memory_order_relaxed),
         .keyboard_queue_high_water = keyboard_queue_high_water.load(std::memory_order_relaxed),
         .unsupported_report_count = unsupported_report_count.load(std::memory_order_relaxed),
@@ -3466,6 +3534,8 @@ extern "C" void app_main(void)
                  desktop_uart_mutex != nullptr && hid_uart_mutex != nullptr);
     gamepad_runtime_init(&gamepad_runtime,
                          state_protocol_input_mode_is_joystick());
+    gamepad_runtime_set_xinput_enabled(&gamepad_runtime,
+                                       state_protocol_joystick_is_enabled());
     gamepad_ui_passthrough_init(&gamepad_ui_passthrough);
     pm_gamepad_mapping_t stored_mapping = {};
     configASSERT(state_protocol_copy_gamepad_mapping(&stored_mapping));
@@ -3478,6 +3548,7 @@ extern "C" void app_main(void)
         apply_gamepad_mapping, nullptr);
     state_protocol_set_gamepad_usb_bind_apply_callback(
         apply_gamepad_usb_toggle_bind, nullptr);
+    state_protocol_set_joystick_enabled_callback(apply_joystick_enabled);
     state_protocol_set_event_output(StateProtocolRoute::Rp2040, pm_protocol_event_output);
     state_protocol_set_event_output(StateProtocolRoute::DirectUart, direct_uart_output);
     configASSERT(ble_transport_init(enqueue_ble_pm_command,
@@ -3500,7 +3571,7 @@ extern "C" void app_main(void)
     // Game-context changes schedule this low-priority worker instead of
     // blocking the PM1 command task while LittleFS parses the package.
     xTaskCreatePinnedToCore(profile_reload_task, "profile_reload", 8192, nullptr, 1, nullptr, 0);
-    xTaskCreatePinnedToCore(background_flush_task, "background_flush", 6144, nullptr, 1, nullptr, 0);
+    xTaskCreatePinnedToCore(background_flush_task, "background_flush", 12288, nullptr, 1, nullptr, 0);
     xTaskCreatePinnedToCore(response_uart_task, "rp_responses", 4096, nullptr, 3, nullptr, 0);
     if (direct_uart_result == ESP_OK || direct_uart_result == ESP_ERR_INVALID_STATE) {
         xTaskCreatePinnedToCore(direct_uart_protocol_task, "direct_uart_pm1", 4096, nullptr, 3, nullptr, 0);

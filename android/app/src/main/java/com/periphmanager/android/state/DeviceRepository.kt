@@ -1272,6 +1272,11 @@ class DeviceRepository(
                     status = "Controller mapping refresh failed",
                     lastError = error.message,
                 ))
+                val expected = pendingGamepadMutationRevision
+                if (expected != null) {
+                    gamepadMappingModel.rejectPending(error.message ?: "Gamepad mapping refresh failed")
+                    completePendingGamepadMutation(Result.failure(error))
+                }
             }
     }
 

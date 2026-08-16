@@ -62,6 +62,7 @@ bool hid_keyboard_merge_sources(const pm_hid_keyboard_report_t *sources,
                                 pm_hid_keyboard_report_t *out) {
     size_t source_index;
     size_t key_count = 0;
+    bool rollover_present = false;
 
     if (out == NULL || (sources == NULL && source_count != 0U)) {
         return false;
@@ -72,13 +73,17 @@ bool hid_keyboard_merge_sources(const pm_hid_keyboard_report_t *sources,
     }
     for (source_index = 0; source_index < source_count; ++source_index) {
         if (has_rollover(&sources[source_index])) {
-            memcpy(&out->bytes[HID_KEYBOARD_KEY_OFFSET],
-                   &sources[source_index].bytes[HID_KEYBOARD_KEY_OFFSET],
-                   HID_KEYBOARD_KEY_COUNT);
-            return true;
+            rollover_present = true;
+            continue;
         }
         append_unique_keys(out, &key_count, &sources[source_index]);
     }
+    
+    // If no valid keys were merged but a rollover was reported, output the rollover state.
+    if (key_count == 0 && rollover_present) {
+        memset(&out->bytes[HID_KEYBOARD_KEY_OFFSET], HID_KEYBOARD_ERROR_ROLLOVER, HID_KEYBOARD_KEY_COUNT);
+    }
+    
     return true;
 }
 

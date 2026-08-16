@@ -59,8 +59,8 @@ fn semi_auto_clicker_uses_profile_cadence_and_gas_delay() {
     assert!(controller.contains("SEMI_AUTO_CLICK_TO_RECOIL_US"));
     assert!(controller.contains("randomized_click_period_us"));
     assert!(controller.contains("synthetic_click_period_us"));
-    assert!(controller.contains("random_click_range_ms(90, 110)"));
-    assert!(controller.contains("random_click_range_ms(22, 42)"));
+    assert!(controller.contains("random_click_range_ms(102, 112)"));
+    assert!(controller.contains("random_click_range_ms(55, 90)"));
     assert!(controller.contains("if (profile.options.gas) multiplier *= 1.20f"));
     assert!(!controller.contains("inter_shot_pause_us"));
 }

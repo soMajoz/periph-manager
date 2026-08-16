@@ -217,6 +217,7 @@ constexpr const char *RECORD_KEYS[GAMEPAD_STORE_SLOT_COUNT] = {
 constexpr const char *ACTIVE_KEY = "gp_map_active";
 nvs_handle_t store_handle = 0;
 gamepad_store_mailbox_t store_mailbox = {};
+uint32_t store_mailbox_deadline_ticks = 0;
 portMUX_TYPE store_mux = portMUX_INITIALIZER_UNLOCKED;
 
 bool nvs_read_record(void *, uint8_t slot, uint8_t *bytes,
@@ -285,6 +286,7 @@ void gamepad_store_schedule(const pm_gamepad_mapping_t *mapping)
     if (mapping == nullptr) return;
     portENTER_CRITICAL(&store_mux);
     gamepad_store_mailbox_schedule(&store_mailbox, mapping);
+    store_mailbox_deadline_ticks = xTaskGetTickCount() + pdMS_TO_TICKS(1500);
     portEXIT_CRITICAL(&store_mux);
 }
 
@@ -292,6 +294,10 @@ bool gamepad_store_flush()
 {
     pm_gamepad_mapping_t pending = {};
     portENTER_CRITICAL(&store_mux);
+    if (store_mailbox.pending && static_cast<int32_t>(xTaskGetTickCount() - store_mailbox_deadline_ticks) < 0) {
+        portEXIT_CRITICAL(&store_mux);
+        return true;
+    }
     const bool available = gamepad_store_mailbox_take(&store_mailbox, &pending);
     portEXIT_CRITICAL(&store_mux);
     if (!available) return true;

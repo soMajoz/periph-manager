@@ -7,7 +7,7 @@ use crate::profile_firmware::ProfileFirmware;
 
 pub fn print_standard_bot_help() {
     println!("Peripheral Manager / SakuraBot compatibility CLI");
-    println!("Commands: start [--token TOKEN], status, mac, mac macro file <path>, mac macro dir <path>, mac delete <pack>, profile validate <package.pmfw>, profile upload <port> <package.pmfw>");
+    println!("Commands: start [--token TOKEN], status, mac, mac macro file <path>, mac macro dir <path>, mac delete <pack>, profile validate <package.pmfw>, profile upload <port> <package.pmfw>, profile inspect <port>");
 }
 
 pub fn print_bot_status() {
@@ -38,6 +38,10 @@ pub fn dispatch(args: &[String]) -> bool {
         }
         Some("profile") if args.len() > 3 && args[1] == "upload" => {
             upload_pmfw(args.get(2), args.get(3));
+            true
+        }
+        Some("profile") if args.len() > 2 && args[1] == "inspect" => {
+            inspect_profile_runtime(args.get(2));
             true
         }
         _ => false,
@@ -135,6 +139,39 @@ fn upload_pmfw(port: Option<&String>, path: Option<&String>) {
         result
     })();
     eprintln!();
+    match outcome {
+        Ok(message) => println!("{message}"),
+        Err(error) => eprintln!("{error}"),
+    }
+}
+fn inspect_profile_runtime(port: Option<&String>) {
+    let Some(port) = port else {
+        eprintln!("Controller port is required.");
+        return;
+    };
+    let outcome = (|| -> Result<String, String> {
+        let mut bus = crate::port_bus::BusInterface::create_instance();
+        bus.attach(port)?;
+        let result = (|| {
+            let runtime = bus.runtime_status()?;
+            let params = bus.load_hot_parameters()?;
+            Ok(format!(
+                "game={} profile={} humanizer_enabled={} humanizer_strength={}",
+                runtime.game.map(|game| game.as_wire()).unwrap_or("UNKNOWN"),
+                runtime.active_profile,
+                params
+                    .get("humanizer_enabled")
+                    .map(String::as_str)
+                    .unwrap_or("missing"),
+                params
+                    .get("humanizer_strength")
+                    .map(String::as_str)
+                    .unwrap_or("missing"),
+            ))
+        })();
+        bus.detach();
+        result
+    })();
     match outcome {
         Ok(message) => println!("{message}"),
         Err(error) => eprintln!("{error}"),

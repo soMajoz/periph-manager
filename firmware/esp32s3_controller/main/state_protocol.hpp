@@ -34,6 +34,10 @@ struct HostBridgeStatus {
     uint32_t mouse_report_count;
     uint32_t mouse_queue_drop_count;
     uint32_t keyboard_queue_drop_count;
+    uint32_t keyboard_supersede_drop_count;
+    uint32_t keyboard_stale_event_count;
+    uint32_t kbd_raw_e_press_count;
+    uint32_t kbd_norm_e_press_count;
     uint32_t mouse_queue_high_water;
     uint32_t keyboard_queue_high_water;
     uint32_t unsupported_report_count;
@@ -94,6 +98,7 @@ using state_protocol_gamepad_mapping_apply_fn = bool (*)(
     const pm_gamepad_mapping_t *mapping, void *context);
 using state_protocol_gamepad_usb_bind_apply_fn = bool (*)(
     const char *bind, void *context);
+using state_protocol_joystick_enabled_apply_fn = void (*)(bool enabled);
 
 enum class StateProtocolRoute : uint8_t {
     Rp2040,
@@ -108,15 +113,21 @@ constexpr size_t STATE_PROTOCOL_ROUTE_COUNT =
 // The PM1 protocol stores its canonical state on the ESP32 only and never
 // formats an existing LittleFS partition.
 bool state_protocol_init();
+void state_protocol_apply_initial_state();
 // Commands can arrive through direct ESP32 UART/COM or the RP2040 link.
 // Replies always return through the origin.
 void state_protocol_start(LegacyMotionCallback legacy_motion_callback);
+bool state_protocol_input_mode_is_joystick();
+bool state_protocol_joystick_is_enabled();
 void state_protocol_set_input_mode_apply_callback(
     state_protocol_input_mode_apply_fn callback, void *context);
 void state_protocol_set_gamepad_mapping_apply_callback(
     state_protocol_gamepad_mapping_apply_fn callback, void *context);
 void state_protocol_set_gamepad_usb_bind_apply_callback(
     state_protocol_gamepad_usb_bind_apply_fn callback, void *context);
+void state_protocol_set_joystick_enabled_callback(
+    state_protocol_joystick_enabled_apply_fn callback);
+void state_protocol_store_joystick_enabled(bool enabled);
 bool state_protocol_copy_gamepad_mapping(pm_gamepad_mapping_t *mapping);
 void state_protocol_process_line(const uint8_t *bytes, size_t length,
                                  StateProtocolRoute route,

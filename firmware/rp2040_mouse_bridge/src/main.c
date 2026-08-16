@@ -366,11 +366,6 @@ static void send_response_ack(uint8_t sequence)
     send_control_frame(LINK_TYPE_RESPONSE_ACK, acknowledgement, sizeof(acknowledgement));
 }
 
-static uint8_t hid_flags_to_link(uint8_t flags)
-{
-    return ((flags & HID_FLAG_START) != 0 ? LINK_FLAG_START : 0)
-        | ((flags & HID_FLAG_END) != 0 ? LINK_FLAG_END : 0);
-}
 
 static uint8_t link_flags_to_hid(uint8_t flags)
 {
@@ -400,14 +395,6 @@ static bool queue_mi01_report(uint8_t flags, uint8_t length, const uint8_t *data
     return true;
 }
 
-static void queue_mi01_resync_marker(void)
-{
-    if (!mi01_resync_required || mi01_resync_marker_queued) return;
-    static const uint8_t marker[] = "PM1 ERROR RESYNC\n";
-    if (queue_mi01_report(HID_FLAG_START | HID_FLAG_END, (uint8_t)(sizeof(marker) - 1), marker)) {
-        mi01_resync_marker_queued = true;
-    }
-}
 
 static void process_mouse_packet(const uint8_t *packet)
 {
@@ -760,64 +747,7 @@ static void flush_hid_output(void)
     }
 }
 
-static void process_mi01_rx_frame(const uint8_t *frame)
-{
-    if (frame == NULL || (frame[0] != VENDOR_REPORT_ID_SHORT && frame[0] != VENDOR_REPORT_ID_LONG)) {
-        return;
-    }
-    const uint8_t flags = frame[1];
-    const uint8_t length = frame[2];
-    if (length > (PM1_FRAME_SIZE - 3)) {
-        return;
-    }
-    if (flags == HID_RESET_FLAG && length == 0) {
-        reset_feature_state();
-        ring_flush(&mi01_rx_ring);
-        ring_flush(&mi01_tx_ring);
-        const uint8_t reset = 1;
-        send_control_frame(LINK_TYPE_RESET, &reset, sizeof(reset));
-        return;
-    }
-    uint8_t payload[LINK_MAX_PAYLOAD] = {0};
-    payload[0] = hid_flags_to_link(flags);
-    payload[1] = length;
-    memcpy(&payload[2], &frame[3], length);
-    send_control_frame(LINK_TYPE_COMMAND, payload, (size_t)length + 2);
-}
 
-static void process_mi01_transport(void)
-{
-    uint8_t rx_frame[PM1_FRAME_SIZE];
-    while (ring_pop(&mi01_rx_ring, rx_frame)) {
-        // The callback has already copied the endpoint buffer.  Parse and
-        // forward only from the private queue, never from TinyUSB's storage.
-        process_mi01_rx_frame(rx_frame);
-    }
-    queue_mi01_resync_marker();
-    if (tud_hid_n_ready(ITF_NUM_VENDOR) && mi01_tx_ring.count > 0) {
-        uint8_t tx_frame[PM1_FRAME_SIZE];
-        if (ring_peek(&mi01_tx_ring, tx_frame) &&
-            // The report ID is carried by TinyUSB separately from the
-            // descriptor payload. PM1_FRAME_SIZE includes it for the private
-            // ring, so expose only the remaining 19 bytes on the endpoint.
-            tud_hid_n_report(ITF_NUM_VENDOR, VENDOR_REPORT_ID_LONG,
-                             &tx_frame[1], PM1_FRAME_SIZE - 1)) {
-            (void)ring_pop(&mi01_tx_ring, tx_frame);
-            // Admission into TinyUSB means the previous interrupt-IN report
-            // was consumed by the host.  Only now release the matching UART
-            // fragment so ESP32 cannot outrun the HID reader and overflow
-            // this ring during F/G/PMFW streams.
-            if (pending_response_valid && pending_response_mi01) {
-                send_response_ack(pending_response_sequence);
-                delivered_response_valid = true;
-                delivered_response_sequence = pending_response_sequence;
-                delivered_response_signature = pending_response_signature;
-                pending_response_valid = false;
-                pending_response_mi01 = false;
-            }
-        }
-    }
-}
 
 static void flush_optional_hid_output(void)
 {
@@ -919,7 +849,6 @@ int main(void)
         flush_optional_hid_output();
         flush_xinput_output();
         service_usb_reenumeration();
-        process_mi01_transport();
     }
 }
 
@@ -938,10 +867,6 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                hid_report_type_t report_type, uint8_t *buffer,
                                uint16_t request_length)
 {
-    if (instance == ITF_NUM_VENDOR) {
-        (void)report_type;
-        return handle_aux_get_report(instance, report_id, buffer, request_length, &mi01_tx_ring);
-    }
     if (instance == ITF_NUM_MOUSE) {
         if (report_type == HID_REPORT_TYPE_INPUT && buffer != NULL) {
             uint8_t report[CFG_TUD_HID_EP_BUFSIZE_MOUSE] = {0};
@@ -987,11 +912,6 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
         report_type == HID_REPORT_TYPE_OUTPUT && buffer != NULL &&
         buffer_size >= 1) {
         queue_keyboard_led_update(buffer[0]);
-        return;
-    }
-    if (instance == ITF_NUM_VENDOR) {
-        (void)report_type;
-        (void)handle_aux_set_report(instance, report_id, buffer, buffer_size, &mi01_rx_ring);
         return;
     }
     if (instance == ITF_NUM_MOUSE) {

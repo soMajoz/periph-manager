@@ -124,6 +124,8 @@ ProfileDefinition profiles[MAX_PROFILES];
 RawPoint pattern_points[MAX_TOTAL_PATTERN_POINTS];
 size_t profile_count = 0;
 size_t point_count = 0;
+static int profile_order_map[MAX_PROFILES];
+static size_t profile_order_count = 0;
 // The PM1 command task can switch profiles while the mouse task is producing
 // movement.  A plain int here allowed the mouse task to keep observing the
 // old index even after `T` reported the new one.
@@ -276,7 +278,12 @@ uint32_t random_click_range_ms(uint32_t minimum, uint32_t maximum) {
 }
 
 int64_t randomized_click_period_us(int64_t base_period_us) {
-    const int64_t percent = static_cast<int64_t>(random_click_range_ms(90, 110));
+    // Never press before the weapon's repeat delay has elapsed.  A 90% lower
+    // bound produced valid HID edges that Rust discarded during its fire
+    // cooldown, making one missing shot look like the clicker had stalled.
+    // The small positive-only variation stays human-like without needing a
+    // second synchronization mechanism between clicks and the recoil table.
+    const int64_t percent = static_cast<int64_t>(random_click_range_ms(102, 112));
     const int64_t period_us = base_period_us * percent / 100;
     return period_us > 5000 ? period_us : 5000;
 }
@@ -496,12 +503,28 @@ void select_profile(int index) {
 
 void cycle_profile(int direction) {
     if (profile_count == 0) return;
-    const int current = active_profile_index();
-    const int base = current >= 0 ? current : 0;
-    int next = base + direction;
-    if (next < 0) next = static_cast<int>(profile_count) - 1;
-    if (next >= static_cast<int>(profile_count)) next = 0;
-    select_profile(next);
+    if (profile_order_count > 0) {
+        int current = active_profile_index();
+        int current_pos = -1;
+        for (size_t i = 0; i < profile_order_count; i++) {
+            if (profile_order_map[i] == current) {
+                current_pos = static_cast<int>(i);
+                break;
+            }
+        }
+        if (current_pos == -1) current_pos = 0;
+        int next_pos = current_pos + direction;
+        if (next_pos < 0) next_pos = static_cast<int>(profile_order_count) - 1;
+        if (next_pos >= static_cast<int>(profile_order_count)) next_pos = 0;
+        select_profile(profile_order_map[next_pos]);
+    } else {
+        const int current = active_profile_index();
+        const int base = current >= 0 ? current : 0;
+        int next = base + direction;
+        if (next < 0) next = static_cast<int>(profile_count) - 1;
+        if (next >= static_cast<int>(profile_count)) next = 0;
+        select_profile(next);
+    }
 }
 
 bool should_stream() {
@@ -564,7 +587,7 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
             profile_generation.load(std::memory_order_relaxed) ^
             synthetic_click_sequence * 0x9E3779B9U;
         synthetic_click_period_us = randomized_click_period_us(period_us);
-        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(22, 42)) * 1000;
+        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
         synthetic_click_hold_us = fminf(
             static_cast<float>(synthetic_click_hold_us),
             static_cast<float>(synthetic_click_period_us - 5000));
@@ -579,7 +602,7 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
     } else if (!synthetic_left_pressed && now_us >= synthetic_click_next_us) {
         synthetic_left_pressed = true;
         synthetic_click_period_us = randomized_click_period_us(period_us);
-        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(22, 42)) * 1000;
+        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
         synthetic_click_hold_us = fminf(
             static_cast<float>(synthetic_click_hold_us),
             static_cast<float>(synthetic_click_period_us - 5000));
@@ -605,16 +628,12 @@ bool scope_uses_short_multiplier(const ProfileDefinition &profile) {
            strcasecmp(profile.id, "M249") == 0;
 }
 
-bool smg_silencer_profile(const ProfileDefinition &profile) {
-    return strcasecmp(profile.id, "THOMPSON") == 0 || strcasecmp(profile.id, "Custom SMG") == 0;
-}
-
 float sight_multiplier(const ProfileDefinition &profile) {
     switch (profile.options.sight) {
         case Holo: return 1.2f;
         case Simple: return 0.8f;
-        case Small: return 3.8f;
-        case X8: return scope_uses_short_multiplier(profile) ? 6.9f : 7.35f;
+        case Small: return 3.8f * 1.5f;
+        case X8: return (scope_uses_short_multiplier(profile) ? 6.9f : 7.35f) * 1.5f;
         case X16: return scope_uses_short_multiplier(profile) ? 13.5f : 14.7f;
         case Handmade: return 0.8f;
         default: return 1.0f;
@@ -679,18 +698,18 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance) {
     const float sensitivity = fmaxf(settings.sensitivity, 0.01f);
     const float ads_sensitivity = fmaxf(settings.ads_sensitivity, 0.01f);
     const float fov = fmaxf(settings.fov, 1.0f);
-    const float divisor = -0.03f * sensitivity * ads_sensitivity * 3.6f * fov / 100.0f;
+    const float base_divisor = -0.03f * sensitivity * 3.0f * fov / 100.0f;
+    const float divisor = stance == HipFire ? base_divisor : base_divisor * ads_sensitivity;
     float recoil_multiplier = 1.0f;
     float timing_multiplier = fire_rate_multiplier(profile);
     if (profile.options.muzzle == Brake) recoil_multiplier *= 0.5f;
-    if (profile.options.muzzle == Silencer && smg_silencer_profile(profile)) recoil_multiplier *= 0.9f;
     if (profile.options.burst) recoil_multiplier *= 0.65f;
     if (profile.options.gas) recoil_multiplier *= 1.10f;
-    const bool smg = smg_silencer_profile(profile);
-    const float standing_multiplier = smg ? 2.0f : 1.98f;
-    float coefficient = stance == Crouch ? 1.0f : standing_multiplier;
+    // PMFW points imported from RecoilPatterns.json are standing recoil
+    // angles, unlike the old crouched Lua vectors.
+    float coefficient = stance == Crouch ? 0.5f : 1.0f;
     coefficient *= sight_multiplier(profile) * recoil_multiplier / divisor;
-    if (stance == HipFire) coefficient = coefficient / ads_sensitivity * profile.options.hipfire_multiplier;
+    if (stance == HipFire) coefficient *= profile.options.hipfire_multiplier;
     const float intended_x = residual_x + raw.x * coefficient;
     const float intended_y = residual_y + raw.y * coefficient;
     const int32_t delta_x = round_kinematic(intended_x);
@@ -985,6 +1004,30 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
         settings.pause_button = mouse_button_from_label(value);
     } else if (strcmp(key, "macro_enabled") == 0) {
         settings.enabled = parse_bool(value, settings.enabled);
+    } else if (strcmp(key, "profile_order") == 0) {
+        profile_order_count = 0;
+        const char *p = value;
+        while (*p && profile_order_count < MAX_PROFILES) {
+            if (*p == '"') {
+                p++;
+                const char *start = p;
+                while (*p && *p != '"') p++;
+                if (*p == '"') {
+                    char id[32];
+                    size_t len = p - start;
+                    if (len < sizeof(id)) {
+                        strncpy(id, start, len);
+                        id[len] = '\0';
+                        int idx = profile_index(id);
+                        if (idx >= 0) {
+                            profile_order_map[profile_order_count++] = idx;
+                        }
+                    }
+                }
+            } else {
+                p++;
+            }
+        }
     }
     for (size_t index = 0; index < profile_count; ++index) {
         ProfileDefinition &profile = profiles[index];

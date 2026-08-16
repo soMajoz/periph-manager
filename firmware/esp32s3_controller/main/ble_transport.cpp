@@ -330,9 +330,11 @@ int gap_event(ble_gap_event *event, void *)
             state.advertising_refresh_requested = true;
         }
         xSemaphoreGive(state.mutex);
-        if (event->connect.status == 0 &&
-            ble_gap_security_initiate(event->connect.conn_handle) != 0) {
-            (void)ble_gap_terminate(event->connect.conn_handle,
+        return 0;
+
+    case BLE_GAP_EVENT_MTU:
+        if (ble_gap_security_initiate(event->mtu.conn_handle) != 0) {
+            (void)ble_gap_terminate(event->mtu.conn_handle,
                                     BLE_ERR_REM_USER_CONN_TERM);
         }
         return 0;

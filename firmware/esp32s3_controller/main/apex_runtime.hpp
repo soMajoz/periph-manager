@@ -68,3 +68,5 @@ bool apex_runtime_take_keyboard_report(uint8_t report[8]);
 // published. Mouse coordinates and stationary polling never set this flag.
 bool apex_runtime_has_runtime_change();
 bool apex_runtime_take_runtime_change(ApexRuntimeSnapshot *snapshot);
+// Debug: number of times ACTION_MOVEMENT was blocked by keyboard_pending.
+uint32_t apex_runtime_movement_blocked_count();

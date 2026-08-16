@@ -363,6 +363,8 @@ bool pm_hid_keyboard_normalize_nkro(
         const uint32_t bit_offset = layout->key_bitmap_bit_offset +
                                     usage - layout->key_usage_minimum;
         if (usage < 4 ||
+            (usage >= HID_KEYBOARD_MODIFIER_USAGE_MINIMUM &&
+             usage <= HID_KEYBOARD_MODIFIER_USAGE_MAXIMUM) ||
             !report_bit_is_set(data + payload_offset, payload_length,
                                bit_offset)) {
             continue;
@@ -372,9 +374,7 @@ bool pm_hid_keyboard_normalize_nkro(
         }
         ++key_count;
     }
-    if (key_count > HID_KEYBOARD_BOOT_KEY_SLOTS) {
-        memset(&out->bytes[2], HID_KEYBOARD_ERROR_ROLLOVER,
-               HID_KEYBOARD_BOOT_KEY_SLOTS);
-    }
+    // We truncate to HID_KEYBOARD_BOOT_KEY_SLOTS (6 keys) instead of returning ErrorRollOver
+    // so that we don't completely break if the user presses >6 keys or phantom bits exist.
     return true;
 }
