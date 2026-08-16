@@ -2699,6 +2699,78 @@ void acknowledge_event(char *payload)
     }
 }
 
+void send_profile_runtime_trace(bool include_records)
+{
+    const ProfileRuntimeTraceStats stats = profile_runtime_trace_stats();
+    protocol_print("PM1 TRACE BEGIN enabled=%u shots=%" PRIu32
+                   " dropped=%" PRIu32 " outputs=%" PRIu32
+                   " transport_failures=%" PRIu32 " sum_x=%" PRId64
+                   " sum_y=%" PRId64 " last_x=%d last_y=%d\n",
+                   stats.enabled ? 1u : 0u, stats.shot_count,
+                   stats.shot_dropped, stats.output_count,
+                   stats.output_transport_failures, stats.output_sum_x,
+                   stats.output_sum_y, static_cast<int>(stats.last_output_x),
+                   static_cast<int>(stats.last_output_y));
+    if (include_records) {
+        ProfileRuntimeTraceShot shot = {};
+        const size_t count = profile_runtime_trace_shot_count();
+        for (size_t index = 0; index < count; ++index) {
+            if (!profile_runtime_trace_shot_at(index, &shot)) continue;
+            protocol_print(
+                "PM1 TRACE SHOT index=%u time_us=%" PRIu32
+                " seq=%" PRIu32 " shot=%u ticks=%u stance=%u human=%u semi=%u"
+                " raw_x=%.5f raw_y=%.5f coeff=%.7f sens=%.5f ads=%.5f"
+                " fov=%.3f sight=%.5f recoil=%.5f delta_x=%" PRId32
+                " delta_y=%" PRId32 " canonical_x=%" PRId32
+                " canonical_y=%" PRId32 " target_x=%" PRId32
+                " target_y=%" PRId32 " endpoint_x=%.5f endpoint_y=%.5f"
+                " wind_x=%.5f wind_y=%.5f\n",
+                static_cast<unsigned>(index), shot.time_us,
+                shot.spray_sequence, static_cast<unsigned>(shot.shot_index),
+                static_cast<unsigned>(shot.smoothing_ticks),
+                static_cast<unsigned>(shot.stance),
+                static_cast<unsigned>(shot.humanizer),
+                static_cast<unsigned>(shot.semi_auto),
+                static_cast<double>(shot.raw_x), static_cast<double>(shot.raw_y),
+                static_cast<double>(shot.coefficient),
+                static_cast<double>(shot.sensitivity),
+                static_cast<double>(shot.ads_sensitivity),
+                static_cast<double>(shot.fov),
+                static_cast<double>(shot.sight_multiplier),
+                static_cast<double>(shot.recoil_multiplier), shot.delta_x,
+                shot.delta_y, shot.canonical_x, shot.canonical_y,
+                shot.target_x, shot.target_y,
+                static_cast<double>(shot.endpoint_x),
+                static_cast<double>(shot.endpoint_y),
+                static_cast<double>(shot.wind_x),
+                static_cast<double>(shot.wind_y));
+        }
+    }
+    protocol_print("PM1 TRACE END\n");
+}
+
+void process_profile_runtime_trace(char *payload)
+{
+    skip_spaces(payload);
+    if (*payload == '\0' || strcasecmp(payload, "STATUS") == 0) {
+        send_profile_runtime_trace(false);
+    } else if (strcasecmp(payload, "ON") == 0) {
+        profile_runtime_trace_clear();
+        profile_runtime_trace_enable(true);
+        protocol_print("PM1 TRACE OK enabled=1\n");
+    } else if (strcasecmp(payload, "OFF") == 0) {
+        profile_runtime_trace_enable(false);
+        protocol_print("PM1 TRACE OK enabled=0\n");
+    } else if (strcasecmp(payload, "CLEAR") == 0) {
+        profile_runtime_trace_clear();
+        protocol_print("PM1 TRACE OK cleared=1\n");
+    } else if (strcasecmp(payload, "DUMP") == 0) {
+        send_profile_runtime_trace(true);
+    } else {
+        send_error("ARGUMENT", "TR expects ON, OFF, CLEAR, STATUS, or DUMP");
+    }
+}
+
 void process_command(char *command)
 {
     if (command[0] == '\0') {
@@ -2776,6 +2848,9 @@ void process_command(char *command)
         send_active_archive();
     } else if (strcmp(command, "H") == 0 || strcmp(command, "h") == 0) {
         send_host_status();
+    } else if (strncmp(command, "TR", 2) == 0 &&
+               (command[2] == '\0' || command[2] == ' ' || command[2] == '\t')) {
+        process_profile_runtime_trace(&command[2]);
     } else if (strcmp(command, "T") == 0 || strcmp(command, "t") == 0) {
         send_runtime_status();
     } else if (strcmp(command, "V") == 0 || strcmp(command, "v") == 0) {

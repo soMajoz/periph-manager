@@ -1,6 +1,8 @@
 param(
     [int]$Index = -1,
     [switch]$RawInput,
+    [string]$RawInputTarget = 'VID_046D&PID_C08B&MI_00',
+    [string]$LogPath = '',
     [ValidateRange(5, 180)]
     [int]$Seconds = 60
 )
@@ -218,8 +220,10 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
     private const int WM_INPUT = 0x00FF;
     private const uint RID_INPUT = 0x10000003;
     private const uint RIDI_DEVICENAME = 0x20000007;
+    private const uint RIM_TYPEMOUSE = 0;
     private const uint RIDEV_INPUTSINK = 0x00000100;
     private readonly string deviceNeedle;
+    private readonly StreamWriter log;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICE
@@ -272,12 +276,45 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetRawInputData(IntPtr rawInput, uint command, IntPtr data, ref uint size, uint headerSize);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetRawInputDeviceList(
+        [In, Out] RAWINPUTDEVICELIST[] devices, ref uint deviceCount,
+        uint deviceSize);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetRawInputDeviceInfo(IntPtr device, uint command, StringBuilder data, ref uint size);
 
-    public RawMouseWatcher(string vidPid)
+    [DllImport("kernel32.dll")]
+    private static extern ulong GetTickCount64();
+
+    private void PrintMatchingDevices()
     {
-        deviceNeedle = vidPid.ToUpperInvariant();
+        uint count = 0;
+        GetRawInputDeviceList(null, ref count,
+            (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICELIST)));
+        if (count == 0) return;
+        RAWINPUTDEVICELIST[] devices = new RAWINPUTDEVICELIST[count];
+        if (GetRawInputDeviceList(devices, ref count,
+                (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICELIST))) == uint.MaxValue) return;
+        for (int index = 0; index < count; index++) {
+            if (devices[index].dwType != RIM_TYPEMOUSE) continue;
+            string name = DeviceName(devices[index].hDevice);
+            if (deviceNeedle.Length == 0 || name.ToUpperInvariant().Contains(deviceNeedle)) {
+                Console.WriteLine("Raw mouse device: {0}", name);
+            }
+        }
+    }
+
+    public RawMouseWatcher(string vidPid, string logPath)
+    {
+        deviceNeedle = (vidPid ?? "").ToUpperInvariant();
+        log = string.IsNullOrWhiteSpace(logPath)
+            ? null
+            : new StreamWriter(logPath, false, new UTF8Encoding(false)) { AutoFlush = true };
+        if (log != null) {
+            log.WriteLine("timestamp_local,tick_ms,device_path,dx,dy,button_flags,button_data,raw_buttons");
+        }
+        PrintMatchingDevices();
         CreateParams parameters = new CreateParams();
         parameters.Caption = "Peripheral Manager Raw Mouse Probe";
         CreateHandle(parameters);
@@ -309,11 +346,19 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
                     if (GetRawInputData(message.LParam, RID_INPUT, buffer, ref bytes, headerSize) == bytes) {
                         RAWINPUT input = (RAWINPUT)Marshal.PtrToStructure(buffer, typeof(RAWINPUT));
                         string name = DeviceName(input.header.hDevice).ToUpperInvariant();
-                        if (name.Contains(deviceNeedle)) {
+                        if (deviceNeedle.Length == 0 || name.Contains(deviceNeedle)) {
                             RAWMOUSE mouse = input.mouse;
-                            Console.WriteLine("{0:HH:mm:ss.fff}  dx={1,5} dy={2,5}  buttons=0x{3:X4}  wheel={4,6}  raw=0x{5:X8}",
-                                DateTime.Now, mouse.lLastX, mouse.lLastY, mouse.buttons.usButtonFlags,
+                            DateTime timestamp = DateTime.Now;
+                            ulong tick = GetTickCount64();
+                            Console.WriteLine("{0:HH:mm:ss.fff}  device={1} dx={2,5} dy={3,5}  buttons=0x{4:X4}  wheel={5,6}  raw=0x{6:X8}",
+                                timestamp, name, mouse.lLastX, mouse.lLastY, mouse.buttons.usButtonFlags,
                                 unchecked((short)mouse.buttons.usButtonData), mouse.ulRawButtons);
+                            if (log != null) {
+                                log.WriteLine("{0:O},{1},{2},{3},{4},0x{5:X4},{6},0x{7:X8}",
+                                    timestamp, tick, name.Replace(",", "_"), mouse.lLastX, mouse.lLastY,
+                                    mouse.buttons.usButtonFlags,
+                                    unchecked((short)mouse.buttons.usButtonData), mouse.ulRawButtons);
+                            }
                         }
                     }
                 } finally {
@@ -336,15 +381,29 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
 
     public void Dispose()
     {
+        if (log != null) log.Dispose();
         DestroyHandle();
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUTDEVICELIST
+    {
+        public IntPtr hDevice;
+        public uint dwType;
     }
 }
 '@
 
 if ($RawInput) {
-    $target = 'VID_1B1C&PID_1B79&MI_00'
-    Write-Host "Target: Corsair Sabre Pro ($target)" -ForegroundColor Cyan
-    $watcher = [RawMouseWatcher]::new($target)
+    $target = $RawInputTarget
+    Write-Host "Raw Input target filter: $target" -ForegroundColor Cyan
+    if ([string]::IsNullOrWhiteSpace($target)) {
+        Write-Host 'Target filter: all Windows Raw Input mouse devices' -ForegroundColor Yellow
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        Write-Host "CSV log: $LogPath" -ForegroundColor Cyan
+    }
+    $watcher = [RawMouseWatcher]::new($target, $LogPath)
     try { $watcher.Listen($Seconds) } finally { $watcher.Dispose() }
     exit 0
 }

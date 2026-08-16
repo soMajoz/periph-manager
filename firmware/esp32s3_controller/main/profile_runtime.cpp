@@ -26,6 +26,7 @@ constexpr size_t MAX_BIND_BYTES = 48;
 constexpr size_t MAX_PATTERN_POINTS_PER_PROFILE = 512;
 constexpr size_t MAX_TOTAL_PATTERN_POINTS = 4096;
 constexpr size_t MAX_SHOTS = 512;
+constexpr size_t TRACE_SHOT_CAPACITY = 128;
 // PMFW's semi-auto timing waits 20 ms after the click event before applying
 // that shot's recoil table. Keep the same phase when clicks are generated as
 // HID reports by the controller.
@@ -187,6 +188,17 @@ int64_t synthetic_click_hold_us = 0;
 int64_t synthetic_click_period_us = 0;
 uint32_t synthetic_click_sequence = 0;
 uint32_t synthetic_click_rng_state = 0;
+bool trace_enabled = false;
+ProfileRuntimeTraceShot trace_shots[TRACE_SHOT_CAPACITY] = {};
+size_t trace_shot_start = 0;
+size_t trace_shot_count = 0;
+uint32_t trace_shot_dropped = 0;
+uint32_t trace_output_count = 0;
+uint32_t trace_output_transport_failures = 0;
+int64_t trace_output_sum_x = 0;
+int64_t trace_output_sum_y = 0;
+int16_t trace_last_output_x = 0;
+int16_t trace_last_output_y = 0;
 
 uint16_t read_u16(const uint8_t *bytes) {
     return static_cast<uint16_t>(bytes[0]) | (static_cast<uint16_t>(bytes[1]) << 8);
@@ -693,7 +705,38 @@ uint16_t muzzle_capability(Muzzle muzzle) {
     }
 }
 
-void prepare_shot(const ProfileDefinition &profile, Stance stance) {
+void trace_record_shot(int64_t now_us, const ProfileDefinition &profile,
+                       Stance stance, float raw_x, float raw_y,
+                       float coefficient, float sensitivity,
+                       float ads_sensitivity, float fov,
+                       float sight_scale, float recoil_multiplier,
+                       int32_t delta_x, int32_t delta_y,
+                       const RandomizedEndpointOffset &endpoint,
+                       uint16_t smoothing_ticks) {
+    if (!trace_enabled) return;
+    ProfileRuntimeTraceShot record = {
+        static_cast<uint32_t>(now_us), spray_sequence, bullet_index,
+        smoothing_ticks, static_cast<uint8_t>(stance),
+        static_cast<uint8_t>(settings.humanizer_enabled ? 1 : 0),
+        static_cast<uint8_t>(profile.semi_auto ? 1 : 0), 0,
+        raw_x, raw_y, coefficient, sensitivity, ads_sensitivity, fov,
+        sight_scale, recoil_multiplier, delta_x, delta_y,
+        base_target_x, base_target_y, target_x, target_y,
+        endpoint.x, endpoint.y, endpoint.wind_x, endpoint.wind_y};
+    portENTER_CRITICAL(&profile_runtime_mux);
+    if (trace_shot_count < TRACE_SHOT_CAPACITY) {
+        const size_t index = (trace_shot_start + trace_shot_count) % TRACE_SHOT_CAPACITY;
+        trace_shots[index] = record;
+        ++trace_shot_count;
+    } else {
+        trace_shots[trace_shot_start] = record;
+        trace_shot_start = (trace_shot_start + 1) % TRACE_SHOT_CAPACITY;
+        ++trace_shot_dropped;
+    }
+    portEXIT_CRITICAL(&profile_runtime_mux);
+}
+
+void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_us) {
     const RawPoint &raw = pattern_points[profile.first_point + (bullet_index < profile.pattern_count ? bullet_index : profile.pattern_count - 1)];
     const float sensitivity = fmaxf(settings.sensitivity, 0.01f);
     const float ads_sensitivity = fmaxf(settings.ads_sensitivity, 0.01f);
@@ -708,7 +751,8 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance) {
     // PMFW points imported from RecoilPatterns.json are standing recoil
     // angles, unlike the old crouched Lua vectors.
     float coefficient = stance == Crouch ? 0.5f : 1.0f;
-    coefficient *= sight_multiplier(profile) * recoil_multiplier / divisor;
+    const float sight_scale = sight_multiplier(profile);
+    coefficient *= sight_scale * recoil_multiplier / divisor;
     if (stance == HipFire) coefficient *= profile.options.hipfire_multiplier;
     const float intended_x = residual_x + raw.x * coefficient;
     const float intended_y = residual_y + raw.y * coefficient;
@@ -741,6 +785,10 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance) {
     smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(segment_period_ms)));
     smoothing_tick = 1;
     shot_active = true;
+    trace_record_shot(now_us, profile, stance, raw.x, raw.y, coefficient,
+                      sensitivity, ads_sensitivity, fov, sight_scale,
+                      recoil_multiplier, delta_x, delta_y, endpoint,
+                      smoothing_ticks_total);
 }
 
 } // namespace
@@ -1166,7 +1214,7 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
         }
         shot_active = false;
     }
-    if (!shot_active) prepare_shot(profile, stance);
+    if (!shot_active) prepare_shot(profile, stance, now_us);
     if (generation != profile_generation.load(std::memory_order_acquire) || index != active_profile_index()) {
         reset_sequence();
         return false;
@@ -1211,4 +1259,75 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     *x = static_cast<int16_t>(delta_x);
     *y = static_cast<int16_t>(delta_y);
     return true;
+}
+
+void profile_runtime_trace_enable(bool enabled) {
+    portENTER_CRITICAL(&profile_runtime_mux);
+    trace_enabled = enabled;
+    portEXIT_CRITICAL(&profile_runtime_mux);
+}
+
+void profile_runtime_trace_clear() {
+    portENTER_CRITICAL(&profile_runtime_mux);
+    trace_shot_start = 0;
+    trace_shot_count = 0;
+    trace_shot_dropped = 0;
+    trace_output_count = 0;
+    trace_output_transport_failures = 0;
+    trace_output_sum_x = 0;
+    trace_output_sum_y = 0;
+    trace_last_output_x = 0;
+    trace_last_output_y = 0;
+    portEXIT_CRITICAL(&profile_runtime_mux);
+}
+
+ProfileRuntimeTraceStats profile_runtime_trace_stats() {
+    ProfileRuntimeTraceStats stats = {};
+    portENTER_CRITICAL(&profile_runtime_mux);
+    stats.enabled = trace_enabled;
+    stats.shot_count = static_cast<uint32_t>(trace_shot_count);
+    stats.shot_dropped = trace_shot_dropped;
+    stats.output_count = trace_output_count;
+    stats.output_transport_failures = trace_output_transport_failures;
+    stats.output_sum_x = trace_output_sum_x;
+    stats.output_sum_y = trace_output_sum_y;
+    stats.last_output_x = trace_last_output_x;
+    stats.last_output_y = trace_last_output_y;
+    portEXIT_CRITICAL(&profile_runtime_mux);
+    return stats;
+}
+
+size_t profile_runtime_trace_shot_count() {
+    portENTER_CRITICAL(&profile_runtime_mux);
+    const size_t count = trace_shot_count;
+    portEXIT_CRITICAL(&profile_runtime_mux);
+    return count;
+}
+
+bool profile_runtime_trace_shot_at(size_t index, ProfileRuntimeTraceShot *output) {
+    if (output == nullptr) return false;
+    portENTER_CRITICAL(&profile_runtime_mux);
+    if (index >= trace_shot_count) {
+        portEXIT_CRITICAL(&profile_runtime_mux);
+        return false;
+    }
+    const size_t slot = (trace_shot_start + index) % TRACE_SHOT_CAPACITY;
+    *output = trace_shots[slot];
+    portEXIT_CRITICAL(&profile_runtime_mux);
+    return true;
+}
+
+void profile_runtime_trace_record_output(int64_t now_us, int16_t x, int16_t y,
+                                         bool transport_ok) {
+    portENTER_CRITICAL(&profile_runtime_mux);
+    if (trace_enabled) {
+        ++trace_output_count;
+        trace_output_sum_x += x;
+        trace_output_sum_y += y;
+        trace_last_output_x = x;
+        trace_last_output_y = y;
+        if (!transport_ok) ++trace_output_transport_failures;
+    }
+    (void)now_us;
+    portEXIT_CRITICAL(&profile_runtime_mux);
 }

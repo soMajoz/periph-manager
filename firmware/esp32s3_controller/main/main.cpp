@@ -950,11 +950,12 @@ static bool send_mouse_packet_unchecked(const MouseEvent &event)
     return write_hid_uart(packet, sizeof(packet));
 }
 
-static void send_mouse_packet(const MouseEvent &event)
+static bool send_mouse_packet(const MouseEvent &event)
 {
     if (gamepad_legacy_passthrough_enabled()) {
-        (void)send_mouse_packet_unchecked(event);
+        return send_mouse_packet_unchecked(event);
     }
+    return false;
 }
 
 static uint8_t compose_apex_mouse_buttons(bool joystick_mode,
@@ -2088,10 +2089,13 @@ static void mouse_uart_task(void *)
             const MouseEvent generated_event = {
                 MOUSE_EVENT_REPORT, output_buttons, macro_x, macro_y, 0, 0,
                 MOUSE_FLAG_REPORT_PROTOCOL, now_us, false};
+            bool transport_ok = false;
             if (apex_active) {
                 send_apex_mouse_packet(generated_event, joystick_mode);
             } else {
-                send_mouse_packet(generated_event);
+                transport_ok = send_mouse_packet(generated_event);
+                profile_runtime_trace_record_output(
+                    now_us, macro_x, macro_y, transport_ok);
             }
         } else if (output_buttons_changed) {
             send_mouse_packet({MOUSE_EVENT_REPORT, output_buttons, 0, 0, 0, 0,

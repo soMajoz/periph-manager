@@ -51,6 +51,58 @@ uint32_t profile_runtime_kinematic_total_ticks();
 uint32_t profile_runtime_randomization_prepare_last_us();
 uint32_t profile_runtime_randomization_prepare_max_us();
 
+// Opt-in recoil trace used to compare the controller's calculated trajectory
+// with the HID reports observed by Windows.  Tracing is disabled by default
+// and does not participate in movement decisions.
+struct ProfileRuntimeTraceShot {
+    uint32_t time_us;
+    uint32_t spray_sequence;
+    uint16_t shot_index;
+    uint16_t smoothing_ticks;
+    uint8_t stance;
+    uint8_t humanizer;
+    uint8_t semi_auto;
+    uint8_t reserved;
+    float raw_x;
+    float raw_y;
+    float coefficient;
+    float sensitivity;
+    float ads_sensitivity;
+    float fov;
+    float sight_multiplier;
+    float recoil_multiplier;
+    int32_t delta_x;
+    int32_t delta_y;
+    int32_t canonical_x;
+    int32_t canonical_y;
+    int32_t target_x;
+    int32_t target_y;
+    float endpoint_x;
+    float endpoint_y;
+    float wind_x;
+    float wind_y;
+};
+
+struct ProfileRuntimeTraceStats {
+    bool enabled;
+    uint32_t shot_count;
+    uint32_t shot_dropped;
+    uint32_t output_count;
+    uint32_t output_transport_failures;
+    int64_t output_sum_x;
+    int64_t output_sum_y;
+    int16_t last_output_x;
+    int16_t last_output_y;
+};
+
+void profile_runtime_trace_enable(bool enabled);
+void profile_runtime_trace_clear();
+ProfileRuntimeTraceStats profile_runtime_trace_stats();
+size_t profile_runtime_trace_shot_count();
+bool profile_runtime_trace_shot_at(size_t index, ProfileRuntimeTraceShot *output);
+void profile_runtime_trace_record_output(int64_t now_us, int16_t x, int16_t y,
+                                         bool transport_ok);
+
 struct ProfileRuntimeKinematicBenchmark {
     uint32_t iterations;
     uint32_t total_us;
