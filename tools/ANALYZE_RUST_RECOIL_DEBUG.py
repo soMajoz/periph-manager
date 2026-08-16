@@ -62,13 +62,19 @@ def main() -> None:
         )
     controller_x = int(trace_summary.get("sum_x", "0"))
     controller_y = int(trace_summary.get("sum_y", "0"))
+    physical_x = int(trace_summary.get("physical_x", "0"))
+    physical_y = int(trace_summary.get("physical_y", "0"))
+    print(
+        f"controller_plus_physical=({controller_x + physical_x},{controller_y + physical_y}) "
+        f"physical_reports={trace_summary.get('physical', '0')}"
+    )
     for device, values in sorted(windows.items()):
-        dx = values["dx"] - controller_x
-        dy = values["dy"] - controller_y
+        dx = values["dx"] - (controller_x + physical_x)
+        dy = values["dy"] - (controller_y + physical_y)
         print(
             f"windows device={device} events={values['events']} "
             f"sum=({values['dx']},{values['dy']}) "
-            f"vs_controller_delta=({dx},{dy})"
+            f"vs_controller_plus_physical_delta=({dx},{dy})"
         )
 
 

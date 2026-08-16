@@ -195,8 +195,11 @@ size_t trace_shot_count = 0;
 uint32_t trace_shot_dropped = 0;
 uint32_t trace_output_count = 0;
 uint32_t trace_output_transport_failures = 0;
+uint32_t trace_physical_count = 0;
 int64_t trace_output_sum_x = 0;
 int64_t trace_output_sum_y = 0;
+int64_t trace_physical_sum_x = 0;
+int64_t trace_physical_sum_y = 0;
 int16_t trace_last_output_x = 0;
 int16_t trace_last_output_y = 0;
 
@@ -1274,8 +1277,11 @@ void profile_runtime_trace_clear() {
     trace_shot_dropped = 0;
     trace_output_count = 0;
     trace_output_transport_failures = 0;
+    trace_physical_count = 0;
     trace_output_sum_x = 0;
     trace_output_sum_y = 0;
+    trace_physical_sum_x = 0;
+    trace_physical_sum_y = 0;
     trace_last_output_x = 0;
     trace_last_output_y = 0;
     portEXIT_CRITICAL(&profile_runtime_mux);
@@ -1289,8 +1295,11 @@ ProfileRuntimeTraceStats profile_runtime_trace_stats() {
     stats.shot_dropped = trace_shot_dropped;
     stats.output_count = trace_output_count;
     stats.output_transport_failures = trace_output_transport_failures;
+    stats.physical_count = trace_physical_count;
     stats.output_sum_x = trace_output_sum_x;
     stats.output_sum_y = trace_output_sum_y;
+    stats.physical_sum_x = trace_physical_sum_x;
+    stats.physical_sum_y = trace_physical_sum_y;
     stats.last_output_x = trace_last_output_x;
     stats.last_output_y = trace_last_output_y;
     portEXIT_CRITICAL(&profile_runtime_mux);
@@ -1327,6 +1336,17 @@ void profile_runtime_trace_record_output(int64_t now_us, int16_t x, int16_t y,
         trace_last_output_x = x;
         trace_last_output_y = y;
         if (!transport_ok) ++trace_output_transport_failures;
+    }
+    (void)now_us;
+    portEXIT_CRITICAL(&profile_runtime_mux);
+}
+
+void profile_runtime_trace_record_physical(int64_t now_us, int16_t x, int16_t y) {
+    portENTER_CRITICAL(&profile_runtime_mux);
+    if (trace_enabled) {
+        ++trace_physical_count;
+        trace_physical_sum_x += x;
+        trace_physical_sum_y += y;
     }
     (void)now_us;
     portEXIT_CRITICAL(&profile_runtime_mux);

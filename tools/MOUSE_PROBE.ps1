@@ -1,6 +1,7 @@
 param(
     [int]$Index = -1,
     [switch]$RawInput,
+    [switch]$UntilComboReleased,
     [string]$RawInputTarget = 'VID_046D&PID_C08B&MI_00',
     [string]$LogPath = '',
     [ValidateRange(5, 180)]
@@ -221,9 +222,19 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
     private const uint RID_INPUT = 0x10000003;
     private const uint RIDI_DEVICENAME = 0x20000007;
     private const uint RIM_TYPEMOUSE = 0;
+    private const uint RIM_TYPEKEYBOARD = 1;
+    private const uint RIM_TYPEHID = 2;
     private const uint RIDEV_INPUTSINK = 0x00000100;
+    private const ushort RI_MOUSE_LEFT_BUTTON_DOWN = 0x0001;
+    private const ushort RI_MOUSE_LEFT_BUTTON_UP = 0x0002;
+    private const ushort RI_MOUSE_RIGHT_BUTTON_DOWN = 0x0004;
+    private const ushort RI_MOUSE_RIGHT_BUTTON_UP = 0x0008;
     private readonly string deviceNeedle;
     private readonly StreamWriter log;
+    private readonly bool untilComboReleased;
+    private ushort buttonState;
+    private bool comboStarted;
+    private bool comboFinished;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICE
@@ -297,17 +308,20 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
         if (GetRawInputDeviceList(devices, ref count,
                 (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICELIST))) == uint.MaxValue) return;
         for (int index = 0; index < count; index++) {
-            if (devices[index].dwType != RIM_TYPEMOUSE) continue;
             string name = DeviceName(devices[index].hDevice);
             if (deviceNeedle.Length == 0 || name.ToUpperInvariant().Contains(deviceNeedle)) {
-                Console.WriteLine("Raw mouse device: {0}", name);
+                string type = devices[index].dwType == RIM_TYPEMOUSE ? "mouse" :
+                    (devices[index].dwType == RIM_TYPEKEYBOARD ? "keyboard" :
+                    (devices[index].dwType == RIM_TYPEHID ? "hid" : "other"));
+                Console.WriteLine("Raw input device ({0}): {1}", type, name);
             }
         }
     }
 
-    public RawMouseWatcher(string vidPid, string logPath)
+    public RawMouseWatcher(string vidPid, string logPath, bool stopAfterCombo)
     {
         deviceNeedle = (vidPid ?? "").ToUpperInvariant();
+        untilComboReleased = stopAfterCombo;
         log = string.IsNullOrWhiteSpace(logPath)
             ? null
             : new StreamWriter(logPath, false, new UTF8Encoding(false)) { AutoFlush = true };
@@ -324,6 +338,21 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
         if (!RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf(typeof(RAWINPUTDEVICE)))) {
             throw new IOException("RegisterRawInputDevices failed: " + Marshal.GetLastWin32Error());
         }
+    }
+
+    private bool ShouldRecord(ushort flags)
+    {
+        if ((flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0) buttonState |= 0x01;
+        if ((flags & RI_MOUSE_LEFT_BUTTON_UP) != 0) buttonState = (ushort)(buttonState & ~0x01);
+        if ((flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0) buttonState |= 0x02;
+        if ((flags & RI_MOUSE_RIGHT_BUTTON_UP) != 0) buttonState = (ushort)(buttonState & ~0x02);
+        if (!comboStarted && (buttonState & 0x03) == 0x03) {
+            comboStarted = true;
+            Console.WriteLine("COMBO_START: RMB+LMB pressed");
+        }
+        if (!comboStarted) return !untilComboReleased;
+        if ((buttonState & 0x03) == 0) comboFinished = true;
+        return true;
     }
 
     private static string DeviceName(IntPtr device)
@@ -348,6 +377,7 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
                         string name = DeviceName(input.header.hDevice).ToUpperInvariant();
                         if (deviceNeedle.Length == 0 || name.Contains(deviceNeedle)) {
                             RAWMOUSE mouse = input.mouse;
+                            if (!ShouldRecord(mouse.buttons.usButtonFlags)) return;
                             DateTime timestamp = DateTime.Now;
                             ulong tick = GetTickCount64();
                             Console.WriteLine("{0:HH:mm:ss.fff}  device={1} dx={2,5} dy={3,5}  buttons=0x{4:X4}  wheel={5,6}  raw=0x{6:X8}",
@@ -375,7 +405,13 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
         DateTime until = DateTime.Now.AddSeconds(seconds);
         while (DateTime.Now < until) {
             Application.DoEvents();
+            if (untilComboReleased && comboFinished) break;
             Thread.Sleep(5);
+        }
+        if (untilComboReleased && !comboStarted) {
+            Console.WriteLine("COMBO_TIMEOUT: RMB+LMB was not observed");
+        } else if (untilComboReleased && comboFinished) {
+            Console.WriteLine("COMBO_END: RMB+LMB released");
         }
     }
 
@@ -397,13 +433,16 @@ public sealed class RawMouseWatcher : NativeWindow, IDisposable
 if ($RawInput) {
     $target = $RawInputTarget
     Write-Host "Raw Input target filter: $target" -ForegroundColor Cyan
+    if ($UntilComboReleased) {
+        Write-Host 'Capture mode: wait for RMB+LMB, stop on release' -ForegroundColor Yellow
+    }
     if ([string]::IsNullOrWhiteSpace($target)) {
         Write-Host 'Target filter: all Windows Raw Input mouse devices' -ForegroundColor Yellow
     }
     if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
         Write-Host "CSV log: $LogPath" -ForegroundColor Cyan
     }
-    $watcher = [RawMouseWatcher]::new($target, $LogPath)
+    $watcher = [RawMouseWatcher]::new($target, $LogPath, [bool]$UntilComboReleased)
     try { $watcher.Listen($Seconds) } finally { $watcher.Dispose() }
     exit 0
 }
@@ -414,7 +453,7 @@ if ($devices.Count -eq 0) {
     if ($allDevices.Count -gt 0) {
         Write-Host 'Readable HID collections found (usage-page / usage):' -ForegroundColor Yellow
         foreach ($device in $allDevices) {
-            Write-Host ('  {0:X4} / {1:X4}   VID:PID {2:X4}:{3:X4}' -f $device.UsagePage, $device.Usage, $device.Vid, $device.Pid)
+            Write-Host ('  {0:X4} / {1:X4}   VID:PID {2:X4}:{3:X4}   {4}' -f $device.UsagePage, $device.Usage, $device.Vid, $device.Pid, $device.Path)
         }
     }
     Write-Host 'No HID collections with Usage Page 0x01 / Usage 0x02 (Mouse) are currently connected.' -ForegroundColor Yellow
@@ -425,7 +464,7 @@ Write-Host 'Detected HID mouse collections:' -ForegroundColor Cyan
 for ($i = 0; $i -lt $devices.Count; $i++) {
     $device = $devices[$i]
     $product = if ([string]::IsNullOrWhiteSpace($device.Product)) { '(no product string)' } else { $device.Product }
-    Write-Host ('[{0}]  VID:PID {1:X4}:{2:X4}  v{3:X4}  report {4} B  {5}' -f $i, $device.Vid, $device.Pid, $device.Version, $device.InputReportBytes, $product)
+    Write-Host ('[{0}]  VID:PID {1:X4}:{2:X4}  v{3:X4}  report {4} B  {5}  {6}' -f $i, $device.Vid, $device.Pid, $device.Version, $device.InputReportBytes, $product, $device.Path)
 }
 
 if ($Index -lt 0) {

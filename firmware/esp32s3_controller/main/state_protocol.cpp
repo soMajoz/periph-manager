@@ -2704,12 +2704,16 @@ void send_profile_runtime_trace(bool include_records)
     const ProfileRuntimeTraceStats stats = profile_runtime_trace_stats();
     protocol_print("PM1 TRACE BEGIN enabled=%u shots=%" PRIu32
                    " dropped=%" PRIu32 " outputs=%" PRIu32
-                   " transport_failures=%" PRIu32 " sum_x=%" PRId64
-                   " sum_y=%" PRId64 " last_x=%d last_y=%d\n",
+                   " transport_failures=%" PRIu32 " physical=%" PRIu32
+                   " sum_x=%" PRId64 " sum_y=%" PRId64
+                   " physical_x=%" PRId64 " physical_y=%" PRId64
+                   " last_x=%d last_y=%d\n",
                    stats.enabled ? 1u : 0u, stats.shot_count,
                    stats.shot_dropped, stats.output_count,
-                   stats.output_transport_failures, stats.output_sum_x,
-                   stats.output_sum_y, static_cast<int>(stats.last_output_x),
+                   stats.output_transport_failures, stats.physical_count,
+                   stats.output_sum_x, stats.output_sum_y,
+                   stats.physical_sum_x, stats.physical_sum_y,
+                   static_cast<int>(stats.last_output_x),
                    static_cast<int>(stats.last_output_y));
     if (include_records) {
         ProfileRuntimeTraceShot shot = {};

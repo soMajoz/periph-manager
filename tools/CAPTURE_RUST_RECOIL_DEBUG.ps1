@@ -2,7 +2,7 @@ param(
     [string]$ComPort = 'COM11',
     [string]$RawInputTarget = 'VID_046D&PID_C08B&MI_00',
     [ValidateRange(5, 180)]
-    [int]$Seconds = 30,
+    [int]$Seconds = 60,
     [string]$OutputDirectory = ''
 )
 
@@ -80,10 +80,11 @@ try {
     $probeArgs = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $probeScript,
         '-RawInput', '-RawInputTarget', $RawInputTarget,
-        '-LogPath', $rawLog, '-Seconds', $Seconds
+        '-LogPath', $rawLog, '-Seconds', $Seconds,
+        '-UntilComboReleased'
     )
-    Write-Host "Capturing Windows Raw Input for $Seconds seconds. Filter: $RawInputTarget" -ForegroundColor Green
-    Write-Host 'Perform one short, repeatable Rust spray during this interval.' -ForegroundColor Yellow
+    Write-Host "Waiting for RMB+LMB, then capturing until both buttons are released (safety timeout: $Seconds seconds). Filter: $RawInputTarget" -ForegroundColor Green
+    Write-Host 'Release both buttons before starting; hold RMB+LMB for one short, repeatable Rust spray, then release both.' -ForegroundColor Yellow
     $startParameters = @{
         FilePath = $powershellExe
         ArgumentList = $probeArgs
@@ -121,6 +122,7 @@ try {
         "com_port=$ComPort"
         "raw_input_target=$RawInputTarget"
         "seconds=$Seconds"
+        "capture_window=RMB+LMB down through both buttons released"
         "windows_raw_input=$rawLog"
         "controller_trace=$traceLog"
     ) | Set-Content -LiteralPath $metaLog -Encoding UTF8

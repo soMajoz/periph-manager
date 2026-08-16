@@ -89,8 +89,11 @@ struct ProfileRuntimeTraceStats {
     uint32_t shot_dropped;
     uint32_t output_count;
     uint32_t output_transport_failures;
+    uint32_t physical_count;
     int64_t output_sum_x;
     int64_t output_sum_y;
+    int64_t physical_sum_x;
+    int64_t physical_sum_y;
     int16_t last_output_x;
     int16_t last_output_y;
 };
@@ -102,6 +105,7 @@ size_t profile_runtime_trace_shot_count();
 bool profile_runtime_trace_shot_at(size_t index, ProfileRuntimeTraceShot *output);
 void profile_runtime_trace_record_output(int64_t now_us, int16_t x, int16_t y,
                                          bool transport_ok);
+void profile_runtime_trace_record_physical(int64_t now_us, int16_t x, int16_t y);
 
 struct ProfileRuntimeKinematicBenchmark {
     uint32_t iterations;
