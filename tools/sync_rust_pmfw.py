@@ -58,6 +58,51 @@ JSON_WEAPONS = {
     "SKS": "rifle.sks",
 }
 
+
+def load_game_metadata(path: Path) -> dict[str, tuple[int, float]]:
+    """Read verifiable magazine/timing metadata from the installed Rust client.
+
+    The current client stores recoil as ranges/curves rather than a fixed
+    per-shot vector.  We therefore use this file only for the magazine size and
+    repeat delay here; the deterministic PMFW vectors remain sourced from the
+    canonical pattern file.
+    """
+    document = json.loads(path.read_text(encoding="utf-8-sig"))
+    profiles = document.get("profiles")
+    if not isinstance(profiles, list):
+        raise ValueError(f"{path}: profiles list is missing")
+    metadata: dict[str, tuple[int, float]] = {}
+    for item in profiles:
+        if not isinstance(item, dict) or not item.get("available_in_client_bundle", False):
+            continue
+        profile_id = item.get("profile_id")
+        if profile_id not in PROFILE_SOURCE:
+            continue
+        try:
+            magazine_size = int(item["magazine_size"])
+            repeat_delay_ms = float(item["repeat_delay_s"]) * 1000.0
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"{path}: invalid metadata for {profile_id!r}") from error
+        if magazine_size <= 0 or repeat_delay_ms <= 0.0:
+            raise ValueError(f"{path}: invalid magazine/timing for {profile_id!r}")
+        metadata[profile_id] = (magazine_size, repeat_delay_ms)
+    return metadata
+
+
+def resize_points(points: list[tuple[float, float]], shots: int) -> list[tuple[float, float]]:
+    """Match a legacy deterministic vector to the current magazine length.
+
+    Rust's current ``nopattern`` recoil is stochastic, so extending a legacy
+    vector with its final point is deliberately conservative: it preserves the
+    known trajectory and avoids inventing a fake lateral pattern for shots that
+    are not represented in the source table.
+    """
+    if not points or shots <= 0:
+        raise ValueError("cannot resize an empty recoil vector")
+    if len(points) >= shots:
+        return points[:shots]
+    return points + [points[-1]] * (shots - len(points))
+
 EXPECTED_MODIFIERS = {
     "BaseRecoilModifiers": {
         "weapon.mod.8x.scope": 1.5,
@@ -210,9 +255,24 @@ def validate_modifiers(path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("lua", type=Path, help="canonical Rust_Macro_Universal_Modules.lua")
+    parser.add_argument(
+        "lua",
+        type=Path,
+        nargs="?",
+        help="canonical Rust_Macro_Universal_Modules.lua",
+    )
     parser.add_argument("--json", type=Path, help="RecoilPatterns.json to override Lua patterns")
     parser.add_argument("--modifiers", type=Path, help="RecoilModifiers.json to validate runtime constants")
+    parser.add_argument(
+        "--game-recoil",
+        type=Path,
+        help="extracted rust-game-recoil.json for current magazine/timing metadata",
+    )
+    parser.add_argument(
+        "--game-only",
+        action="store_true",
+        help="update an existing PMFW using only --game-recoil metadata",
+    )
     parser.add_argument(
         "--package",
         type=Path,
@@ -221,6 +281,32 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="fail instead of updating a stale package")
     args = parser.parse_args()
 
+    if args.game_only:
+        if args.lua is not None or args.json or args.modifiers:
+            parser.error("--game-only cannot be combined with lua, --json or --modifiers")
+        if args.game_recoil is None:
+            parser.error("--game-only requires --game-recoil")
+        profiles = parse_pmfw(args.package)
+        game_metadata = load_game_metadata(args.game_recoil)
+        for profile in profiles:
+            metadata = game_metadata.get(profile.profile_id)
+            if metadata is None:
+                continue
+            profile.shots, profile.period_ms = metadata
+            profile.points = resize_points(profile.points, profile.shots)
+        updated = encode_pmfw(profiles)
+        current = args.package.read_bytes()
+        if updated == current:
+            print(f"PMFW already matches {args.game_recoil}")
+            return
+        if args.check:
+            raise SystemExit(f"PMFW does not match {args.game_recoil}")
+        args.package.write_bytes(updated)
+        print(f"Updated {args.package} from {args.game_recoil}: {len(current)} -> {len(updated)} bytes")
+        return
+
+    if args.lua is None:
+        parser.error("lua source is required unless --game-only is used")
     tables, metadata = parse_lua(args.lua)
 
     if args.json:
@@ -232,7 +318,9 @@ def main() -> None:
             points = [(float(point["x"]), float(point["y"])) for point in weapon["Pattern"]]
             shots = int(weapon["MaxAmmo"])
             period_ms = float(weapon["RepeatDelay"]) * 1000.0
-            if not points or shots != len(points) or period_ms <= 0.0:
+            if not points or period_ms <= 0.0 or (
+                args.game_recoil is None and shots != len(points)
+            ):
                 raise ValueError(
                     f"{profile_id}: invalid JSON metadata "
                     f"(shots={shots}, points={len(points)}, period_ms={period_ms})"
@@ -252,12 +340,21 @@ def main() -> None:
         table_index, _ = PROFILE_SOURCE[profile.profile_id]
         shots, period_ms, attack_ms = metadata[profile.profile_id]
         points = tables[table_index]
-        if shots != len(points):
+        if shots != len(points) and args.game_recoil is None:
             raise ValueError(f"{profile.profile_id}: {shots} shots but {len(points)} source vectors")
         profile.shots = shots
         profile.period_ms = period_ms
         profile.attack_ms = attack_ms
         profile.points = points
+
+    if args.game_recoil:
+        game_metadata = load_game_metadata(args.game_recoil)
+        for profile in profiles:
+            game_values = game_metadata.get(profile.profile_id)
+            if game_values is None:
+                continue
+            profile.shots, profile.period_ms = game_values
+            profile.points = resize_points(profile.points, profile.shots)
 
     updated = encode_pmfw(profiles)
     current = args.package.read_bytes()

@@ -2982,7 +2982,14 @@ impl PeriphDashboard {
             sensitivity: self.saved_control.control.sensitivity,
             ads_sensitivity: self.saved_control.control.ads_sensitivity,
             fov: self.saved_control.control.fov,
-            crouch: self.saved_control.control.crouch_enabled,
+            // `crouch_enabled` only enables the modifier; it does not mean the
+            // player is currently crouching.  Mirror the controller's runtime
+            // stance so the viewer and the executed trajectory use the same
+            // recoil scale.
+            crouch: self
+                .runtime_status
+                .as_ref()
+                .is_some_and(|status| status.crouching || status.keyboard_crouch),
             // The controller executes the advanced Rust kinematic curve.  The
             // desktop uses the same mode only for previews and never for
             // autonomous input generation.

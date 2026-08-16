@@ -45,7 +45,12 @@ object PatternPreviewBuilder {
     private const val SEMI_AUTO_WIND_SCALE = 0.90f
     private const val SEMI_AUTO_WIND_X_SCALE = 0.80f
 
-    fun build(profile: FirmwareProfile, params: Map<String, String>, seed: UInt): PatternPreviewModel? {
+    fun build(
+        profile: FirmwareProfile,
+        params: Map<String, String>,
+        seed: UInt,
+        crouching: Boolean? = null,
+    ): PatternPreviewModel? {
         if (profile.points.isEmpty()) return null
         val keyBase = "w_${profile.id.replace(' ', '_')}"
         val extended = params["${keyBase}_extmag"].asBool()
@@ -62,8 +67,8 @@ object PatternPreviewBuilder {
             (if (params["${keyBase}_burst"].asBool()) 0.70f else 1f) *
             (if (params["${keyBase}_gas"].asBool()) 1.20f else 1f)
         val periodMs = max(1f, kotlin.math.round(profile.shotPeriodMs * timingMultiplier))
-        val vanilla = buildTrack(profile, params, bullets, periodMs, emptyList())
-        val randomized = buildTrack(profile, params, bullets, periodMs, spray)
+        val vanilla = buildTrack(profile, params, bullets, periodMs, emptyList(), crouching)
+        val randomized = buildTrack(profile, params, bullets, periodMs, spray, crouching)
         return PatternPreviewModel(
             profileLabel = profile.label,
             shotPeriodMs = periodMs,
@@ -79,6 +84,7 @@ object PatternPreviewBuilder {
         bullets: Int,
         periodMs: Float,
         spray: List<SprayPoint>,
+        crouching: Boolean?,
     ): PatternPreviewTrack {
         val keyBase = "w_${profile.id.replace(' ', '_')}"
         val sensitivity = max(0.01f, params["sensitivity"]?.toFloatOrNull() ?: 0.7f)
@@ -90,7 +96,9 @@ object PatternPreviewBuilder {
         var recoilMultiplier = if (muzzle.equals("Muzzle Brake", true)) 0.5f else 1f
         if (params["${keyBase}_burst"].asBool()) recoilMultiplier *= 0.65f
         if (params["${keyBase}_gas"].asBool()) recoilMultiplier *= 1.10f
-        val crouch = params["crouch_enabled"].asBool(default = true)
+        // The feature toggle only enables the crouch modifier.  The actual
+        // stance comes from the live runtime snapshot when available.
+        val crouch = crouching ?: params["crouch_enabled"].asBool(default = true)
         val stanceMultiplier = if (crouch) 0.5f else 1f
         val coefficient = stanceMultiplier * sightMultiplier(profile.id, sight) * recoilMultiplier / divisor
 

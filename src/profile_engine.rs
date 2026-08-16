@@ -732,4 +732,18 @@ mod tests {
             .any(|id| id.eq_ignore_ascii_case("T1_SMG")));
         assert_eq!(engine.profile_ids().len(), 17);
     }
+
+    #[test]
+    fn checked_in_package_uses_current_rust_magazine_lengths() {
+        let engine = engine();
+        for (profile_id, expected_shots) in [
+            ("Custom SMG", 30_u16),
+            ("T1_SMG", 18_u16),
+            ("SKS", 15_u16),
+        ] {
+            let profile = engine.profile(profile_id).expect("profile in PMFW");
+            assert_eq!(profile.shots, expected_shots, "{profile_id} magazine size");
+            assert_eq!(profile.points.len(), expected_shots as usize, "{profile_id} vector length");
+        }
+    }
 }

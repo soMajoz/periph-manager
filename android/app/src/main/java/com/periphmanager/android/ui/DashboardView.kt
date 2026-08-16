@@ -495,11 +495,12 @@ class DashboardView(context: Context) : View(context) {
 
     private fun ensurePatternPreview(force: Boolean = false) {
         val profile = profiles().firstOrNull { sameProfile(it.id, activeProfileId()) }
-        val signature = "${profile?.id}:${snapshot.params.hashCode()}:${snapshot.firmware?.sizeBytes}"
+        val runtimeCrouching = snapshot.runtime?.let { it.crouching || it.keyboardCrouch } ?: false
+        val signature = "${profile?.id}:${snapshot.params.hashCode()}:${snapshot.firmware?.sizeBytes}:$runtimeCrouching"
         if (!force && signature == patternViewerSignature) return
         patternViewerSignature = signature
         patternPreview = profile?.let {
-            PatternPreviewBuilder.build(it, snapshot.params, patternViewerSeed)
+            PatternPreviewBuilder.build(it, snapshot.params, patternViewerSeed, runtimeCrouching)
         }
     }
 

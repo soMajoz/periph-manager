@@ -90,6 +90,27 @@ class PatternPreviewModelTest {
     }
 
     @Test
+    fun liveStanceOverridesTheModifierEnableFlag() {
+        val canonical = profile.copy(
+            shots = 1,
+            patternPoints = 1,
+            points = listOf(FirmwareVectorPoint(0f, -3f)),
+        )
+        val preview = PatternPreviewBuilder.build(
+            canonical,
+            params + mapOf(
+                "sensitivity" to "1",
+                "ads_sensitivity" to "1",
+                "fov" to "100",
+                "crouch_enabled" to "1",
+            ),
+            1u,
+            crouching = false,
+        )!!
+        assertEquals(33f, preview.vanilla.shots.single().y)
+    }
+
+    @Test
     fun semiAutoKeepsShotEndpointsLaterallyStableButHasReturningMicroMotion() {
         val semiAuto = profile.copy(
             id = "SKS",
