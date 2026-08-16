@@ -189,6 +189,7 @@ int64_t synthetic_click_period_us = 0;
 uint32_t synthetic_click_sequence = 0;
 uint32_t synthetic_click_rng_state = 0;
 bool trace_enabled = false;
+bool trace_capture_active = false;
 ProfileRuntimeTraceShot trace_shots[TRACE_SHOT_CAPACITY] = {};
 size_t trace_shot_start = 0;
 size_t trace_shot_count = 0;
@@ -716,7 +717,7 @@ void trace_record_shot(int64_t now_us, const ProfileDefinition &profile,
                        int32_t delta_x, int32_t delta_y,
                        const RandomizedEndpointOffset &endpoint,
                        uint16_t smoothing_ticks) {
-    if (!trace_enabled) return;
+    if (!trace_enabled || !trace_capture_active) return;
     ProfileRuntimeTraceShot record = {
         static_cast<uint32_t>(now_us), spray_sequence, bullet_index,
         smoothing_ticks, static_cast<uint8_t>(stance),
@@ -1267,6 +1268,7 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
 void profile_runtime_trace_enable(bool enabled) {
     portENTER_CRITICAL(&profile_runtime_mux);
     trace_enabled = enabled;
+    if (!enabled) trace_capture_active = false;
     portEXIT_CRITICAL(&profile_runtime_mux);
 }
 
@@ -1284,6 +1286,7 @@ void profile_runtime_trace_clear() {
     trace_physical_sum_y = 0;
     trace_last_output_x = 0;
     trace_last_output_y = 0;
+    trace_capture_active = false;
     portEXIT_CRITICAL(&profile_runtime_mux);
 }
 
@@ -1329,7 +1332,7 @@ bool profile_runtime_trace_shot_at(size_t index, ProfileRuntimeTraceShot *output
 void profile_runtime_trace_record_output(int64_t now_us, int16_t x, int16_t y,
                                          bool transport_ok) {
     portENTER_CRITICAL(&profile_runtime_mux);
-    if (trace_enabled) {
+    if (trace_enabled && trace_capture_active) {
         ++trace_output_count;
         trace_output_sum_x += x;
         trace_output_sum_y += y;
@@ -1341,9 +1344,36 @@ void profile_runtime_trace_record_output(int64_t now_us, int16_t x, int16_t y,
     portEXIT_CRITICAL(&profile_runtime_mux);
 }
 
+void profile_runtime_trace_update_capture_window(uint8_t buttons) {
+    const bool combo_pressed = (buttons & 0x03u) == 0x03u;
+    portENTER_CRITICAL(&profile_runtime_mux);
+    if (!trace_enabled) {
+        trace_capture_active = false;
+    } else if (combo_pressed) {
+        if (!trace_capture_active) {
+            trace_shot_start = 0;
+            trace_shot_count = 0;
+            trace_shot_dropped = 0;
+            trace_output_count = 0;
+            trace_output_transport_failures = 0;
+            trace_physical_count = 0;
+            trace_output_sum_x = 0;
+            trace_output_sum_y = 0;
+            trace_physical_sum_x = 0;
+            trace_physical_sum_y = 0;
+            trace_last_output_x = 0;
+            trace_last_output_y = 0;
+            trace_capture_active = true;
+        }
+    } else {
+        trace_capture_active = false;
+    }
+    portEXIT_CRITICAL(&profile_runtime_mux);
+}
+
 void profile_runtime_trace_record_physical(int64_t now_us, int16_t x, int16_t y) {
     portENTER_CRITICAL(&profile_runtime_mux);
-    if (trace_enabled) {
+    if (trace_enabled && trace_capture_active) {
         ++trace_physical_count;
         trace_physical_sum_x += x;
         trace_physical_sum_y += y;

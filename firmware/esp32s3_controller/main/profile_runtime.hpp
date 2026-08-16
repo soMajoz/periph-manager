@@ -105,6 +105,9 @@ size_t profile_runtime_trace_shot_count();
 bool profile_runtime_trace_shot_at(size_t index, ProfileRuntimeTraceShot *output);
 void profile_runtime_trace_record_output(int64_t now_us, int16_t x, int16_t y,
                                          bool transport_ok);
+// Starts a fresh trace window while physical RMB+LMB are held. The command
+// trace remains armed between captures, but counters are ignored outside it.
+void profile_runtime_trace_update_capture_window(uint8_t buttons);
 void profile_runtime_trace_record_physical(int64_t now_us, int16_t x, int16_t y);
 
 struct ProfileRuntimeKinematicBenchmark {

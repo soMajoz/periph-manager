@@ -1772,6 +1772,7 @@ static void process_physical_mouse_runtime(MouseEvent &event)
     } else if (event.pan > 0) {
         state_protocol_capture_physical_source(PM_GAMEPAD_SOURCE_WHEEL_RIGHT);
     }
+    profile_runtime_trace_update_capture_window(event.buttons);
     profile_runtime_trace_record_physical(event.received_us, event.x, event.y);
     const bool apex_active = state_protocol_active_game() != nullptr &&
                              state_protocol_active_game()[0] == 'A';
