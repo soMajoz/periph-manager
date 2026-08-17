@@ -18,6 +18,7 @@ import com.periphmanager.android.transport.ControllerContext
 import com.periphmanager.android.transport.ControllerInputMode
 import com.periphmanager.android.transport.FirmwareProfile
 import com.periphmanager.android.transport.BleUiState
+import com.periphmanager.android.transport.RustModuleCompatibility
 import com.periphmanager.android.transport.SessionConsoleEntry
 import com.periphmanager.android.transport.SessionConsoleKind
 import org.json.JSONArray
@@ -1226,7 +1227,9 @@ class DashboardView(
 
     private fun moduleAvailability(profileId: String): ModuleAvailability {
         snapshot.firmware?.profiles?.firstOrNull { sameProfile(it.id, profileId) }?.let {
-            return moduleAvailabilityFromCapabilities(it.capabilities)
+            return moduleAvailabilityFromCapabilities(
+                RustModuleCompatibility.restrict(it.id, it.capabilities),
+            )
         }
 
         // Unknown profiles are intentionally conservative: only the persisted
