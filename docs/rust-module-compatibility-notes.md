@@ -25,7 +25,14 @@ item находится в `Bundles/items/weapon.mod.simplesight.json`:
 добавлять второй самостоятельный Handmade-модуль.
 
 Контроллер принимает оба значения (`Simple Sight` для старых клиентов и
-`Simple Handmade Sight` для текущего UI) и сводит их к одному `SIMPLE_SIGHT`.
+`Simple Handmade Sight` для текущего UI), а также старый alias `Handmade`, и
+сводит их к одному `SIMPLE_SIGHT`. В UI отображается только один пункт:
+`Simple Handmade Sight`.
+
+`weapon.mod.small.scope` — это не отдельный «Small Scope» в терминологии игры,
+а item с именем `8x Zoom Scope`. `weapon.mod.8x.scope` — отдельный
+`Variable Zoom Scope` с переменным увеличением. Старые строки `Small Scope`,
+`X8 Scope` и `X16 Scope` сохраняются только как aliases для совместимости.
 
 ## Идентификаторы профилей
 

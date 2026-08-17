@@ -1246,8 +1246,7 @@ class DashboardView(
             if (capabilities and (CAP_HOLOSIGHT or CAP_SIMPLE_SIGHT or CAP_SMALL_SCOPE or CAP_X8_SCOPE or CAP_X16_SCOPE or CAP_HANDMADE_SIGHT) != 0) add("None")
             if (capabilities and CAP_HOLOSIGHT != 0) add("Holosight")
             if (capabilities and CAP_SIMPLE_SIGHT != 0) add("Simple Handmade Sight")
-            if (capabilities and CAP_SMALL_SCOPE != 0) add("Small Scope")
-            if (capabilities and CAP_HANDMADE_SIGHT != 0) add("Handmade")
+            if (capabilities and CAP_SMALL_SCOPE != 0) add("8x Zoom Scope")
             if (capabilities and CAP_X8_SCOPE != 0) add("X8 Scope")
             if (capabilities and CAP_X16_SCOPE != 0) add("X16 Scope")
         }

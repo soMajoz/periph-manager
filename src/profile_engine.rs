@@ -440,10 +440,7 @@ fn module_availability_from_capabilities(capabilities: u16) -> ModuleAvailabilit
         sights.push("Simple Handmade Sight");
     }
     if capabilities & SMALL != 0 {
-        sights.push("Small Scope");
-    }
-    if capabilities & HANDMADE != 0 {
-        sights.push("Handmade");
+        sights.push("8x Zoom Scope");
     }
     if capabilities & X8 != 0 {
         sights.push("X8 Scope");
@@ -483,7 +480,7 @@ fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: 
     match sight {
         "Holosight" => 1.2,
         "Simple Sight" | "Simple Handmade Sight" | "Handmade" => 0.8,
-        "Small Scope" => 3.8 * MAGNIFIED_SCOPE_RECOIL_SCALE,
+        "Small Scope" | "8x Zoom Scope" => 3.8 * MAGNIFIED_SCOPE_RECOIL_SCALE,
         "X8 Scope" => {
             if matches!(profile_id, "LR300" | "MP5A4" | "M249") {
                 6.9 * MAGNIFIED_SCOPE_RECOIL_SCALE
@@ -543,7 +540,8 @@ mod tests {
                 .expect("automatic weapon module availability");
             assert!(!availability.burst && !availability.gas);
             assert!(availability.sights.contains(&"Simple Handmade Sight"));
-            assert!(availability.sights.contains(&"Small Scope"));
+            assert!(!availability.sights.contains(&"Handmade"));
+            assert!(availability.sights.contains(&"8x Zoom Scope"));
         }
     }
 

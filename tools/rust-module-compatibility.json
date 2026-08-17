@@ -3,7 +3,9 @@
   "rust_build": "2632.287.1 (2026-08-07)",
   "generated_from": "C:/RustServer/rustds/server/compat_probe2/logs/rust_module_compatibility.json",
   "display_names": {
-    "weapon.mod.simplesight": "Simple Handmade Sight"
+    "weapon.mod.simplesight": "Simple Handmade Sight",
+    "weapon.mod.small.scope": "8x Zoom Scope",
+    "weapon.mod.8x.scope": "Variable Zoom Scope"
   },
   "profile_id_aliases": {
     "AK-47": "AK47",
