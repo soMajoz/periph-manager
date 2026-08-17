@@ -3077,7 +3077,7 @@ impl PeriphDashboard {
             Ok(_) => {
                 self.binding_capture = Some(target);
                 self.binding_message =
-                    "Press a key on the keyboard connected to the controller hub.".to_string();
+                    "Press a key or mouse button connected to the controller hub.".to_string();
             }
             Err(error) => {
                 self.binding_capture = None;

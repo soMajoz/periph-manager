@@ -147,8 +147,9 @@ void state_protocol_mark_runtime_changed();
 void state_protocol_mark_parameter_changed(const char *key, const char *value);
 void state_protocol_mark_metadata_changed(const char *changed);
 void state_protocol_mark_host_changed();
-// Offers a physical key-down edge to an armed controller-side binding
-// capture. The event is copied and emitted later by the background task.
+// Offers a physical key-down/mouse-button edge to an armed controller-side
+// binding capture. The event is copied and emitted later by the background
+// task.
 void state_protocol_capture_physical_binding(uint8_t usage, const char *label);
 void state_protocol_capture_physical_source(uint16_t source);
 void state_protocol_flush_events();

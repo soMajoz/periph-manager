@@ -16,9 +16,10 @@ static CONTROLLER_BUS: OnceLock<SharedBus> = OnceLock::new();
 
 /// Coordinates controller-owned physical-key capture with the UI.
 ///
-/// Keyboard state is deliberately not observed on Windows. The ESP32-S3 sees
-/// the keyboard attached to its hub, applies runtime bindings locally and
-/// emits a tokenized capture event only while a client has armed capture.
+/// Keyboard and mouse state is deliberately not observed on Windows. The
+/// ESP32-S3 sees the physical HID devices attached to its hub, applies runtime
+/// bindings locally and emits a tokenized capture event only while a client
+/// has armed capture.
 pub struct EventDispatcher;
 
 impl EventDispatcher {

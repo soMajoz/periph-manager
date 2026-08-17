@@ -286,7 +286,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         var completed = false
         val dialog = AlertDialog.Builder(this)
             .setTitle(title)
-            .setMessage("Press a key on the physical keyboard connected to the controller USB hub.")
+            .setMessage("Press a key or mouse button connected to the controller USB hub.")
             .setNeutralButton("CLEAR") { _, _ ->
                 completed = true
                 repository.cancelBindCapture()

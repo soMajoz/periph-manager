@@ -1758,6 +1758,16 @@ static void process_physical_mouse_runtime(MouseEvent &event)
         event.buttons & static_cast<uint8_t>(~previous_buttons));
     for (uint8_t bit = 0; bit < 8; ++bit) {
         if ((pressed_buttons & static_cast<uint8_t>(1U << bit)) != 0) {
+            // Legacy string binding capture used to listen only to the
+            // keyboard path. Mouse buttons are physical HID inputs too, and
+            // must be offered to the same capture session so a lost ADS or
+            // profile bind can be restored as "Mouse Right", "Mouse 4", etc.
+            static const char *const labels[] = {
+                "Mouse Left", "Mouse Right", "Mouse Middle", "Mouse 4",
+                "Mouse 5", "Mouse 6", "Mouse 7", "Mouse 8",
+            };
+            const uint8_t button = static_cast<uint8_t>(bit + 1U);
+            state_protocol_capture_physical_binding(button, labels[bit]);
             state_protocol_capture_physical_source(
                 static_cast<uint16_t>(PM_GAMEPAD_SOURCE_MOUSE_BUTTON_1 + bit));
         }
