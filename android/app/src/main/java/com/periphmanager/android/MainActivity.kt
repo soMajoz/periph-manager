@@ -15,6 +15,7 @@ import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.Toast
 import com.periphmanager.android.state.DeviceRepository
+import com.periphmanager.android.state.CalibrationStore
 import com.periphmanager.android.transport.Pm1Client
 import com.periphmanager.android.transport.BlePm1Transport
 import com.periphmanager.android.transport.BleUiState
@@ -33,6 +34,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
     private lateinit var connectionStore: BleConnectionStore
     private lateinit var bleTransport: BlePm1Transport
     private lateinit var sessionConsole: SessionConsole
+    private lateinit var calibrationStore: CalibrationStore
 
     private var pendingFirmware: ByteArray? = null
     private var pendingDocumentBytes: ByteArray? = null
@@ -45,7 +47,8 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         window.decorView.setBackgroundColor(0xFF070B13.toInt())
         
         connectionStore = BleConnectionStore(this)
-        dashboard = DashboardView(this)
+        calibrationStore = CalibrationStore(this)
+        dashboard = DashboardView(this, calibrationStore)
         dashboard.setConnectionMode(connectionStore.mode())
         dashboard.onAction = { action -> handleAction(action) }
         val scroll = ScrollView(this).apply {
@@ -59,9 +62,9 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         sessionConsole = SessionConsole().also { log ->
             log.onChanged = { entries -> runOnUiThread { dashboard.setConsoleEntries(entries) } }
         }
-        repository = DeviceRepository(sessionConsole) { snapshot ->
+        repository = DeviceRepository(sessionConsole, { snapshot ->
             runOnUiThread { dashboard.render(snapshot) }
-        }
+        }, calibrationStore)
         usbTransport = UsbCh343Transport(this, this)
         bleTransport = BlePm1Transport(this, connectionStore, this)
         
@@ -142,6 +145,23 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             is DashboardView.Action.ChooseProfileParam -> chooseProfileValue(action)
             is DashboardView.Action.ChooseParam -> chooseValue(action)
             is DashboardView.Action.ToggleProfileParam -> repository.toggleProfileParameter(action.profileId, action.field)
+            is DashboardView.Action.AdjustCalibration -> repository.setRecoilCalibration(
+                action.profileId,
+                action.sight,
+                action.muzzle,
+                calibrationStore.adjust(action.profileId, action.sight, action.muzzle, action.delta),
+            )
+            is DashboardView.Action.ResetCalibration -> repository.setRecoilCalibration(
+                action.profileId,
+                action.sight,
+                action.muzzle,
+                calibrationStore.reset(action.profileId, action.sight, action.muzzle),
+            )
+            DashboardView.Action.ExportCalibration -> createDocument(
+                calibrationStore.exportJson().toByteArray(Charsets.UTF_8),
+                "application/json",
+                "rust-recoil-calibration.json",
+            )
             is DashboardView.Action.Tab -> Unit
             is DashboardView.Action.Connection -> selectConnectionMode(action.mode)
             is DashboardView.Action.Context -> repository.selectContext(action.context)

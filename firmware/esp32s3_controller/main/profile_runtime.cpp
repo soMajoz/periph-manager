@@ -77,6 +77,7 @@ struct ProfileOptions {
     bool gas = false;
     bool extended_mags = false;
     bool auto_clicker = false;
+    float recoil_scale = 1.0f;
     float hipfire_multiplier = 1.0f;
 };
 
@@ -794,6 +795,10 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_u
     if (profile.options.muzzle == Brake) recoil_multiplier *= 0.5f;
     if (profile.options.burst) recoil_multiplier *= 0.65f;
     if (profile.options.gas) recoil_multiplier *= 1.10f;
+    // Android calibration is a final per-profile/module correction.  The
+    // phone selects the value for the active sight/muzzle combination and
+    // sends it as `w_<profile>_calib` without changing the canonical table.
+    recoil_multiplier *= profile.options.recoil_scale;
     // SARA-backed PMFW points are its no-module standing vectors. The
     // synchronizer applies SARA's q=2/r=1.98 standing factors to raw
     // qwnvnw473 values; the existing 0.5 crouch factor restores the
@@ -1169,6 +1174,8 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
             profile.options.extended_mags = parse_bool(value, profile.options.extended_mags);
         } else if (strcmp(field, "clicker") == 0 && profile.semi_auto) {
             profile.options.auto_clicker = parse_bool(value, profile.options.auto_clicker);
+        } else if (strcmp(field, "calib") == 0) {
+            profile.options.recoil_scale = fminf(2.5f, fmaxf(0.25f, parse_float(value, profile.options.recoil_scale)));
         } else if (strcmp(field, "hipfire") == 0) {
             profile.options.hipfire_multiplier = fminf(3.0f, fmaxf(0.1f, parse_float(value, profile.options.hipfire_multiplier)));
         }

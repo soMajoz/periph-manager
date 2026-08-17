@@ -96,6 +96,7 @@ object PatternPreviewBuilder {
         var recoilMultiplier = if (muzzle.equals("Muzzle Brake", true)) 0.5f else 1f
         if (params["${keyBase}_burst"].asBool()) recoilMultiplier *= 0.65f
         if (params["${keyBase}_gas"].asBool()) recoilMultiplier *= 1.10f
+        recoilMultiplier *= (params["${keyBase}_calib"]?.toFloatOrNull() ?: 1f).coerceIn(0.25f, 2.5f)
         // The feature toggle only enables the crouch modifier.  The actual
         // stance comes from the live runtime snapshot when available.
         val crouch = crouching ?: params["crouch_enabled"].asBool(default = true)

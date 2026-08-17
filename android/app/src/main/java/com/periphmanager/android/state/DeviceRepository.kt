@@ -79,6 +79,7 @@ data class ApexRuntimeState(
 class DeviceRepository(
     private val console: SessionConsole,
     private val onChanged: (DeviceSnapshot) -> Unit,
+    private val calibrationStore: CalibrationStore? = null,
 ) : Closeable {
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private var client: Pm1Client? = null
@@ -384,6 +385,17 @@ class DeviceRepository(
         } else {
             writeParameter(profileKey(profileId, field), value)
         }
+        if (field == "sight" || field == "muzzle") {
+            val sight = if (field == "sight") value else snapshot.params[profileKey(profileId, "sight")] ?: "None"
+            val muzzle = if (field == "muzzle") value else snapshot.params[profileKey(profileId, "muzzle")] ?: "None"
+            applyStoredCalibration(profileId, sight, muzzle)
+        }
+    }
+
+    /** Apply the Android calibration for the active sight/muzzle combination. */
+    fun setRecoilCalibration(profileId: String, sight: String, muzzle: String, value: Float) = enqueueWrite {
+        val normalized = calibrationStore?.set(profileId, sight, muzzle, value) ?: value.coerceIn(0.25f, 2.5f)
+        writeParameter(profileKey(profileId, "calib"), formatCalibration(normalized))
     }
 
     fun toggleProfileParameter(profileId: String, field: String) = enqueueWrite {
@@ -871,6 +883,12 @@ class DeviceRepository(
         if (profileId != null) {
             val batch = ControllerProfileEditor.activationBatch(snapshot.params, profileId)
             batch.forEach { (key, value) -> writeParameter(key, value) }
+            val values = batch.toMap()
+            applyStoredCalibration(
+                profileId,
+                values[profileKey(profileId, "sight")] ?: "None",
+                values[profileKey(profileId, "muzzle")] ?: "None",
+            )
         }
         val continueDraining = synchronized(this) {
             if (pendingProfileId == null) {
@@ -1013,6 +1031,13 @@ class DeviceRepository(
                 gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                 lastError = null,
             ))
+            runtime?.activeProfile?.takeIf { it.isNotBlank() }?.let { profileId ->
+                applyStoredCalibration(
+                    profileId,
+                    params[profileKey(profileId, "sight")] ?: "None",
+                    params[profileKey(profileId, "muzzle")] ?: "None",
+                )
+            }
         } catch (error: Exception) {
             console.push(SessionConsoleKind.ERROR, error.message ?: "controller read failed")
             publish(snapshot.copy(
@@ -1297,6 +1322,16 @@ class DeviceRepository(
         snapshot = next
         onChanged(next)
     }
+
+    private fun applyStoredCalibration(profileId: String, sight: String, muzzle: String) {
+        val store = calibrationStore ?: return
+        writeParameter(
+            profileKey(profileId, "calib"),
+            formatCalibration(store.multiplier(profileId, sight, muzzle)),
+        )
+    }
+
+    private fun formatCalibration(value: Float): String = "%.4f".format(java.util.Locale.US, value)
 
     override fun close() {
         worker.execute { client?.close(); client = null }

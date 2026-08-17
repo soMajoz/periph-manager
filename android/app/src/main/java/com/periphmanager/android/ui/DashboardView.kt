@@ -11,6 +11,7 @@ import android.view.MotionEvent
 import android.view.View
 import com.periphmanager.android.BleConnectionMode
 import com.periphmanager.android.state.DeviceSnapshot
+import com.periphmanager.android.state.CalibrationStore
 import com.periphmanager.android.state.GamepadMappingSnapshot
 import com.periphmanager.android.transport.GamepadCaptureEvent
 import com.periphmanager.android.transport.ControllerContext
@@ -28,7 +29,10 @@ import java.util.Locale
  * single Canvas view to keep rendering predictable on API 23-35; the parent
  * ScrollView provides access to the long profile/control cards on small phones.
  */
-class DashboardView(context: Context) : View(context) {
+class DashboardView(
+    context: Context,
+    private val calibrationStore: CalibrationStore = CalibrationStore(context),
+) : View(context) {
     private data class ModuleAvailability(
         val sights: List<String>,
         val muzzles: List<String>,
@@ -58,6 +62,18 @@ class DashboardView(context: Context) : View(context) {
             val options: List<String>,
         ) : Action
         data class ToggleProfileParam(val profileId: String, val field: String) : Action
+        data class AdjustCalibration(
+            val profileId: String,
+            val sight: String,
+            val muzzle: String,
+            val delta: Float,
+        ) : Action
+        data class ResetCalibration(
+            val profileId: String,
+            val sight: String,
+            val muzzle: String,
+        ) : Action
+        data object ExportCalibration : Action
         data class Tab(val page: Page) : Action
         data class Context(val context: ControllerContext) : Action
         data class Connection(val mode: BleConnectionMode) : Action
@@ -369,7 +385,7 @@ class DashboardView(context: Context) : View(context) {
             if (profile?.semiAuto == true) add("clicker")
             add("hipfire")
         }
-        val height = dp((88 + fields.size * 35).toFloat())
+        val height = dp((168 + fields.size * 35).toFloat())
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "ACTIVE PROFILE MODULES", x + dp(14f), y + dp(25f))
         if (profile == null) {
@@ -394,6 +410,45 @@ class DashboardView(context: Context) : View(context) {
                 button(canvas, RectF(x + width - dp(156f), rowY + dp(3f), x + width - dp(12f), rowY + dp(31f)), if (value == "1") "ON" else "OFF", Action.ToggleProfileParam(profile.id, field), value == "1")
             }
         }
+        val sight = profileModuleValue(profile.id, "sight")
+        val muzzle = profileModuleValue(profile.id, "muzzle")
+        val calibrationY = y + dp(68f + fields.size * 35f)
+        val calibration = calibrationStore.multiplier(profile.id, sight, muzzle)
+        text(canvas, "Recoil multiplier", x + dp(14f), calibrationY + dp(21f), 12f, TEXT, false)
+        button(
+            canvas,
+            RectF(x + width - dp(190f), calibrationY + dp(3f), x + width - dp(145f), calibrationY + dp(31f)),
+            "−",
+            Action.AdjustCalibration(profile.id, sight, muzzle, -0.05f),
+        )
+        button(
+            canvas,
+            RectF(x + width - dp(140f), calibrationY + dp(3f), x + width - dp(67f), calibrationY + dp(31f)),
+            String.format(Locale.US, "%.2fx", calibration),
+            Action.ResetCalibration(profile.id, sight, muzzle),
+            calibration == 1.0f,
+        )
+        button(
+            canvas,
+            RectF(x + width - dp(62f), calibrationY + dp(3f), x + width - dp(12f), calibrationY + dp(31f)),
+            "+",
+            Action.AdjustCalibration(profile.id, sight, muzzle, 0.05f),
+        )
+        text(
+            canvas,
+            "$sight · $muzzle",
+            x + dp(14f),
+            calibrationY + dp(34f),
+            9f,
+            MUTED,
+            false,
+        )
+        button(
+            canvas,
+            RectF(x + dp(12f), calibrationY + dp(45f), x + width - dp(12f), calibrationY + dp(78f)),
+            "EXPORT CALIBRATION JSON",
+            Action.ExportCalibration,
+        )
         return y + height
     }
 
