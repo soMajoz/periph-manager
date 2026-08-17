@@ -1243,12 +1243,14 @@ class DashboardView(
 
     private fun moduleAvailabilityFromCapabilities(capabilities: Int): ModuleAvailability {
         val sights = buildList {
-            if (capabilities and (CAP_HOLOSIGHT or CAP_SIMPLE_SIGHT or CAP_SMALL_SCOPE or CAP_X8_SCOPE or CAP_X16_SCOPE or CAP_HANDMADE_SIGHT) != 0) add("None")
+            val scopeCapabilities = CAP_SMALL_SCOPE or CAP_X8_SCOPE or CAP_X16_SCOPE
+            if (capabilities and (CAP_HOLOSIGHT or CAP_SIMPLE_SIGHT or scopeCapabilities or CAP_HANDMADE_SIGHT) != 0) add("None")
             if (capabilities and CAP_HOLOSIGHT != 0) add("Holosight")
-            if (capabilities and CAP_SIMPLE_SIGHT != 0) add("Simple Handmade Sight")
-            if (capabilities and CAP_SMALL_SCOPE != 0) add("8x Zoom Scope")
-            if (capabilities and CAP_X8_SCOPE != 0) add("X8 Scope")
-            if (capabilities and CAP_X16_SCOPE != 0) add("X16 Scope")
+            if (capabilities and (CAP_SIMPLE_SIGHT or CAP_HANDMADE_SIGHT) != 0) add("Handmade Sight")
+            if (capabilities and scopeCapabilities != 0) {
+                add("X8 Scope")
+                add("X16 Scope")
+            }
         }
         return ModuleAvailability(
             sights = sights,
@@ -1274,7 +1276,7 @@ class DashboardView(
             "silencer" -> if (snapshot.params["${keyBase}_muzzle"].isSilencerValue()) "1" else "0"
             "muzzle_boost" -> if (snapshot.params["${keyBase}_muzzle"].equals("Muzzle Boost", true)) "1" else "0"
             "sight" -> {
-                val sight = snapshot.params["${keyBase}_sight"] ?: defaultProfileValue(field)
+                val sight = canonicalSight(snapshot.params["${keyBase}_sight"] ?: defaultProfileValue(field))
                 sight.takeIf { it in moduleAvailability(profileId).sights } ?: "None"
             }
             "muzzle" -> {
@@ -1287,6 +1289,12 @@ class DashboardView(
 
     private fun String?.isSilencerValue(): Boolean = this.equals("Silencer", true) ||
         this.equals("Oil Silencer", true) || this.equals("Soda Silencer", true)
+
+    private fun canonicalSight(value: String): String = when (value.lowercase()) {
+        "simple sight", "simple handmade sight", "handmade" -> "Handmade Sight"
+        "small scope", "8x zoom scope", "variable zoom scope" -> "X8 Scope"
+        else -> value
+    }
 
     private fun boolParam(key: String): Boolean = snapshot.params[key] == "1" || snapshot.params[key].equals("true", true)
 

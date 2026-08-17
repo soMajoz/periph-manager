@@ -429,23 +429,19 @@ fn module_availability_from_capabilities(capabilities: u16) -> ModuleAvailabilit
     const GAS: u16 = 1 << 10;
     const EXTENDED: u16 = 1 << 11;
     let mut sights = Vec::new();
-    let sight_capabilities = HOLO | SIMPLE | SMALL | X8 | X16 | HANDMADE;
+    let scope_capabilities = SMALL | X8 | X16;
+    let sight_capabilities = HOLO | SIMPLE | scope_capabilities | HANDMADE;
     if capabilities & sight_capabilities != 0 {
         sights.push("None");
     }
     if capabilities & HOLO != 0 {
         sights.push("Holosight");
     }
-    if capabilities & SIMPLE != 0 {
-        sights.push("Simple Handmade Sight");
+    if capabilities & (SIMPLE | HANDMADE) != 0 {
+        sights.push("Handmade Sight");
     }
-    if capabilities & SMALL != 0 {
-        sights.push("8x Zoom Scope");
-    }
-    if capabilities & X8 != 0 {
+    if capabilities & scope_capabilities != 0 {
         sights.push("X8 Scope");
-    }
-    if capabilities & X16 != 0 {
         sights.push("X16 Scope");
     }
     let mut muzzles = vec!["None"];
@@ -470,17 +466,22 @@ fn module_availability_from_capabilities(capabilities: u16) -> ModuleAvailabilit
 }
 
 fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: &str) -> f32 {
+    let lowered = sight.to_ascii_lowercase();
+    let canonical = match lowered.as_str() {
+        "simple sight" | "simple handmade sight" | "handmade" => "Handmade Sight",
+        "small scope" | "8x zoom scope" | "variable zoom scope" => "X8 Scope",
+        _ => sight,
+    };
     if !availability
         .sights
         .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(sight))
+        .any(|candidate| candidate.eq_ignore_ascii_case(canonical))
     {
         return 1.0;
     }
-    match sight {
+    match canonical {
         "Holosight" => 1.2,
-        "Simple Sight" | "Simple Handmade Sight" | "Handmade" => 0.8,
-        "Small Scope" | "8x Zoom Scope" => 3.8 * MAGNIFIED_SCOPE_RECOIL_SCALE,
+        "Handmade Sight" => 0.8,
         "X8 Scope" => {
             if matches!(profile_id, "LR300" | "MP5A4" | "M249") {
                 6.9 * MAGNIFIED_SCOPE_RECOIL_SCALE
@@ -539,9 +540,10 @@ mod tests {
                 .module_availability(profile_id)
                 .expect("automatic weapon module availability");
             assert!(!availability.burst && !availability.gas);
-            assert!(availability.sights.contains(&"Simple Handmade Sight"));
-            assert!(!availability.sights.contains(&"Handmade"));
-            assert!(availability.sights.contains(&"8x Zoom Scope"));
+            assert_eq!(
+                availability.sights,
+                vec!["None", "Holosight", "Handmade Sight", "X8 Scope", "X16 Scope"]
+            );
         }
     }
 
@@ -589,15 +591,19 @@ mod tests {
     #[test]
     fn magnified_scopes_include_canonical_recoil_modifiers() {
         let engine = engine();
-        let mut availability = engine
+        let availability = engine
             .module_availability("AK47")
             .expect("AK47 module availability");
-        if !availability.sights.contains(&"Small Scope") {
-            availability.sights.push("Small Scope");
-        }
-        assert_eq!(sight_multiplier(&availability, "AK47", "Small Scope"), 5.7);
         assert_eq!(
             sight_multiplier(&availability, "AK47", "X8 Scope"),
+            11.025
+        );
+        assert_eq!(
+            sight_multiplier(&availability, "AK47", "X16 Scope"),
+            14.7
+        );
+        assert_eq!(
+            sight_multiplier(&availability, "AK47", "8x Zoom Scope"),
             11.025
         );
     }

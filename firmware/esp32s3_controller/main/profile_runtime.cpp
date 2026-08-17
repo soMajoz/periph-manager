@@ -709,9 +709,11 @@ Sight parse_sight(const char *value) {
     if (strcasecmp(value, "Holosight") == 0) return Holo;
     if (strcasecmp(value, "Simple Sight") == 0 ||
         strcasecmp(value, "Simple Handmade Sight") == 0 ||
+        strcasecmp(value, "Handmade Sight") == 0 ||
         strcasecmp(value, "Handmade") == 0) return Simple;
     if (strcasecmp(value, "Small Scope") == 0 ||
-        strcasecmp(value, "8x Zoom Scope") == 0) return Small;
+        strcasecmp(value, "8x Zoom Scope") == 0 ||
+        strcasecmp(value, "Variable Zoom Scope") == 0) return X8;
     if (strcasecmp(value, "X8 Scope") == 0) return X8;
     if (strcasecmp(value, "X16 Scope") == 0) return X16;
     return SightNone;
@@ -720,10 +722,10 @@ Sight parse_sight(const char *value) {
 uint16_t sight_capability(Sight sight) {
     switch (sight) {
         case Holo: return CAP_HOLOSIGHT;
-        case Simple: return CAP_SIMPLE_SIGHT;
+        case Simple: return CAP_SIMPLE_SIGHT | CAP_HANDMADE_SIGHT;
         case Small: return CAP_SMALL_SCOPE;
-        case X8: return CAP_X8_SCOPE;
-        case X16: return CAP_X16_SCOPE;
+        case X8: return CAP_SMALL_SCOPE | CAP_X8_SCOPE;
+        case X16: return CAP_X8_SCOPE | CAP_X16_SCOPE;
         case Handmade: return CAP_HANDMADE_SIGHT;
         default: return 0;
     }
