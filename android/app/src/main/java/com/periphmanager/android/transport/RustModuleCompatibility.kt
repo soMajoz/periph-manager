@@ -1,10 +1,10 @@
 package com.periphmanager.android.transport
 
 /**
- * Upper bound for the module capability bits accepted by the current Rust
- * item definitions. The controller PMFW remains the source of recoil data;
- * this mask prevents an older PMFW capability header from exposing modules
- * which the installed game cannot attach to a weapon.
+ * Canonical module capability bits accepted by the current Rust item
+ * definitions. The controller PMFW remains the source of recoil data, but an
+ * older capability header must not hide a module which the installed game
+ * can attach to a weapon.
  */
 object RustModuleCompatibility {
     const val HOLOSIGHT = 1 shl 0
@@ -25,7 +25,7 @@ object RustModuleCompatibility {
     private const val OPTICS_AND_MUZZLES = OPTICS or MUZZLES
     private const val OPTICS_MUZZLES_AND_MAG = OPTICS_AND_MUZZLES or EXTENDED_MAGS
 
-    /** Restrict stale controller capability bits to the game's weapon matrix. */
+    /** Return the current game's capability set, ignoring stale bits in PMFW. */
     fun restrict(profileId: String, capabilities: Int): Int {
         val mask = when (normalize(profileId)) {
             "AK47", "LR300", "MP5A4" -> OPTICS_MUZZLES_AND_MAG
@@ -37,7 +37,7 @@ object RustModuleCompatibility {
             "MINIGUN" -> 0
             else -> null
         }
-        return mask?.let { capabilities and it } ?: capabilities
+        return mask ?: capabilities
     }
 
     private fun normalize(profileId: String): String = profileId

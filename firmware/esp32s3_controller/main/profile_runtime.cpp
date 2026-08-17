@@ -707,7 +707,8 @@ bool profile_key_field(const char *key, const ProfileDefinition &profile, const 
 
 Sight parse_sight(const char *value) {
     if (strcasecmp(value, "Holosight") == 0) return Holo;
-    if (strcasecmp(value, "Simple Sight") == 0) return Simple;
+    if (strcasecmp(value, "Simple Sight") == 0 ||
+        strcasecmp(value, "Simple Handmade Sight") == 0) return Simple;
     if (strcasecmp(value, "Small Scope") == 0) return Small;
     if (strcasecmp(value, "X8 Scope") == 0) return X8;
     if (strcasecmp(value, "X16 Scope") == 0) return X16;

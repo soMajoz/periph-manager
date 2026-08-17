@@ -21,9 +21,12 @@ class RustModuleCompatibilityTest {
 
     @Test
     fun automatic_rifles_hide_burst_and_gas_from_stale_pmfw() {
-        val restricted = RustModuleCompatibility.restrict("AK47", everyModule)
+        // 0xff9 is the old package: it lacks SIMPLE_SIGHT and contains the
+        // legacy HANDMADE bit. The current game matrix must win.
+        val restricted = RustModuleCompatibility.restrict("AK47", 0x0ff9)
         assertFalse(restricted and RustModuleCompatibility.BURST_MODULE != 0)
         assertFalse(restricted and RustModuleCompatibility.GAS_COMPRESSION != 0)
+        assertTrue(restricted and RustModuleCompatibility.SIMPLE_SIGHT != 0)
         assertTrue(restricted and RustModuleCompatibility.EXTENDED_MAGS != 0)
     }
 
