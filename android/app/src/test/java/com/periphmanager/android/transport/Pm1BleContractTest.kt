@@ -387,6 +387,27 @@ class Pm1BleContractTest {
             }
         }
     }
+
+    @Test
+    fun sightSelectorUpdatesRepositoryImmediatelyAfterHotParamAck() {
+        Pm1MemoryRig().use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+
+                repository.setProfileParameter("AK-47", "sight", "Holosight")
+                val updated = snapshots.awaitSnapshot {
+                    it.params["w_AK-47_sight"] == "Holosight"
+                }
+                assertEquals("Holosight", updated.params["w_AK-47_sight"])
+                assertTrue(rig.controller.awaitCommand("S w_AK-47_sight Holosight"))
+            } finally {
+                repository.close()
+            }
+        }
+    }
 }
 
 private class Pm1MemoryRig(

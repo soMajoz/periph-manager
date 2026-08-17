@@ -693,11 +693,20 @@ class DeviceRepository(
         val active = client ?: return publish(snapshot.copy(status = "Controller is not connected"))
         try {
             active.setHotParam(key, value)
-            // PARAM_OK acknowledges the write, but the ESP32 event is the
-            // only authority allowed to change the live snapshot.
+            // A selector change is acknowledged synchronously by PARAM_OK.
+            // Some BLE firmware builds do not mirror that write back through
+            // the event stream, so keep the attachment selector in the UI in
+            // sync immediately. The next controller event/snapshot remains
+            // authoritative and will reconcile this value if necessary.
+            val nextParams = if (isVisualProfileParameter(key)) {
+                snapshot.params + (key to value)
+            } else {
+                snapshot.params
+            }
             publish(snapshot.copy(
                 connected = true,
                 status = "Waiting for ESP32 event",
+                params = nextParams,
                 lastError = null,
             ))
             if (!eventMode && client === active) refreshInternal(includeRuntime = true, readDeviceDetails = false)
@@ -706,6 +715,9 @@ class DeviceRepository(
             publish(snapshot.copy(status = "ESP32 rejected the update", lastError = error.message))
         }
     }
+
+    private fun isVisualProfileParameter(key: String): Boolean =
+        key.startsWith("w_") && (key.endsWith("_sight") || key.endsWith("_muzzle"))
 
     private fun currentPreset(name: String): ControllerPreset {
         val activeProfile = snapshot.runtime?.activeProfile
