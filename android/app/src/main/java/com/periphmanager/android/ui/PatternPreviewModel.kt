@@ -274,7 +274,7 @@ object PatternPreviewBuilder {
 
     private fun sightMultiplier(profileId: String, sight: String): Float = when (sight.lowercase()) {
         "holosight" -> 1.2f
-        "simple sight", "handmade" -> 0.8f
+        "simple sight", "simple handmade sight", "handmade" -> 0.8f
         "small scope" -> 3.8f * 1.5f
         "x8 scope" -> (if (usesShortScope(profileId)) 6.9f else 7.35f) * 1.5f
         "x16 scope" -> if (usesShortScope(profileId)) 13.5f else 14.7f
