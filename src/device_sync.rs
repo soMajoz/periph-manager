@@ -102,7 +102,12 @@ fn synchronize_controller_profile_firmware_with_progress<F: FnMut(usize, usize)>
 ) -> Result<Vec<u8>, String> {
     let bundled = controller_profile_firmware(None)?;
     match interface.load_profile_firmware_with_progress(|completed, total| progress(completed, total))? {
-        Some(bytes) if profile_package_has_complete_profiles(&bytes) => Ok(bytes),
+        Some(bytes)
+            if profile_package_has_complete_profiles(&bytes)
+                && profile_package_matches_bundled_capabilities(&bytes) =>
+        {
+            Ok(bytes)
+        }
         Some(_) => {
             // Replace legacy incomplete packages with the complete 17-profile
             // checked-in PMFW package owned by the ESP32.
@@ -135,6 +140,24 @@ fn profile_package_has_complete_profiles(bytes: &[u8]) -> bool {
     ProfileFirmware::parse(bytes)
         .map(|firmware| firmware.profiles.len() >= 17 && firmware.profiles.iter().any(|profile| profile.id == "T1_SMG"))
         .unwrap_or(false)
+}
+
+/// Return whether a controller package has the same per-weapon module
+/// capability flags as the checked-in Rust package. Recoil points remain
+/// controller-owned, but an older complete package must not keep stale module
+/// choices visible in the desktop UI after the compatibility matrix changes.
+pub(crate) fn profile_package_matches_bundled_capabilities(bytes: &[u8]) -> bool {
+    let Ok(current) = ProfileFirmware::parse(bytes) else {
+        return false;
+    };
+    let Ok(bundled) = ProfileFirmware::parse(DEFAULT_PROFILE_FIRMWARE) else {
+        return false;
+    };
+    bundled.profiles.iter().all(|expected| {
+        current
+            .profile(&expected.id)
+            .is_some_and(|actual| actual.capabilities == expected.capabilities)
+    })
 }
 
 fn apply_hot_parameters_with_cancel<C: Fn() -> bool>(

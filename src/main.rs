@@ -373,8 +373,9 @@ fn rust_context_firmware_or_bundled(firmware: Option<Vec<u8>>) -> Vec<u8> {
     let complete = firmware.as_deref().and_then(|bytes| {
         let parsed = profile_firmware::ProfileFirmware::parse(bytes).ok()?;
         (parsed.profiles.len() >= 17
-            && parsed.profiles.iter().any(|profile| profile.id == "T1_SMG"))
-        .then_some(bytes)
+            && parsed.profiles.iter().any(|profile| profile.id == "T1_SMG")
+            && device_sync::profile_package_matches_bundled_capabilities(bytes))
+            .then_some(bytes)
     });
     complete
         .map(ToOwned::to_owned)
@@ -390,6 +391,7 @@ fn cached_rust_profile_firmware(cached: Option<Vec<u8>>) -> Option<Vec<u8>> {
                         .profiles
                         .iter()
                         .any(|profile| profile.id == "T1_SMG")
+                    && device_sync::profile_package_matches_bundled_capabilities(bytes)
             })
             .unwrap_or(false)
     })
@@ -473,6 +475,26 @@ mod context_payload_tests {
     fn valid_rust_firmware_cache_can_be_reused_for_context_switch() {
         let bytes = device_sync::bundled_profile_firmware();
         assert!(cached_rust_profile_firmware(Some(bytes)).is_some());
+    }
+
+    #[test]
+    fn stale_rust_firmware_cache_is_rejected_after_module_matrix_update() {
+        let mut bytes = device_sync::bundled_profile_firmware();
+        let id_offset = bytes
+            .windows(b"AK47".len())
+            .position(|window| window == b"AK47")
+            .expect("AK47 profile id");
+        let capabilities_offset = id_offset - 20 + 16;
+        let capabilities = u16::from_le_bytes([
+            bytes[capabilities_offset],
+            bytes[capabilities_offset + 1],
+        ]) | (1 << 9);
+        bytes[capabilities_offset..capabilities_offset + 2]
+            .copy_from_slice(&capabilities.to_le_bytes());
+        let checksum = crc32fast::hash(&bytes[16..]);
+        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+
+        assert!(cached_rust_profile_firmware(Some(bytes)).is_none());
     }
 
     #[test]
