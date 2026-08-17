@@ -534,8 +534,17 @@ mod tests {
         assert!(!minigun.silencer && !minigun.muzzle_boost);
 
         let hmlmg = engine.module_availability("HMLMG").expect("HMLMG fixture");
-        assert!(hmlmg.gas);
+        assert!(!hmlmg.gas);
         assert!(!hmlmg.burst && !hmlmg.extended_mags);
+
+        for profile_id in ["AK47", "LR300", "MP5A4"] {
+            let availability = engine
+                .module_availability(profile_id)
+                .expect("automatic weapon module availability");
+            assert!(!availability.burst && !availability.gas);
+            assert!(availability.sights.contains(&"Simple Sight"));
+            assert!(availability.sights.contains(&"Small Scope"));
+        }
     }
 
     #[test]

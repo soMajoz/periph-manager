@@ -1,0 +1,88 @@
+{
+  "source": "RustDedicated ItemManager / ItemContainer.CanAcceptItem",
+  "rust_build": "2632.287.1 (2026-08-07)",
+  "generated_from": "C:/RustServer/rustds/server/compat_probe2/logs/rust_module_compatibility.json",
+  "module_bits": {
+    "weapon.mod.holosight": 0,
+    "weapon.mod.simplesight": 1,
+    "weapon.mod.small.scope": 2,
+    "weapon.mod.8x.scope": 3,
+    "weapon.mod.16x.scope": 4,
+    "weapon.mod.muzzlebrake": 6,
+    "weapon.mod.muzzleboost": 7,
+    "weapon.mod.silencer": 8,
+    "weapon.mod.burstmodule": 9,
+    "weapon.mod.gascompressionovedrive": 10,
+    "weapon.mod.extendedmags": 11
+  },
+  "profiles": {
+    "AK47": {
+      "rust_shortname": "rifle.ak",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.extendedmags"]
+    },
+    "LR300": {
+      "rust_shortname": "rifle.lr300",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.extendedmags"]
+    },
+    "MP5A4": {
+      "rust_shortname": "smg.mp5",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.extendedmags"]
+    },
+    "THOMPSON": {
+      "rust_shortname": "smg.thompson",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    },
+    "Custom SMG": {
+      "rust_shortname": "smg.2",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    },
+    "T1_SMG": {
+      "rust_shortname": "t1_smg",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    },
+    "HMLMG": {
+      "rust_shortname": "hmlmg",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer"]
+    },
+    "M249": {
+      "rust_shortname": "lmg.m249",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer"]
+    },
+    "SAR": {
+      "rust_shortname": "rifle.semiauto",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    },
+    "M39": {
+      "rust_shortname": "rifle.m39",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    },
+    "P250": {
+      "rust_shortname": "pistol.semiauto",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    },
+    "M92": {
+      "rust_shortname": "pistol.m92",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    },
+    "PROTOTYPE 17": {
+      "rust_shortname": "pistol.prototype17",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.extendedmags"]
+    },
+    "PYTHON": {
+      "rust_shortname": "pistol.python",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope"]
+    },
+    "REVOLVER": {
+      "rust_shortname": "pistol.revolver",
+      "modules": ["weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer"]
+    },
+    "MINIGUN": {
+      "rust_shortname": "minigun",
+      "modules": []
+    },
+    "SKS": {
+      "rust_shortname": "rifle.sks",
+      "modules": ["weapon.mod.holosight", "weapon.mod.simplesight", "weapon.mod.small.scope", "weapon.mod.8x.scope", "weapon.mod.muzzlebrake", "weapon.mod.muzzleboost", "weapon.mod.silencer", "weapon.mod.burstmodule", "weapon.mod.gascompressionovedrive", "weapon.mod.extendedmags"]
+    }
+  }
+}

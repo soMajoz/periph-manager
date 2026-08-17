@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Synchronize the Rust PMFW package with SARA's canonical Rust tables.
 
-The PMFW record order, labels and capability flags stay controller-owned. For
+The PMFW record order and labels stay controller-owned. Capability flags are
+derived from the checked-in Rust ``ItemContainer.CanAcceptItem`` export. For
 weapons present in the supplied SARA script, the script's raw vectors are used
 and converted to its standing (``STAND_STATE``) vectors. The runtime already
 applies the matching 0.5 crouch factor, so this preserves SARA's standing and
@@ -79,6 +80,45 @@ CALIBRATION_SCALES = {
     "SKS": 0.85,           # over-compensating
 }
 CALIBRATION_REVISION = 1
+
+DEFAULT_MODULE_COMPATIBILITY = Path("tools/rust-module-compatibility.json")
+
+
+def load_module_capabilities(path: Path) -> dict[str, int]:
+    """Convert the Rust attachment matrix into PMFW capability bitmasks.
+
+    Rust's current ``weapon.mod.8x.scope`` is the one variable-zoom item and
+    exposes both the 8x and 16x runtime zoom choices.  The legacy PMFW
+    ``HANDMADE`` bit has no corresponding item in the current bundle and is
+    intentionally left clear.
+    """
+    document = json.loads(path.read_text(encoding="utf-8-sig"))
+    bits = document.get("module_bits")
+    profiles = document.get("profiles")
+    if not isinstance(bits, dict) or not isinstance(profiles, dict):
+        raise ValueError(f"{path}: module_bits/profiles are missing")
+    result: dict[str, int] = {}
+    for profile_id, entry in profiles.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("modules"), list):
+            raise ValueError(f"{path}: invalid module entry for {profile_id!r}")
+        capabilities = 0
+        for module in entry["modules"]:
+            if module not in bits:
+                raise ValueError(f"{path}: unknown module {module!r}")
+            bit = int(bits[module])
+            if not 0 <= bit < 16:
+                raise ValueError(f"{path}: invalid capability bit {bit} for {module!r}")
+            capabilities |= 1 << bit
+            if module == "weapon.mod.8x.scope":
+                capabilities |= 1 << int(bits.get("weapon.mod.16x.scope", 4))
+        result[profile_id] = capabilities
+    return result
+
+
+def apply_module_capabilities(profiles: list[Profile], matrix: dict[str, int]) -> None:
+    for profile in profiles:
+        if profile.profile_id in matrix:
+            profile.capabilities = matrix[profile.profile_id]
 
 
 def load_game_metadata(path: Path) -> dict[str, tuple[int, float]]:
@@ -337,12 +377,19 @@ def main() -> None:
         help="update an existing PMFW using only --game-recoil metadata",
     )
     parser.add_argument(
+        "--module-compatibility",
+        type=Path,
+        default=DEFAULT_MODULE_COMPATIBILITY,
+        help="Rust ItemContainer.CanAcceptItem compatibility export",
+    )
+    parser.add_argument(
         "--package",
         type=Path,
         default=Path("firmware/profile_packages/rust_universal_modules.pmfw"),
     )
     parser.add_argument("--check", action="store_true", help="fail instead of updating a stale package")
     args = parser.parse_args()
+    module_capabilities = load_module_capabilities(args.module_compatibility)
 
     if args.game_only:
         if args.lua is not None or args.json or args.modifiers:
@@ -357,6 +404,7 @@ def main() -> None:
                 continue
             profile.shots, profile.period_ms = metadata
             profile.points = resize_points(profile.points, profile.shots)
+        apply_module_capabilities(profiles, module_capabilities)
         updated = encode_pmfw(profiles)
         current = args.package.read_bytes()
         if updated == current:
@@ -448,6 +496,8 @@ def main() -> None:
                 continue
             profile.shots, profile.period_ms = game_values
             profile.points = resize_points(profile.points, profile.shots)
+
+    apply_module_capabilities(profiles, module_capabilities)
 
     updated = encode_pmfw(profiles)
     current = args.package.read_bytes()
