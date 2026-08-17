@@ -1191,9 +1191,12 @@ class DashboardView(
         return order.filter(::isSelectableProfile).mapNotNull { byId[it] } + byId.values.filter { isSelectableProfile(it.id) && it.id !in order }
     }
 
-    private fun activeProfileId(): String = snapshot.runtime?.activeProfile?.takeIf { it.isNotBlank() && isSelectableProfile(it) }
-        ?: snapshot.params["active_weapon"]?.takeIf { it.isNotBlank() && isSelectableProfile(it) }
-        ?: profiles().firstOrNull()?.id.orEmpty()
+    private fun activeProfileId(): String {
+        val candidate = snapshot.runtime?.activeProfile?.takeIf { it.isNotBlank() && isSelectableProfile(it) }
+            ?: snapshot.params["active_weapon"]?.takeIf { it.isNotBlank() && isSelectableProfile(it) }
+            ?: profiles().firstOrNull()?.id.orEmpty()
+        return profiles().firstOrNull { sameProfile(it.id, candidate) }?.id ?: candidate
+    }
 
     private fun isSelectableProfile(id: String): Boolean = id.isNotBlank()
 
@@ -1263,7 +1266,8 @@ class DashboardView(
     }
 
     private fun sameProfile(left: String, right: String): Boolean =
-        left.replace('_', ' ').equals(right.replace('_', ' '), ignoreCase = true)
+        left.replace("_", "").replace("-", "").replace(" ", "")
+            .equals(right.replace("_", "").replace("-", "").replace(" ", ""), ignoreCase = true)
 
     private fun profileModuleValue(profileId: String, field: String): String {
         val keyBase = "w_${profileId.replace(' ', '_')}"
