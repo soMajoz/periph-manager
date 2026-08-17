@@ -92,11 +92,11 @@ const char *const PARAM_KEYS[] = {
     "hipfire_en", "stp_crouch", "stp_stand", nullptr,
 };
 const char *const WEAPON_NAMES[] = {
-    "AK47", "LR300", "MP5A4", "THOMPSON", "Custom_SMG", "HMLMG", "M249", "SAR",
+    "AK47", "LR300", "MP5A4", "THOMPSON", "Custom_SMG", "T1_SMG", "HMLMG", "M249", "SAR",
     "M39", "P250", "M92", "PROTOTYPE_17", "PYTHON", "REVOLVER", "MINIGUN", "SKS", nullptr,
 };
 const char *const WEAPON_FIELDS[] = {
-    "bind", "sight", "muzzle", "burst", "gas", "extmag", "laser", "target", "clicker", "hipfire", "sil", "boost", nullptr,
+    "bind", "sight", "muzzle", "burst", "gas", "extmag", "laser", "target", "clicker", "hipfire", "sil", "boost", "firemode", nullptr,
 };
 
 enum class UploadState : uint8_t { Idle, Receiving };

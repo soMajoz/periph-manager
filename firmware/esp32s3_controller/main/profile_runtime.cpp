@@ -180,6 +180,7 @@ RandomizedEndpointOffset randomization_benchmark_offsets[MAX_SHOTS] = {};
 uint16_t randomized_endpoint_count = 0;
 uint32_t spray_sequence = 0;
 int64_t next_due_us = 0;
+int64_t shot_deadline_us = 0;
 bool synthetic_left_pressed = false;
 bool synthetic_clicker_active = false;
 int64_t synthetic_click_release_us = 0;
@@ -264,6 +265,38 @@ float parse_float(const char *value, float fallback) {
     char *end = nullptr;
     const float parsed = strtof(value, &end);
     return end != value && isfinite(parsed) && parsed > 0.0f ? parsed : fallback;
+}
+
+int32_t round_kinematic(float value);
+
+float lua_mod_one(float value) {
+    // Lua's positive-divisor modulo is always in [0, 1), unlike a signed C
+    // remainder for negative recoil values.
+    return value - floorf(value);
+}
+
+void sara_quantize(float scaled_x, float scaled_y,
+                   float *overflow_x, float *overflow_y,
+                   int32_t *delta_x, int32_t *delta_y) {
+    if (overflow_x == nullptr || overflow_y == nullptr ||
+        delta_x == nullptr || delta_y == nullptr) return;
+
+    const float rounded_x = static_cast<float>(round_kinematic(scaled_x));
+    *overflow_x = rounded_x - scaled_x + *overflow_x;
+    if (*overflow_x > 1.0f) {
+        *overflow_x -= 1.0f;
+        *delta_x = round_kinematic(scaled_x) + 1;
+    } else {
+        *delta_x = round_kinematic(scaled_x);
+    }
+
+    *overflow_y = lua_mod_one(scaled_y) + *overflow_y;
+    if (*overflow_y > 1.0f) {
+        *overflow_y -= 1.0f;
+        *delta_y = round_kinematic(scaled_y) + 1;
+    } else {
+        *delta_y = round_kinematic(scaled_y);
+    }
 }
 
 
@@ -488,6 +521,7 @@ void reset_sequence() {
     synthetic_click_period_us = 0;
     synthetic_click_sequence = 0;
     synthetic_click_rng_state = 0;
+    shot_deadline_us = 0;
 }
 
 void request_sequence_reset() {
@@ -740,30 +774,44 @@ void trace_record_shot(int64_t now_us, const ProfileDefinition &profile,
     portEXIT_CRITICAL(&profile_runtime_mux);
 }
 
+bool is_single_fire_mode(const char *value) {
+    if (value == nullptr) return false;
+    return strcasecmp(value, "single") == 0 ||
+        strcasecmp(value, "semi-auto") == 0 ||
+        strcasecmp(value, "semi_auto") == 0;
+}
+
 void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_us) {
     const RawPoint &raw = pattern_points[profile.first_point + (bullet_index < profile.pattern_count ? bullet_index : profile.pattern_count - 1)];
     const float sensitivity = fmaxf(settings.sensitivity, 0.01f);
     const float ads_sensitivity = fmaxf(settings.ads_sensitivity, 0.01f);
     const float fov = fmaxf(settings.fov, 1.0f);
-    const float base_divisor = -0.03f * sensitivity * 3.0f * fov / 100.0f;
+    // Match SARA's Lua divisor exactly (including the 3.6 mouse-input scale).
+    const float base_divisor = -0.03f * sensitivity * 3.6f * fov / 100.0f;
     const float divisor = stance == HipFire ? base_divisor : base_divisor * ads_sensitivity;
     float recoil_multiplier = 1.0f;
     float timing_multiplier = fire_rate_multiplier(profile);
     if (profile.options.muzzle == Brake) recoil_multiplier *= 0.5f;
     if (profile.options.burst) recoil_multiplier *= 0.65f;
     if (profile.options.gas) recoil_multiplier *= 1.10f;
-    // PMFW points imported from RecoilPatterns.json are standing recoil
-    // angles, unlike the old crouched Lua vectors.
+    // SARA-backed PMFW points are its no-module standing vectors. The
+    // synchronizer applies SARA's q=2/r=1.98 standing factors to raw
+    // qwnvnw473 values; the existing 0.5 crouch factor restores the
+    // corresponding crouched vector. Package-fallback profiles keep the same
+    // legacy standing/crouch contract.
     float coefficient = stance == Crouch ? 0.5f : 1.0f;
     const float sight_scale = sight_multiplier(profile);
     coefficient *= sight_scale * recoil_multiplier / divisor;
     if (stance == HipFire) coefficient *= profile.options.hipfire_multiplier;
-    const float intended_x = residual_x + raw.x * coefficient;
-    const float intended_y = residual_y + raw.y * coefficient;
-    const int32_t delta_x = round_kinematic(intended_x);
-    const int32_t delta_y = round_kinematic(intended_y);
-    residual_x = intended_x - static_cast<float>(delta_x);
-    residual_y = intended_y - static_cast<float>(delta_y);
+    const float scaled_x = raw.x * coefficient;
+    const float scaled_y = raw.y * coefficient;
+    int32_t delta_x = 0;
+    int32_t delta_y = 0;
+    // SARA's carry is intentionally asymmetric: X carries round(value)-value;
+    // Y carries Lua's non-negative value%1.  This is not interchangeable with
+    // a conventional signed residual accumulator.
+    sara_quantize(scaled_x, scaled_y, &residual_x, &residual_y,
+                  &delta_x, &delta_y);
     segment_start_x = target_x;
     segment_start_y = target_y;
     base_target_x += delta_x;
@@ -780,13 +828,18 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_u
     segment_wind_y = endpoint.wind_y;
     previous_delta_x = static_cast<float>(target_x - segment_start_x) + endpoint.wind_x;
     previous_delta_y = static_cast<float>(target_y - segment_start_y) + endpoint.wind_y;
-    // Follow the trajectory until the next shot boundary instead of ending
-    // the movement at attack_ms and idling through the rest of the period.
+    // SARA moves during attack_ms (AT), then idles until the next shot
+    // boundary (ST).  Keep the same cadence instead of spreading movement
+    // through the idle portion.
     const float segment_period_ms = profile.semi_auto && profile.options.auto_clicker &&
             synthetic_clicker_active && synthetic_click_period_us > 0
         ? static_cast<float>(synthetic_click_period_us) / 1000.0f
         : profile.shot_period_ms * timing_multiplier;
-    smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(segment_period_ms)));
+    const float segment_attack_ms = fminf(
+        segment_period_ms,
+        fmaxf(1.0f, profile.attack_ms * timing_multiplier));
+    smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(segment_attack_ms)));
+    shot_deadline_us = now_us + static_cast<int64_t>(fmaxf(1.0f, segment_period_ms) * 1000.0f);
     smoothing_tick = 1;
     shot_active = true;
     trace_record_shot(now_us, profile, stance, raw.x, raw.y, coefficient,
@@ -1102,6 +1155,13 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
             // modules in the source macro.  Never leave both active when a
             // parameter update arrives from an older client or a second client.
             if (profile.options.burst) profile.options.gas = false;
+        } else if (strcmp(field, "firemode") == 0 &&
+                   (profile.capabilities & CAP_BURST_MODULE) != 0) {
+            // Prototype 17 exposes the physical burst module as a mode
+            // selector.  Keep the legacy burst bit as the single execution
+            // source of truth so older clients remain compatible.
+            profile.options.burst = !is_single_fire_mode(value);
+            if (profile.options.burst) profile.options.gas = false;
         } else if (strcmp(field, "gas") == 0 && (profile.capabilities & CAP_GAS_COMPRESSION) != 0) {
             profile.options.gas = parse_bool(value, profile.options.gas);
             if (profile.options.gas) profile.options.burst = false;
@@ -1249,10 +1309,10 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     if (smoothing_tick > smoothing_ticks_total) {
         shot_active = false;
         waiting_between_shots = true;
-        // The next shot starts on the next cadence tick. The trajectory is
-        // continuous across the old attack/pause split; fire timing remains
-        // governed by profile_runtime_take_output_buttons().
-        next_due_us = now_us + 1000;
+        // Hold the SARA-style ST remainder after attack_ms.  The next point
+        // starts on the original shot deadline, not immediately after the
+        // final movement report.
+        next_due_us = shot_deadline_us > now_us ? shot_deadline_us : now_us + 1000;
     } else {
         next_due_us = now_us + 1000;
     }

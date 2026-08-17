@@ -7,7 +7,10 @@ use crate::kinematic::{
 use crate::macro_vault::MacroStep;
 use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
 
-const RUST_MOUSE_INPUT_SCALE: f32 = 3.0;
+// SARA's Lua uses the 3.6 Rust mouse-input scale in its divisor.  Keeping the
+// same factor is important: the table values are calibrated in that unit
+// system, not in the controller's old 3.0 approximation.
+const RUST_MOUSE_INPUT_SCALE: f32 = 3.6;
 const CROUCH_RECOIL_SCALE: f32 = 0.5;
 const MAGNIFIED_SCOPE_RECOIL_SCALE: f32 = 1.5;
 
@@ -89,7 +92,8 @@ impl Default for ProfileOptions {
             gas: false,
             extended_mags: false,
             crouch: true,
-            smooth_step_ms: 5,
+            // SARA distributes motion once per millisecond (k=0..AT).
+            smooth_step_ms: 1,
             humanize: HumanizeMode::Off,
             humanize_strength: 1.0,
         }
@@ -195,23 +199,32 @@ impl ProfileEngine {
             1.0
         }) * (if options.burst { 0.70 } else { 1.0 })
             * (if options.gas { 1.20 } else { 1.0 });
-        // Interpolate the displacement to the next shot over the complete
-        // fire period. Keeping the path active during the former pause makes
-        // the table a continuous trajectory while preserving the exact
-        // endpoint at every shot boundary.
-        let segment_ms = (profile.shot_period_ms * fire_rate_multiplier)
+        // SARA moves for AT milliseconds and then sleeps ST milliseconds until
+        // the next shot.  Do not spread the correction over the entire fire
+        // period: that makes compensation arrive late in the game.
+        let period_ms = (profile.shot_period_ms * fire_rate_multiplier)
             .round()
             .max(1.0) as u64;
-        // RecoilPatterns.json stores the actual standing recoil angles. The
-        // legacy Lua vectors were crouched values and needed a ~1.98 factor;
-        // retaining that factor after importing JSON doubled the correction.
+        let attack_ms = (profile.attack_ms * fire_rate_multiplier)
+            .round()
+            .max(1.0)
+            .min(period_ms as f32) as u64;
+        // SARA-backed PMFW points are already its no-module standing vectors.
+        // The synchronizer expands the raw qwnvnw473 values by SARA's standing
+        // factor (q=2/r=1.98), so the existing 0.5 crouch factor reproduces
+        // SARA's crouched vector. Package-fallback profiles retain the same
+        // legacy standing/crouch contract.
         let stance_multiplier = if options.crouch {
             CROUCH_RECOIL_SCALE
         } else {
             1.0
         };
-        let mut residual_x = 0.0;
-        let mut residual_y = 0.0;
+        // These are deliberately SARA-compatible carry values.  They are not
+        // the usual `value - round(value)` residual: Lua carries
+        // `round(value) - value` for X and a non-negative modulo for Y, then
+        // emits one extra count only after the carry exceeds one.
+        let mut overflow_x = 0.0;
+        let mut overflow_y = 0.0;
         let mut base_target_x = 0_i32;
         let mut base_target_y = 0_i32;
         let mut trajectory_x = 0_i32;
@@ -237,22 +250,11 @@ impl ProfileEngine {
         };
         for bullet in 0..bullets {
             let point = profile.points[bullet];
-            let delta_x = point.x * stance_multiplier * sight_multiplier * recoil_multiplier
-                / divisor
-                + residual_x;
-            let delta_y = point.y * stance_multiplier * sight_multiplier * recoil_multiplier
-                / divisor
-                + residual_y;
-            let delta_x = delta_x.round() as i32;
-            let delta_y = delta_y.round() as i32;
-            residual_x = (point.x * stance_multiplier * sight_multiplier * recoil_multiplier
-                / divisor
-                + residual_x)
-                - delta_x as f32;
-            residual_y = (point.y * stance_multiplier * sight_multiplier * recoil_multiplier
-                / divisor
-                + residual_y)
-                - delta_y as f32;
+            let scaled_x = point.x * stance_multiplier * sight_multiplier * recoil_multiplier
+                / divisor;
+            let scaled_y = point.y * stance_multiplier * sight_multiplier * recoil_multiplier
+                / divisor;
+            let (delta_x, delta_y) = sara_quantize(scaled_x, scaled_y, &mut overflow_x, &mut overflow_y);
             let start_x = trajectory_x;
             let start_y = trajectory_y;
             base_target_x += delta_x;
@@ -269,8 +271,7 @@ impl ProfileEngine {
             previous_velocity_x = end_velocity_x;
             previous_velocity_y = end_velocity_y;
             let step_ms = options.smooth_step_ms.max(1);
-            let parts = ((segment_ms + step_ms - 1) / step_ms).max(1);
-            let base_delay = segment_ms / parts;
+            let parts = ((attack_ms + step_ms - 1) / step_ms).max(1);
             for part in 1..=parts {
                 let progress = part as f32 / parts as f32;
                 let (intended_x, intended_y) = wind_mouse_segment_position(
@@ -289,8 +290,14 @@ impl ProfileEngine {
                 );
                 let intended_x = intended_x.round() as i32;
                 let intended_y = intended_y.round() as i32;
-                let remainder = segment_ms % parts;
-                let delay_ms = base_delay + u64::from(part <= remainder);
+                let remainder = attack_ms % parts;
+                let mut delay_ms = (attack_ms / parts) + u64::from(part <= remainder);
+                // SARA's ST is the idle portion after Smoothing.  Attach it
+                // to the final movement step so the next shot keeps the same
+                // absolute cadence without adding a fake movement point.
+                if part == parts {
+                    delay_ms += period_ms.saturating_sub(attack_ms);
+                }
                 output.push(MacroStep {
                     dx: intended_x - sent_x,
                     dy: intended_y - sent_y,
@@ -356,6 +363,36 @@ impl ProfileEngine {
             None => "Failed to calculate the requested PMFW profile.".to_string(),
         }
     }
+}
+
+/// Quantize one recoil point with the same carry rules as SARA's Lua table
+/// builder.  In particular, Y uses Lua's non-negative `% 1` rather than
+/// Rust's signed remainder and X carries `round(value) - value`.
+fn sara_quantize(
+    scaled_x: f32,
+    scaled_y: f32,
+    overflow_x: &mut f32,
+    overflow_y: &mut f32,
+) -> (i32, i32) {
+    let rounded_x = scaled_x.round();
+    *overflow_x = rounded_x - scaled_x + *overflow_x;
+    let delta_x = if *overflow_x > 1.0 {
+        *overflow_x -= 1.0;
+        (rounded_x + 1.0) as i32
+    } else {
+        rounded_x as i32
+    };
+
+    let lua_mod_y = scaled_y - scaled_y.floor();
+    *overflow_y = lua_mod_y + *overflow_y;
+    let rounded_y = scaled_y.round();
+    let delta_y = if *overflow_y > 1.0 {
+        *overflow_y -= 1.0;
+        (rounded_y + 1.0) as i32
+    } else {
+        rounded_y as i32
+    };
+    (delta_x, delta_y)
 }
 
 fn preview_track(steps: &[MacroStep], parts_per_shot: usize) -> PatternPreviewTrack {
@@ -468,7 +505,7 @@ fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: 
 
 #[cfg(test)]
 mod tests {
-    use super::{sight_multiplier, HumanizeMode, ProfileEngine, ProfileOptions};
+    use super::{sara_quantize, sight_multiplier, HumanizeMode, ProfileEngine, ProfileOptions};
     use crate::kinematic::endpoint_randomization_radius;
 
     fn engine() -> ProfileEngine {
@@ -515,7 +552,7 @@ mod tests {
             .calculate_preview("AK47", &standing_options, 1)
             .expect("AK47 standing preview");
         assert_eq!(standing.vanilla.shots[0].x, 0.0);
-        assert_eq!(standing.vanilla.shots[0].y, 33.0);
+        assert_eq!(standing.vanilla.shots[0].y, 25.0);
 
         let crouched = engine
             .calculate_preview(
@@ -527,7 +564,7 @@ mod tests {
                 1,
             )
             .expect("AK47 crouched preview");
-        assert_eq!(crouched.vanilla.shots[0].y, 17.0);
+        assert_eq!(crouched.vanilla.shots[0].y, 12.0);
 
         let lower_sensitivity = engine
             .calculate_preview(
@@ -539,7 +576,7 @@ mod tests {
                 1,
             )
             .expect("AK47 lower-sensitivity preview");
-        assert_eq!(lower_sensitivity.vanilla.shots[0].y, 67.0);
+        assert_eq!(lower_sensitivity.vanilla.shots[0].y, 50.0);
     }
 
     #[test]
@@ -577,6 +614,21 @@ mod tests {
     }
 
     #[test]
+    fn sara_quantization_uses_lua_carry_rules() {
+        let mut overflow_x = 0.0;
+        let mut overflow_y = 0.0;
+        let first = sara_quantize(-2.3, -1.25, &mut overflow_x, &mut overflow_y);
+        assert_eq!(first, (-2, -1));
+        assert!((overflow_x - 0.3_f32).abs() < 0.0001);
+        assert!((overflow_y - 0.75_f32).abs() < 0.0001);
+
+        // Lua's Y modulo remains positive for a negative input.
+        let second = sara_quantize(-2.3, -1.25, &mut overflow_x, &mut overflow_y);
+        assert_eq!(second, (-2, 0));
+        assert!((overflow_y - 0.5_f32).abs() < 0.0001);
+    }
+
+    #[test]
     fn extended_kinematics_preserves_shot_endpoints() {
         let engine = engine();
         let baseline = engine
@@ -597,14 +649,14 @@ mod tests {
         for (kinematic, linear) in extended.iter().zip(&baseline) {
             assert_eq!(kinematic.delay_ms, linear.delay_ms);
         }
-        let segment_ms = engine
+        let attack_ms = engine
             .profile("AK47")
             .expect("AK47 profile")
-            .shot_period_ms
+            .attack_ms
             .round()
             .max(1.0) as usize;
         let step_ms = ProfileOptions::default().smooth_step_ms.max(1) as usize;
-        let parts = ((segment_ms + step_ms - 1) / step_ms).max(1);
+        let parts = ((attack_ms + step_ms - 1) / step_ms).max(1);
         let shot_count = baseline.len() / parts;
         let mut kinematic_endpoint = (0_i32, 0_i32);
         let mut linear_endpoint = (0_i32, 0_i32);
@@ -653,30 +705,37 @@ mod tests {
     }
 
     #[test]
-    fn trajectory_has_no_inter_segment_pause() {
+    fn trajectory_keeps_sara_attack_then_idle_cadence() {
         let engine = engine();
         let options = ProfileOptions::default();
         let pattern = engine
             .calculate_pattern("AK47", &options)
             .expect("AK47 pattern");
 
-        let largest_delay = pattern.iter().map(|step| step.delay_ms).max().unwrap_or(0);
-        assert!(
-            largest_delay <= options.smooth_step_ms + 1,
-            "trajectory contains a pause of {largest_delay} ms between movement segments"
-        );
-        let segment_ms = engine
+        let period_ms = engine
             .profile("AK47")
             .expect("AK47 profile")
             .shot_period_ms
             .round()
             .max(1.0) as u64;
+        let attack_ms = engine
+            .profile("AK47")
+            .expect("AK47 profile")
+            .attack_ms
+            .round()
+            .max(1.0)
+            .min(period_ms as f32) as u64;
         let step_ms = options.smooth_step_ms.max(1);
-        let parts = ((segment_ms + step_ms - 1) / step_ms).max(1) as usize;
+        let parts = ((attack_ms + step_ms - 1) / step_ms).max(1) as usize;
+        assert!(
+            pattern.iter().map(|step| step.delay_ms).max().unwrap_or(0)
+                >= period_ms.saturating_sub(attack_ms),
+            "SARA idle remainder is missing"
+        );
         for segment in pattern.chunks(parts) {
             assert_eq!(
                 segment.iter().map(|step| step.delay_ms).sum::<u64>(),
-                segment_ms
+                period_ms
             );
         }
     }
@@ -737,7 +796,7 @@ mod tests {
     fn checked_in_package_uses_current_rust_magazine_lengths() {
         let engine = engine();
         for (profile_id, expected_shots) in [
-            ("Custom SMG", 30_u16),
+            ("Custom SMG", 24_u16),
             ("T1_SMG", 18_u16),
             ("SKS", 15_u16),
         ] {

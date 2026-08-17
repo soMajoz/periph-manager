@@ -377,6 +377,10 @@ class DeviceRepository(
         } else if (field == "gas") {
             writeParameter(profileKey(profileId, "gas"), value)
             if (value == "1") writeParameter(profileKey(profileId, "burst"), "0")
+        } else if (field == "firemode") {
+            val burst = !value.equals("Semi-auto", true) && !value.equals("single", true)
+            writeParameter(profileKey(profileId, "firemode"), if (burst) "Burst (3)" else "Semi-auto")
+            writeParameter(profileKey(profileId, "burst"), if (burst) "1" else "0")
         } else {
             writeParameter(profileKey(profileId, field), value)
         }

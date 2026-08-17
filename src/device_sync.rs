@@ -1425,6 +1425,17 @@ fn merge_hot_weapon_parameter(
         "gas" => if let Some(value) = flag(value) { settings.gas = value; },
         "extmag" => if let Some(value) = flag(value) { settings.extended_mags = value; },
         "clicker" => if let Some(value) = flag(value) { settings.auto_clicker = value; },
+        "firemode" => {
+            settings.fire_mode = if value.eq_ignore_ascii_case("semi-auto") || value.eq_ignore_ascii_case("single") {
+                "Semi-auto".to_string()
+            } else {
+                "Burst (3)".to_string()
+            };
+            // The controller stores the actual module bit in `burst`; mirror
+            // it here so a snapshot from an older client cannot leave the UI
+            // showing one mode while execution uses the other.
+            settings.burst = settings.fire_mode == "Burst (3)";
+        }
         "hipfire" => if let Ok(value) = value.parse() { settings.hipfire_multiplier = value; },
         _ => {},
     }
@@ -1460,16 +1471,25 @@ pub fn hot_parameters_for_weapon(state: &SavedControlState, profile: &str) -> Ve
     } else {
         "None".to_string()
     };
-    vec![
+    let burst = if profile.eq_ignore_ascii_case("PROTOTYPE 17") {
+        settings.fire_mode == "Burst (3)"
+    } else {
+        settings.burst
+    };
+    let mut parameters = vec![
         (format!("{prefix}_bind"), settings.activation_bind),
         (format!("{prefix}_sight"), settings.sight),
         (format!("{prefix}_muzzle"), muzzle),
-        (format!("{prefix}_burst"), flag(settings.burst)),
+        (format!("{prefix}_burst"), flag(burst)),
         (format!("{prefix}_gas"), flag(settings.gas)),
         (format!("{prefix}_extmag"), flag(settings.extended_mags)),
         (format!("{prefix}_clicker"), flag(settings.auto_clicker)),
         (format!("{prefix}_hipfire"), number(settings.hipfire_multiplier)),
-    ]
+    ];
+    if profile.eq_ignore_ascii_case("PROTOTYPE 17") {
+        parameters.push((format!("{prefix}_firemode"), settings.fire_mode));
+    }
+    parameters
 }
 
 /// Serialize exactly one weapon field for an interactive hot update.  The
@@ -1507,6 +1527,9 @@ pub fn hot_parameter_for_weapon_field(
         "gas" => flag(settings.gas),
         "extmag" => flag(settings.extended_mags),
         "clicker" => flag(settings.auto_clicker),
+        "firemode" if profile.eq_ignore_ascii_case("PROTOTYPE 17") => {
+            if settings.fire_mode == "Semi-auto" { "Semi-auto".to_string() } else { "Burst (3)".to_string() }
+        }
         "hipfire" => number(settings.hipfire_multiplier),
         _ => return None,
     };
@@ -1618,6 +1641,24 @@ mod scoped_hot_parameter_tests {
         assert!(queued.iter().any(|change| change.key == "w_SAR_gas" && change.value == "1"));
         assert!(queued.iter().any(|change| change.key == "w_SAR_clicker" && change.value == "1"));
         assert!(queued.iter().any(|change| change.key == "w_SAR_hipfire" && change.value == "1.25"));
+    }
+
+    #[test]
+    fn prototype_fire_mode_is_serialized_as_a_controller_mode_and_burst_bit() {
+        let mut state = SavedControlState::default();
+        state.weapons.insert("PROTOTYPE 17".to_string(), WeaponSettings {
+            fire_mode: "Semi-auto".to_string(),
+            burst: true, // the explicit mode must win over a stale legacy bit
+            ..WeaponSettings::default()
+        });
+
+        let parameters = hot_parameters_for_weapon(&state, "PROTOTYPE 17");
+        assert!(parameters.iter().any(|(key, value)| key == "w_PROTOTYPE_17_firemode" && value == "Semi-auto"));
+        assert!(parameters.iter().any(|(key, value)| key == "w_PROTOTYPE_17_burst" && value == "0"));
+
+        let change = hot_parameter_for_weapon_field(&state, "PROTOTYPE 17", "firemode")
+            .expect("Prototype 17 mode is a supported hot field");
+        assert_eq!(change, ("w_PROTOTYPE_17_firemode".to_string(), "Semi-auto".to_string()));
     }
 }
 

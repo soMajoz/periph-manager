@@ -60,6 +60,9 @@ object ControllerProfileEditor {
                 val key = "${prefix}_$field"
                 add(key to (params[key] ?: default))
             }
+            if (profileId.replace('_', ' ').equals("PROTOTYPE 17", ignoreCase = true)) {
+                add("${prefix}_firemode" to (params["${prefix}_firemode"] ?: "Burst (3)"))
+            }
         }
     }
 

@@ -56,6 +56,10 @@ pub struct WeaponSettings {
     pub gas: bool,
     pub extended_mags: bool,
     pub auto_clicker: bool,
+    /// Prototype 17 fire-control mode.  Older saved states did not have this
+    /// field; keeping Burst as the default preserves the existing triple-shot
+    /// behaviour until the user explicitly selects Semi-auto.
+    pub fire_mode: String,
     /// Per-profile hip-fire scale.  Unlike the global switch this value is
     /// tuned with the controller profile, so SMGs and rifles do not share an
     /// overly aggressive downward correction.
@@ -74,6 +78,7 @@ impl Default for WeaponSettings {
             gas: false,
             extended_mags: false,
             auto_clicker: false,
+            fire_mode: "Burst (3)".to_string(),
             hipfire_multiplier: 1.0,
         }
     }
@@ -155,6 +160,9 @@ impl SavedControlState {
         for settings in self.weapons.values_mut() {
             settings.activation_bind = normalize_bind(&settings.activation_bind);
             settings.hipfire_multiplier = settings.hipfire_multiplier.clamp(0.1, 3.0);
+            if !matches!(settings.fire_mode.as_str(), "Burst (3)" | "Semi-auto") {
+                settings.fire_mode = "Burst (3)".to_string();
+            }
         }
         let mut seen_profiles = BTreeSet::new();
         self.profile_order.retain(|profile| !profile.trim().is_empty() && seen_profiles.insert(profile.clone()));

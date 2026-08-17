@@ -2647,6 +2647,7 @@ impl PeriphDashboard {
             .profile_engine
             .profile(&self.selected_profile)
             .is_some_and(|profile| profile.semi_auto);
+        let prototype_17 = self.selected_profile.eq_ignore_ascii_case("PROTOTYPE 17");
         {
             let settings = self
                 .saved_control
@@ -2709,6 +2710,22 @@ impl PeriphDashboard {
                 settings.extended_mags = false;
                 changed = true;
                 changed_fields.insert("extmag");
+            }
+            if prototype_17 {
+                if !matches!(settings.fire_mode.as_str(), "Burst (3)" | "Semi-auto") {
+                    settings.fire_mode = "Burst (3)".to_string();
+                    changed = true;
+                    changed_fields.insert("firemode");
+                }
+                // The explicit mode selector owns the burst-module bit. This
+                // also migrates old saved states (which had no fire_mode) to
+                // the currently working triple-shot default.
+                let mode_burst = settings.fire_mode == "Burst (3)";
+                if settings.burst != mode_burst {
+                    settings.burst = mode_burst;
+                    changed = true;
+                    changed_fields.insert("burst");
+                }
             }
             if settings.burst && settings.gas {
                 settings.gas = false;
@@ -2779,7 +2796,7 @@ impl PeriphDashboard {
                     },
                 );
             }
-            if availability.burst {
+            if availability.burst && !prototype_17 {
                 if ui
                     .checkbox(
                         &mut settings.burst,
@@ -2797,6 +2814,40 @@ impl PeriphDashboard {
                         changed_fields.insert("gas");
                     }
                 }
+            }
+            if prototype_17 {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Fire mode").size(13.5).strong().color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let field_changed = egui::ComboBox::from_id_source("active_prototype17_fire_mode")
+                                .width(128.0)
+                                .selected_text(&settings.fire_mode)
+                                .show_ui(ui, |ui| {
+                                    let mut changed = false;
+                                    for mode in ["Burst (3)", "Semi-auto"] {
+                                        changed |= ui.selectable_value(
+                                            &mut settings.fire_mode,
+                                            mode.to_string(),
+                                            mode,
+                                        ).changed();
+                                    }
+                                    changed
+                                })
+                                .inner
+                                .unwrap_or(false);
+                            if field_changed {
+                                let mode_burst = settings.fire_mode == "Burst (3)";
+                                settings.burst = mode_burst;
+                                changed_fields.insert("firemode");
+                                changed_fields.insert("burst");
+                                changed = true;
+                            }
+                        });
+                    },
+                );
             }
             if availability.gas {
                 if ui

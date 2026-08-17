@@ -362,6 +362,7 @@ class DashboardView(context: Context) : View(context) {
             add("bind")
             if (availability?.sights?.size ?: 0 > 1) add("sight")
             if (availability?.muzzles?.size ?: 0 > 1) add("muzzle")
+            if (profile?.id?.replace('_', ' ')?.equals("PROTOTYPE 17", ignoreCase = true) == true) add("firemode")
             if (availability?.burst == true) add("burst")
             if (availability?.gas == true) add("gas")
             if (availability?.extendedMags == true) add("extmag")
@@ -382,7 +383,7 @@ class DashboardView(context: Context) : View(context) {
             val value = profileModuleValue(profile.id, field)
             val label = profileFieldLabel(field)
             text(canvas, label, x + dp(14f), rowY + dp(21f), 12f, TEXT, false)
-            if (field == "sight" || field == "muzzle") {
+            if (field == "sight" || field == "muzzle" || field == "firemode") {
                 button(canvas, RectF(x + width - dp(156f), rowY + dp(3f), x + width - dp(12f), rowY + dp(31f)), value, Action.ChooseProfileParam(profile.id, field, label, value, profileOptions(profile.id, field)), false)
             } else if (field == "bind") {
                 button(canvas, RectF(x + width - dp(156f), rowY + dp(3f), x + width - dp(12f), rowY + dp(31f)), value, Action.SetParam("w_${profile.id.replace(' ', '_')}_bind", label, value), false)
@@ -1143,11 +1144,13 @@ class DashboardView(context: Context) : View(context) {
     private fun profileOptions(profileId: String, field: String): List<String> = when (field) {
         "sight" -> moduleAvailability(profileId).sights
         "muzzle" -> moduleAvailability(profileId).muzzles
+        "firemode" -> listOf("Burst (3)", "Semi-auto")
         else -> emptyList()
     }
 
     private fun profileFieldLabel(field: String): String = when (field) {
         "muzzle" -> "Muzzle"
+        "firemode" -> "Fire mode"
         "burst" -> "Burst module"
         "gas" -> "Gas compression"
         "extmag" -> "Extended mags"
@@ -1160,6 +1163,7 @@ class DashboardView(context: Context) : View(context) {
     private fun defaultProfileValue(field: String): String = when (field) {
         "sight" -> "None"
         "muzzle" -> "None"
+        "firemode" -> "Burst (3)"
         "bind" -> "Unbound"
         "hipfire" -> "1.00"
         else -> "0"

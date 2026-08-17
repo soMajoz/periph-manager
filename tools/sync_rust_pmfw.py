@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Synchronize the checked-in Rust PMFW package with canonical source data.
+"""Synchronize the Rust PMFW package with SARA's canonical Rust tables.
 
-The PMFW record order, labels and capability flags stay controller-owned. Only
-the recoil points, shot counts and timings are imported. RecoilPatterns.json is
-authoritative for weapons it contains; Lua remains the compatibility source for
-profiles absent from JSON. This makes accidental profile substitutions visible
-without keeping a second hand-maintained copy of all vectors in source code.
+The PMFW record order, labels and capability flags stay controller-owned. For
+weapons present in the supplied SARA script, the script's raw vectors are used
+and converted to its standing (``STAND_STATE``) vectors. The runtime already
+applies the matching 0.5 crouch factor, so this preserves SARA's standing and
+crouched output without storing a second vector in the PMFW format. Weapons
+which SARA does not define (currently T1_SMG, MINIGUN and SKS) retain the
+points and timings from the existing PMFW package. RecoilPatterns.json remains
+an explicit opt-in override for callers that need it.
 """
 
 from __future__ import annotations
@@ -57,6 +60,25 @@ JSON_WEAPONS = {
     "MINIGUN": "minigun",
     "SKS": "rifle.sks",
 }
+
+# First-pass field calibration from the latest in-game clamp observations.
+# These are deliberately small, reversible corrections to the canonical
+# trajectory points; timing and the profiles already reported as good are
+# untouched.  Keep this table here (instead of editing SARA's source) so a
+# future re-sync does not silently lose the calibration.
+CALIBRATION_SCALES = {
+    "M249": 1.15,          # under-compensating
+    "THOMPSON": 1.06,      # moderate under-compensation
+    "Custom SMG": 1.12,    # under-compensating
+    "HMLMG": 1.12,         # under-compensating
+    "M39": 1.12,           # under-compensating
+    "M92": 1.25,           # strong under-compensation
+    "PYTHON": 1.25,        # strong under-compensation
+    "T1_SMG": 0.68,        # strong over-compensation
+    "MINIGUN": 0.85,       # over-compensating
+    "SKS": 0.85,           # over-compensating
+}
+CALIBRATION_REVISION = 1
 
 
 def load_game_metadata(path: Path) -> dict[str, tuple[int, float]]:
@@ -152,10 +174,47 @@ def lua_scalar(source: str, name: str) -> float:
     return float(match.group(1))
 
 
+def sara_standing_factors(profile_id: str) -> tuple[float, float]:
+    """Return SARA's no-module standing multipliers for X and Y.
+
+    SARA builds ``FullTables`` from the raw ``qwnvnw473`` vectors.  Crouch is
+    the raw vector; standing uses ``q=2`` for most weapons and ``r=1.98`` for
+    the calibrated weapons. M249 intentionally uses ``r`` on X and ``q`` on
+    Y. Encoding the standing vector lets the existing PMFW runtime's crouch
+    scale reproduce both states.
+    """
+    table_index = PROFILE_SOURCE[profile_id][0]
+    if table_index == 7:  # M249: X uses r, Y uses q in SARA.
+        return 1.98, 2.0
+    if table_index in (4, 5):  # Thompson and Custom SMG use q on both axes.
+        return 2.0, 2.0
+    return 1.98, 1.98
+
+
+def sara_standing_points(profile_id: str, points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    x_factor, y_factor = sara_standing_factors(profile_id)
+    return [(x * x_factor, y * y_factor) for x, y in points]
+
+
+def calibrated_points(profile_id: str, points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    scale = CALIBRATION_SCALES.get(profile_id, 1.0)
+    return [(x * scale, y * scale) for x, y in points]
+
+
 def parse_lua(path: Path) -> tuple[dict[int, list[tuple[float, float]]], dict[str, tuple[int, float, float]]]:
+    """Parse the current minified SARA script.
+
+    Older SARA files called this section ``WeaponPatterns``. The current
+    script stores the same raw vectors in ``qwnvnw473`` and has fourteen
+    profiles (indices 1..14); missing PMFW profiles are deliberately left to
+    the package fallback in :func:`main`.
+    """
     source = path.read_text(encoding="utf-8-sig")
-    start = source.index("WeaponPatterns=")
-    end = source.index("-- RPM and AT Tables", start)
+    try:
+        start = source.index("qwnvnw473=") + len("qwnvnw473=")
+        end = source.index("GunsBullets=", start)
+    except ValueError as error:
+        raise ValueError(f"{path}: SARA qwnvnw473 table section is missing") from error
     tables: dict[int, list[tuple[float, float]]] = {}
     for raw_index, raw_x, raw_y in TABLE_RECORD.findall(source[start:end]):
         xs = numbers(raw_x)
@@ -163,17 +222,21 @@ def parse_lua(path: Path) -> tuple[dict[int, list[tuple[float, float]]], dict[st
         if not xs or len(xs) != len(ys):
             raise ValueError(f"Lua profile {raw_index} has mismatched vectors")
         tables[int(raw_index)] = list(zip(xs, ys, strict=True))
-    if set(tables) != set(range(1, 18)):
-        raise ValueError(f"Expected Lua tables 1..17, received {sorted(tables)}")
+    if not tables:
+        raise ValueError(f"{path}: SARA recoil table is empty")
 
-    metadata = {
-        profile_id: (
-            int(lua_scalar(source, f"{prefix}_BULLETS")),
-            lua_scalar(source, f"{prefix}_RPM"),
-            lua_scalar(source, f"{prefix}_AT"),
-        )
-        for profile_id, (_, prefix) in PROFILE_SOURCE.items()
-    }
+    metadata: dict[str, tuple[int, float, float]] = {}
+    for profile_id, (table_index, prefix) in PROFILE_SOURCE.items():
+        if table_index not in tables:
+            continue
+        try:
+            metadata[profile_id] = (
+                int(lua_scalar(source, f"{prefix}_BULLETS")),
+                lua_scalar(source, f"{prefix}_RPM"),
+                lua_scalar(source, f"{prefix}_AT"),
+            )
+        except ValueError as error:
+            raise ValueError(f"{path}: metadata is missing for SARA profile {profile_id}") from error
     return tables, metadata
 
 
@@ -307,7 +370,21 @@ def main() -> None:
 
     if args.lua is None:
         parser.error("lua source is required unless --game-only is used")
-    tables, metadata = parse_lua(args.lua)
+    sara_tables, sara_metadata = parse_lua(args.lua)
+
+    # Start with the SARA source where it has a profile, then let an explicit
+    # JSON argument override those profiles. Profiles absent from SARA are not
+    # synthesized: their current PMFW vectors remain the fallback source.
+    source_points: dict[str, list[tuple[float, float]]] = {}
+    source_metadata: dict[str, tuple[int, float, float]] = {}
+    for profile_id, (table_index, _prefix) in PROFILE_SOURCE.items():
+        if profile_id not in sara_metadata or table_index not in sara_tables:
+            continue
+        source_points[profile_id] = calibrated_points(
+            profile_id,
+            sara_standing_points(profile_id, sara_tables[table_index]),
+        )
+        source_metadata[profile_id] = sara_metadata[profile_id]
 
     if args.json:
         json_data = json.loads(args.json.read_text(encoding="utf-8-sig"))
@@ -326,9 +403,13 @@ def main() -> None:
                     f"(shots={shots}, points={len(points)}, period_ms={period_ms})"
                 )
             table_index, _ = PROFILE_SOURCE[profile_id]
-            tables[table_index] = points
-            _, _, attack_ms = metadata[profile_id]
-            metadata[profile_id] = (shots, period_ms, attack_ms)
+            del table_index  # The explicit JSON key is addressed by profile ID.
+            source_points[profile_id] = calibrated_points(profile_id, points)
+            _, _, attack_ms = source_metadata.get(
+                profile_id,
+                (shots, period_ms, 1.0),
+            )
+            source_metadata[profile_id] = (shots, period_ms, attack_ms)
 
     if args.modifiers:
         validate_modifiers(args.modifiers)
@@ -336,16 +417,28 @@ def main() -> None:
     profiles = parse_pmfw(args.package)
     if set(profile.profile_id for profile in profiles) != set(PROFILE_SOURCE):
         raise ValueError("PMFW profile identifiers do not match the canonical mapping")
+    updated_from_sara: list[str] = []
+    retained_from_package: list[str] = []
     for profile in profiles:
-        table_index, _ = PROFILE_SOURCE[profile.profile_id]
-        shots, period_ms, attack_ms = metadata[profile.profile_id]
-        points = tables[table_index]
-        if shots != len(points) and args.game_recoil is None:
-            raise ValueError(f"{profile.profile_id}: {shots} shots but {len(points)} source vectors")
-        profile.shots = shots
-        profile.period_ms = period_ms
-        profile.attack_ms = attack_ms
-        profile.points = points
+        if profile.profile_id in source_points:
+            shots, period_ms, attack_ms = source_metadata[profile.profile_id]
+            points = source_points[profile.profile_id]
+            if shots != len(points) and args.game_recoil is None:
+                raise ValueError(f"{profile.profile_id}: {shots} shots but {len(points)} source vectors")
+            profile.shots = shots
+            profile.period_ms = period_ms
+            profile.attack_ms = attack_ms
+            profile.points = points
+            profile.reserved_tail = CALIBRATION_REVISION
+            updated_from_sara.append(profile.profile_id)
+        else:
+            # Keep the checked-in profile verbatim for weapons which SARA does
+            # not contain. This is intentional and is the fallback requested
+            # by the profile migration workflow.
+            if profile.reserved_tail != CALIBRATION_REVISION:
+                profile.points = calibrated_points(profile.profile_id, profile.points)
+                profile.reserved_tail = CALIBRATION_REVISION
+            retained_from_package.append(profile.profile_id)
 
     if args.game_recoil:
         game_metadata = load_game_metadata(args.game_recoil)
@@ -365,11 +458,15 @@ def main() -> None:
         if args.modifiers:
             sources.append(str(args.modifiers))
         print(f"PMFW already matches {', '.join(sources)}")
+        print(f"SARA profiles: {', '.join(updated_from_sara) or 'none'}")
+        print(f"Package fallback profiles: {', '.join(retained_from_package) or 'none'}")
         return
     if args.check:
         raise SystemExit(f"PMFW does not match {args.lua}")
     args.package.write_bytes(updated)
     print(f"Updated {args.package}: {len(current)} -> {len(updated)} bytes")
+    print(f"SARA profiles: {', '.join(updated_from_sara) or 'none'}")
+    print(f"Package fallback profiles: {', '.join(retained_from_package) or 'none'}")
 
 
 if __name__ == "__main__":
