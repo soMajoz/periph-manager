@@ -382,7 +382,12 @@ class DashboardView(
             if (availability?.muzzles?.size ?: 0 > 1) add("muzzle")
             if (profile?.id?.replace('_', ' ')?.equals("PROTOTYPE 17", ignoreCase = true) == true) add("firemode")
             if (availability?.burst == true) add("burst")
-            if (availability?.burst == true) add("burst_delay")
+            val prototype17 = profile?.let { candidate ->
+                candidate.id.replace('_', ' ').equals("PROTOTYPE 17", ignoreCase = true) &&
+                    profileModuleValue(candidate.id, "firemode")
+                        .equals("Burst (3)", ignoreCase = true)
+            } == true
+            if (availability?.burst == true || prototype17) add("burst_delay")
             if (availability?.gas == true) add("gas")
             if (availability?.extendedMags == true) add("extmag")
             if (profile?.semiAuto == true) add("clicker")

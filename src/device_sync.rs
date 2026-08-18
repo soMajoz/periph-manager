@@ -1699,6 +1699,21 @@ mod scoped_hot_parameter_tests {
             .expect("Prototype 17 mode is a supported hot field");
         assert_eq!(change, ("w_PROTOTYPE_17_firemode".to_string(), "Semi-auto".to_string()));
     }
+
+    #[test]
+    fn prototype_burst_queue_delay_is_a_persisted_hot_parameter() {
+        let mut state = SavedControlState::default();
+        state.weapons.insert("PROTOTYPE 17".to_string(), WeaponSettings {
+            fire_mode: "Burst (3)".to_string(),
+            burst: true,
+            burst_delay_multiplier: 0.72,
+            ..WeaponSettings::default()
+        });
+
+        let change = hot_parameter_for_weapon_field(&state, "PROTOTYPE 17", "burst_delay")
+            .expect("Prototype 17 Burst queue delay is a supported hot field");
+        assert_eq!(change, ("w_PROTOTYPE_17_burst_delay".to_string(), "0.72".to_string()));
+    }
 }
 
 fn controller_profile_firmware(current: Option<Vec<u8>>) -> Result<Vec<u8>, String> {

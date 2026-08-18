@@ -2846,7 +2846,8 @@ impl PeriphDashboard {
                     }
                 }
             }
-            if availability.burst {
+            if availability.burst ||
+                (prototype_17 && settings.fire_mode == "Burst (3)") {
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), 32.0),
                     egui::Layout::left_to_right(egui::Align::Center),

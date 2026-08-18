@@ -859,6 +859,10 @@ bool is_single_fire_mode(const char *value) {
         strcasecmp(value, "semi_auto") == 0;
 }
 
+bool is_prototype17_profile(const ProfileDefinition &profile) {
+    return strcasecmp(profile.id, "PROTOTYPE 17") == 0;
+}
+
 void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_us) {
     if (profile.options.burst &&
         ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U)) {
@@ -1253,14 +1257,17 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
         } else if (strcmp(field, "muzzle") == 0) {
             const Muzzle muzzle = parse_muzzle(value);
             if (muzzle == MuzzleNone || (profile.capabilities & muzzle_capability(muzzle)) != 0) profile.options.muzzle = muzzle;
-        } else if (strcmp(field, "burst") == 0 && (profile.capabilities & CAP_BURST_MODULE) != 0) {
+        } else if (strcmp(field, "burst") == 0 &&
+                   ((profile.capabilities & CAP_BURST_MODULE) != 0 ||
+                    is_prototype17_profile(profile))) {
             profile.options.burst = parse_bool(value, profile.options.burst);
             // Burst and Gas Compression are alternative fire-control
             // modules in the source macro.  Never leave both active when a
             // parameter update arrives from an older client or a second client.
             if (profile.options.burst) profile.options.gas = false;
         } else if (strcmp(field, "firemode") == 0 &&
-                   (profile.capabilities & CAP_BURST_MODULE) != 0) {
+                   ((profile.capabilities & CAP_BURST_MODULE) != 0 ||
+                    is_prototype17_profile(profile))) {
             // Prototype 17 exposes the physical burst module as a mode
             // selector.  Keep the legacy burst bit as the single execution
             // source of truth so older clients remain compatible.
