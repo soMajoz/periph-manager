@@ -684,6 +684,9 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         if (burst_clicker) {
             // Shot 1 is emitted on the leading edge; shots 2 and 3 happen on
             // the adjusted weapon cadence while this press remains held.
+            // The third recoil segment is fitted to this release edge below,
+            // so keep the small human-like release jitter here. A late
+            // movement is never allowed to leak into the queue cooldown.
             synthetic_click_hold_us = period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
                 static_cast<int64_t>(random_click_range_ms(35, 65)) * 1000;
             synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(
@@ -920,11 +923,27 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_u
               synthetic_clicker_active && synthetic_click_period_us > 0
             ? static_cast<float>(synthetic_click_period_us) / 1000.0f
             : profile.shot_period_ms * timing_multiplier;
-    const float segment_attack_ms = fminf(
+    float segment_attack_ms = fminf(
         segment_period_ms,
         fmaxf(1.0f, profile.attack_ms * timing_multiplier));
+    int64_t segment_deadline_us = now_us + static_cast<int64_t>(
+        fmaxf(1.0f, segment_period_ms) * 1000.0f);
+    // The game finishes a Burst queue after the third shot. The generated
+    // button edge is the only reliable queue boundary available to the
+    // controller, so fit the third compensation segment before that edge.
+    // Without this, AK/Thompson-style 100 ms attack windows outlive the
+    // 35--65 ms release jitter and their remaining downward delta is emitted
+    // while the game is already in its Burst cooldown.
+    const bool burst_queue_last_shot = profile.options.burst &&
+        ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U);
+    if (burst_queue_last_shot && synthetic_click_release_us > now_us) {
+        const float remaining_ms = static_cast<float>(
+            synthetic_click_release_us - now_us) / 1000.0f;
+        segment_attack_ms = fminf(segment_attack_ms, fmaxf(1.0f, remaining_ms));
+        segment_deadline_us = synthetic_click_release_us;
+    }
     smoothing_ticks_total = static_cast<uint16_t>(fmaxf(1.0f, ceilf(segment_attack_ms)));
-    shot_deadline_us = now_us + static_cast<int64_t>(fmaxf(1.0f, segment_period_ms) * 1000.0f);
+    shot_deadline_us = segment_deadline_us;
     smoothing_tick = 1;
     shot_active = true;
     trace_record_shot(now_us, profile, stance, raw.x, raw.y, coefficient,
@@ -1358,6 +1377,20 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
         return false;
     }
     if (now_us < next_due_us) return false;
+    // If the synthetic Burst press has already ended, the queue is over from
+    // the game's point of view. Never emit a delayed tail of shot 3 after
+    // that edge. The normal path finishes the fitted segment before release;
+    // this guard is a deterministic safety net for a late scheduler tick.
+    if (profile.options.burst && shot_active && !synthetic_left_pressed &&
+        ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U)) {
+        sent_x = target_x;
+        sent_y = target_y;
+        shot_active = false;
+        waiting_between_shots = true;
+        burst_motion_blocked = true;
+        next_due_us = now_us + 1000;
+        return false;
+    }
     // The final movement of a three-shot queue has already been emitted. Do
     // not advance to the next table point while Burst is waiting for its next
     // synthetic press/cooldown to finish.
