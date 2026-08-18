@@ -69,7 +69,7 @@ object PatternPreviewBuilder {
         val periodMs = max(1f, kotlin.math.round(profile.shotPeriodMs * timingMultiplier))
         val burstDelayMs = if (params["${keyBase}_burst"].asBool()) {
             periodMs * (params["${keyBase}_burst_delay"]?.toFloatOrNull() ?: 1.43f)
-                .coerceIn(0.5f, 3f)
+                .coerceIn(0.5f, 10f)
         } else 0f
         val vanilla = buildTrack(profile, params, bullets, periodMs, burstDelayMs, emptyList(), crouching)
         val randomized = buildTrack(profile, params, bullets, periodMs, burstDelayMs, spray, crouching)

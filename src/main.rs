@@ -2723,7 +2723,7 @@ impl PeriphDashboard {
                 changed = true;
                 changed_fields.insert("burst");
             }
-            let bounded_burst_delay = settings.burst_delay_multiplier.clamp(0.5, 3.0);
+            let bounded_burst_delay = settings.burst_delay_multiplier.clamp(0.5, 10.0);
             if (settings.burst_delay_multiplier - bounded_burst_delay).abs() > f32::EPSILON {
                 settings.burst_delay_multiplier = bounded_burst_delay;
                 changed = true;
@@ -2862,7 +2862,7 @@ impl PeriphDashboard {
                                 .add_sized(
                                     [80.0, 32.0],
                                     egui::DragValue::new(&mut settings.burst_delay_multiplier)
-                                        .range(0.5..=3.0)
+                                        .range(0.5..=10.0)
                                         .speed(0.05)
                                         .fixed_decimals(2),
                                 )
@@ -5306,7 +5306,7 @@ impl PeriphDashboard {
                     }
                     "burst_delay" => {
                         if let Ok(v) = value.parse::<f32>() {
-                            settings.burst_delay_multiplier = v.clamp(0.5, 3.0);
+                            settings.burst_delay_multiplier = v.clamp(0.5, 10.0);
                             changed = true;
                         }
                     }

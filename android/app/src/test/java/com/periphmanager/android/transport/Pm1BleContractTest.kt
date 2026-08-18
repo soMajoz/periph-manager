@@ -418,11 +418,11 @@ class Pm1BleContractTest {
                 assertEquals("0", gas.params["w_SAR_burst"])
                 assertEquals("1", gas.params["w_SAR_gas"])
 
-                repository.setProfileParameter("SAR", "burst_delay", "2.00")
-                assertTrue(rig.controller.awaitCommand("S w_SAR_burst_delay 2.00"))
+                repository.setProfileParameter("SAR", "burst_delay", "10.00")
+                assertTrue(rig.controller.awaitCommand("S w_SAR_burst_delay 10.00"))
                 assertEquals(
-                    "2.00",
-                    snapshots.awaitSnapshot { it.params["w_SAR_burst_delay"] == "2.00" }
+                    "10.00",
+                    snapshots.awaitSnapshot { it.params["w_SAR_burst_delay"] == "10.00" }
                         .params["w_SAR_burst_delay"],
                 )
             } finally {

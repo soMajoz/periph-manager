@@ -1467,7 +1467,7 @@ fn merge_hot_weapon_parameter(
         }
         "hipfire" => if let Ok(value) = value.parse() { settings.hipfire_multiplier = value; },
         "burst_delay" => if let Ok(value) = value.parse::<f32>() {
-            settings.burst_delay_multiplier = value.clamp(0.5, 3.0);
+            settings.burst_delay_multiplier = value.clamp(0.5, 10.0);
         },
         _ => {},
     }
@@ -1517,7 +1517,7 @@ pub fn hot_parameters_for_weapon(state: &SavedControlState, profile: &str) -> Ve
         (format!("{prefix}_extmag"), flag(settings.extended_mags)),
         (format!("{prefix}_clicker"), flag(settings.auto_clicker)),
         (format!("{prefix}_hipfire"), number(settings.hipfire_multiplier)),
-        (format!("{prefix}_burst_delay"), number(settings.burst_delay_multiplier.clamp(0.5, 3.0))),
+        (format!("{prefix}_burst_delay"), number(settings.burst_delay_multiplier.clamp(0.5, 10.0))),
     ];
     if profile.eq_ignore_ascii_case("PROTOTYPE 17") {
         parameters.push((format!("{prefix}_firemode"), settings.fire_mode));
@@ -1564,7 +1564,7 @@ pub fn hot_parameter_for_weapon_field(
             if settings.fire_mode == "Semi-auto" { "Semi-auto".to_string() } else { "Burst (3)".to_string() }
         }
         "hipfire" => number(settings.hipfire_multiplier),
-        "burst_delay" => number(settings.burst_delay_multiplier.clamp(0.5, 3.0)),
+        "burst_delay" => number(settings.burst_delay_multiplier.clamp(0.5, 10.0)),
         _ => return None,
     };
     Some((format!("{prefix}_{field}"), value))

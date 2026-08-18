@@ -200,6 +200,10 @@ int64_t synthetic_click_period_us = 0;
 int64_t synthetic_burst_queue_delay_us = 0;
 int64_t synthetic_burst_last_press_us = 0;
 int64_t synthetic_burst_boundary_us = 0;
+// Once the third shot's final movement report has been emitted, freeze the
+// recoil trajectory until the next synthetic Burst press actually begins.
+// This prevents the next table point from being applied in the queue cooldown.
+bool burst_motion_blocked = false;
 uint32_t synthetic_click_sequence = 0;
 uint32_t synthetic_click_rng_state = 0;
 bool trace_enabled = false;
@@ -355,7 +359,7 @@ int64_t randomized_burst_queue_delay_us(int64_t shot_period_us,
     // Burst Module needs one adjusted shot interval between queues. Keep a
     // small positive jitter so the synthetic edges are not perfectly periodic.
     const int64_t percent = static_cast<int64_t>(random_click_range_ms(102, 115));
-    const float bounded_multiplier = fminf(3.0f, fmaxf(0.5f, burst_delay_multiplier));
+    const float bounded_multiplier = fminf(10.0f, fmaxf(0.5f, burst_delay_multiplier));
     const int64_t delay_us = static_cast<int64_t>(
         static_cast<double>(shot_period_us) * bounded_multiplier * percent / 100.0);
     return delay_us > BURST_MIN_QUEUE_DELAY_US ? delay_us : BURST_MIN_QUEUE_DELAY_US;
@@ -546,6 +550,7 @@ void reset_sequence() {
     synthetic_burst_queue_delay_us = 0;
     synthetic_burst_last_press_us = 0;
     synthetic_burst_boundary_us = 0;
+    burst_motion_blocked = false;
     synthetic_click_sequence = 0;
     synthetic_click_rng_state = 0;
     shot_deadline_us = 0;
@@ -651,6 +656,7 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         synthetic_burst_queue_delay_us = 0;
         synthetic_burst_last_press_us = 0;
         synthetic_burst_boundary_us = 0;
+        burst_motion_blocked = false;
         synthetic_click_rng_state = 0;
         *buttons = physical_buttons;
         return changed;
@@ -665,6 +671,7 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         // button edges to the operating system.
         synthetic_clicker_active = true;
         synthetic_left_pressed = true;
+        burst_motion_blocked = false;
         synthetic_burst_last_press_us = burst_clicker ? now_us : 0;
         ++synthetic_click_sequence;
         synthetic_click_rng_state = static_cast<uint32_t>(now_us) ^
@@ -703,6 +710,9 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
     } else if (!synthetic_left_pressed && now_us >= synthetic_click_next_us) {
         synthetic_left_pressed = true;
         if (burst_clicker) {
+            // The queue cooldown is over at this leading edge. Re-enable the
+            // recoil trajectory only now, never while the queue is idle.
+            burst_motion_blocked = false;
             synthetic_burst_last_press_us = now_us;
             synthetic_click_next_us = 0;
             synthetic_click_period_us = period_us;
@@ -1248,7 +1258,7 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
             profile.options.recoil_scale = fminf(2.5f, fmaxf(0.25f, parse_float(value, profile.options.recoil_scale)));
         } else if (strcmp(field, "burst_delay") == 0) {
             profile.options.burst_delay_multiplier = fminf(
-                3.0f, fmaxf(0.5f, parse_float(value, profile.options.burst_delay_multiplier)));
+                10.0f, fmaxf(0.5f, parse_float(value, profile.options.burst_delay_multiplier)));
         } else if (strcmp(field, "hipfire") == 0) {
             profile.options.hipfire_multiplier = fminf(3.0f, fmaxf(0.1f, parse_float(value, profile.options.hipfire_multiplier)));
         }
@@ -1348,6 +1358,10 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
         return false;
     }
     if (now_us < next_due_us) return false;
+    // The final movement of a three-shot queue has already been emitted. Do
+    // not advance to the next table point while Burst is waiting for its next
+    // synthetic press/cooldown to finish.
+    if (burst_motion_blocked) return false;
     const Stance stance = current_stance();
     if (waiting_between_shots) {
         // A Burst Module queue is complete after shot 3. Do not advance the
@@ -1401,6 +1415,10 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     if (smoothing_tick > smoothing_ticks_total) {
         shot_active = false;
         waiting_between_shots = true;
+        if (profile.options.burst &&
+            ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U)) {
+            burst_motion_blocked = true;
+        }
         // Hold the SARA-style ST remainder after attack_ms.  The next point
         // starts on the original shot deadline, not immediately after the
         // final movement report.

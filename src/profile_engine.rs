@@ -305,7 +305,7 @@ impl ProfileEngine {
                     delay_ms += period_ms.saturating_sub(attack_ms);
                     if options.burst && (bullet + 1) % 3 == 0 && bullet + 1 < bullets {
                         let queue_delay = (period_ms as f32
-                            * options.burst_delay_multiplier.clamp(0.5, 3.0))
+                            * options.burst_delay_multiplier.clamp(0.5, 10.0))
                             .round()
                             .max(1.0) as u64;
                         delay_ms += queue_delay;
@@ -795,6 +795,25 @@ mod tests {
         let expected = period_ms * 3 + (period_ms as f32 * 2.0).round() as u64;
         assert_eq!(first_queue_ms, expected);
         assert_eq!(first_queue_ms, period_ms * 3 + period_ms * 2);
+    }
+
+    #[test]
+    fn burst_queue_delay_accepts_the_tenfold_calibration_limit() {
+        let engine = engine();
+        let mut options = ProfileOptions {
+            burst: true,
+            burst_delay_multiplier: 10.0,
+            crouch: false,
+            ..ProfileOptions::default()
+        };
+        let at_limit = engine
+            .calculate_pattern("THOMPSON", &options)
+            .expect("THOMPSON burst pattern at limit");
+        options.burst_delay_multiplier = 20.0;
+        let above_limit = engine
+            .calculate_pattern("THOMPSON", &options)
+            .expect("THOMPSON burst pattern above limit");
+        assert_eq!(at_limit, above_limit);
     }
 
     #[test]
