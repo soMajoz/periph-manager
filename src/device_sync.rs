@@ -1466,6 +1466,9 @@ fn merge_hot_weapon_parameter(
             settings.burst = settings.fire_mode == "Burst (3)";
         }
         "hipfire" => if let Ok(value) = value.parse() { settings.hipfire_multiplier = value; },
+        "burst_delay" => if let Ok(value) = value.parse::<f32>() {
+            settings.burst_delay_multiplier = value.clamp(0.5, 3.0);
+        },
         _ => {},
     }
 }
@@ -1514,6 +1517,7 @@ pub fn hot_parameters_for_weapon(state: &SavedControlState, profile: &str) -> Ve
         (format!("{prefix}_extmag"), flag(settings.extended_mags)),
         (format!("{prefix}_clicker"), flag(settings.auto_clicker)),
         (format!("{prefix}_hipfire"), number(settings.hipfire_multiplier)),
+        (format!("{prefix}_burst_delay"), number(settings.burst_delay_multiplier.clamp(0.5, 3.0))),
     ];
     if profile.eq_ignore_ascii_case("PROTOTYPE 17") {
         parameters.push((format!("{prefix}_firemode"), settings.fire_mode));
@@ -1560,6 +1564,7 @@ pub fn hot_parameter_for_weapon_field(
             if settings.fire_mode == "Semi-auto" { "Semi-auto".to_string() } else { "Burst (3)".to_string() }
         }
         "hipfire" => number(settings.hipfire_multiplier),
+        "burst_delay" => number(settings.burst_delay_multiplier.clamp(0.5, 3.0)),
         _ => return None,
     };
     Some((format!("{prefix}_{field}"), value))
@@ -1631,10 +1636,11 @@ mod scoped_hot_parameter_tests {
             ..WeaponSettings::default()
         });
         let parameters = hot_parameters_for_weapon(&state, "SAR");
-        assert_eq!(parameters.len(), 8);
+        assert_eq!(parameters.len(), 9);
         assert!(parameters.iter().all(|(key, _)| key.starts_with("w_SAR_")));
         assert!(parameters.iter().any(|(key, value)| key == "w_SAR_gas" && value == "1"));
         assert!(parameters.iter().any(|(key, value)| key == "w_SAR_clicker" && value == "1"));
+        assert!(parameters.iter().any(|(key, value)| key == "w_SAR_burst_delay" && value == "1.43"));
         assert!(!parameters.iter().any(|(key, _)| key == "sensitivity"));
     }
 
@@ -1651,6 +1657,10 @@ mod scoped_hot_parameter_tests {
         let change = super::hot_parameter_for_weapon_field(&state, "SAR", "gas")
             .expect("gas is a supported hot field");
         assert_eq!(change, ("w_SAR_gas".to_string(), "1".to_string()));
+
+        let delay = super::hot_parameter_for_weapon_field(&state, "SAR", "burst_delay")
+            .expect("Burst delay is a supported hot field");
+        assert_eq!(delay, ("w_SAR_burst_delay".to_string(), "1.43".to_string()));
     }
 
     #[test]

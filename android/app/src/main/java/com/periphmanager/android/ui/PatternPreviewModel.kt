@@ -67,12 +67,16 @@ object PatternPreviewBuilder {
             (if (params["${keyBase}_burst"].asBool()) 0.70f else 1f) *
             (if (params["${keyBase}_gas"].asBool()) 1.20f else 1f)
         val periodMs = max(1f, kotlin.math.round(profile.shotPeriodMs * timingMultiplier))
-        val vanilla = buildTrack(profile, params, bullets, periodMs, emptyList(), crouching)
-        val randomized = buildTrack(profile, params, bullets, periodMs, spray, crouching)
+        val burstDelayMs = if (params["${keyBase}_burst"].asBool()) {
+            periodMs * (params["${keyBase}_burst_delay"]?.toFloatOrNull() ?: 1.43f)
+                .coerceIn(0.5f, 3f)
+        } else 0f
+        val vanilla = buildTrack(profile, params, bullets, periodMs, burstDelayMs, emptyList(), crouching)
+        val randomized = buildTrack(profile, params, bullets, periodMs, burstDelayMs, spray, crouching)
         return PatternPreviewModel(
             profileLabel = profile.label,
             shotPeriodMs = periodMs,
-            durationMs = periodMs * bullets,
+            durationMs = vanilla.samples.lastOrNull()?.elapsedMs ?: periodMs * bullets,
             vanilla = vanilla,
             randomized = randomized,
         )
@@ -83,6 +87,7 @@ object PatternPreviewBuilder {
         params: Map<String, String>,
         bullets: Int,
         periodMs: Float,
+        burstDelayMs: Float,
         spray: List<SprayPoint>,
         crouching: Boolean?,
     ): PatternPreviewTrack {
@@ -115,6 +120,7 @@ object PatternPreviewBuilder {
         val shots = ArrayList<PatternPreviewSample>(bullets)
         samples += PatternPreviewSample(0f, 0f, 0f)
         val parts = max(1, ceil(periodMs / 5f).toInt())
+        var elapsedMs = 0f
 
         repeat(bullets) { bullet ->
             val raw = profile.points[bullet]
@@ -153,10 +159,14 @@ object PatternPreviewBuilder {
                 samples += PatternPreviewSample(
                     roundAwayFromZero(position.first),
                     roundAwayFromZero(position.second),
-                    bullet * periodMs + part * periodMs / parts,
+                    elapsedMs + part * periodMs / parts,
                 )
             }
-            shots += PatternPreviewSample(targetX, targetY, (bullet + 1) * periodMs)
+            elapsedMs += periodMs
+            shots += PatternPreviewSample(targetX, targetY, elapsedMs)
+            if (burstDelayMs > 0f && (bullet + 1) % 3 == 0 && bullet + 1 < bullets) {
+                elapsedMs += burstDelayMs
+            }
             previousDeltaX = endVelocityX
             previousDeltaY = endVelocityY
         }

@@ -64,6 +64,10 @@ pub struct WeaponSettings {
     /// tuned with the controller profile, so SMGs and rifles do not share an
     /// overly aggressive downward correction.
     pub hipfire_multiplier: f32,
+    /// Extra timing multiplier for the Burst Module queue.  This is kept per
+    /// weapon because the game can expose different burst cadence/latency
+    /// depending on the weapon's native repeat timing.
+    pub burst_delay_multiplier: f32,
 }
 
 impl Default for WeaponSettings {
@@ -80,6 +84,7 @@ impl Default for WeaponSettings {
             auto_clicker: false,
             fire_mode: "Burst (3)".to_string(),
             hipfire_multiplier: 1.0,
+            burst_delay_multiplier: 1.43,
         }
     }
 }

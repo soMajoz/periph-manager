@@ -42,6 +42,10 @@ constexpr float SEMI_AUTO_WIND_SCALE = 0.90f;
 constexpr float SEMI_AUTO_WIND_X_SCALE = 0.80f;
 constexpr uint8_t BURST_SHOTS_PER_QUEUE = 3;
 constexpr int64_t BURST_MIN_QUEUE_DELAY_US = 50000;
+// The canonical Burst fire-rate modifier is 0.70.  Starting the queue
+// cooldown at its inverse restores one vanilla repeat period; every weapon
+// can override it through w_<profile>_burst_delay.
+constexpr float DEFAULT_BURST_DELAY_MULTIPLIER = 1.43f;
 
 constexpr uint16_t CAP_HOLOSIGHT = 1u << 0;
 constexpr uint16_t CAP_SIMPLE_SIGHT = 1u << 1;
@@ -81,6 +85,7 @@ struct ProfileOptions {
     bool auto_clicker = false;
     float recoil_scale = 1.0f;
     float hipfire_multiplier = 1.0f;
+    float burst_delay_multiplier = DEFAULT_BURST_DELAY_MULTIPLIER;
 };
 
 struct ProfileDefinition {
@@ -345,11 +350,14 @@ int64_t randomized_click_period_us(int64_t base_period_us) {
     return period_us > 5000 ? period_us : 5000;
 }
 
-int64_t randomized_burst_queue_delay_us(int64_t shot_period_us) {
+int64_t randomized_burst_queue_delay_us(int64_t shot_period_us,
+                                        float burst_delay_multiplier) {
     // Burst Module needs one adjusted shot interval between queues. Keep a
     // small positive jitter so the synthetic edges are not perfectly periodic.
     const int64_t percent = static_cast<int64_t>(random_click_range_ms(102, 115));
-    const int64_t delay_us = shot_period_us * percent / 100;
+    const float bounded_multiplier = fminf(3.0f, fmaxf(0.5f, burst_delay_multiplier));
+    const int64_t delay_us = static_cast<int64_t>(
+        static_cast<double>(shot_period_us) * bounded_multiplier * percent / 100.0);
     return delay_us > BURST_MIN_QUEUE_DELAY_US ? delay_us : BURST_MIN_QUEUE_DELAY_US;
 }
 
@@ -671,7 +679,8 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
             // the adjusted weapon cadence while this press remains held.
             synthetic_click_hold_us = period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
                 static_cast<int64_t>(random_click_range_ms(35, 65)) * 1000;
-            synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(period_us);
+            synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(
+                period_us, profile.options.burst_delay_multiplier);
         } else {
             synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
             synthetic_burst_queue_delay_us = 0;
@@ -699,7 +708,8 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
             synthetic_click_period_us = period_us;
             synthetic_click_hold_us = period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
                 static_cast<int64_t>(random_click_range_ms(35, 65)) * 1000;
-            synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(period_us);
+            synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(
+                period_us, profile.options.burst_delay_multiplier);
         } else {
             synthetic_click_period_us = randomized_click_period_us(period_us);
             synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
@@ -1236,6 +1246,9 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
             profile.options.auto_clicker = parse_bool(value, profile.options.auto_clicker);
         } else if (strcmp(field, "calib") == 0) {
             profile.options.recoil_scale = fminf(2.5f, fmaxf(0.25f, parse_float(value, profile.options.recoil_scale)));
+        } else if (strcmp(field, "burst_delay") == 0) {
+            profile.options.burst_delay_multiplier = fminf(
+                3.0f, fmaxf(0.5f, parse_float(value, profile.options.burst_delay_multiplier)));
         } else if (strcmp(field, "hipfire") == 0) {
             profile.options.hipfire_multiplier = fminf(3.0f, fmaxf(0.1f, parse_float(value, profile.options.hipfire_multiplier)));
         }

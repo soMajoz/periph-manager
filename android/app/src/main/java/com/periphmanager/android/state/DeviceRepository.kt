@@ -698,8 +698,8 @@ class DeviceRepository(
             // the event stream, so keep the attachment selector in the UI in
             // sync immediately. The next controller event/snapshot remains
             // authoritative and will reconcile this value if necessary.
-            val nextParams = if (isVisualProfileParameter(key)) {
-                snapshot.params + (key to value)
+            val nextParams = if (isProfileModuleParameter(key)) {
+                optimisticProfileModuleParams(key, value)
             } else {
                 snapshot.params
             }
@@ -716,8 +716,22 @@ class DeviceRepository(
         }
     }
 
-    private fun isVisualProfileParameter(key: String): Boolean =
-        key.startsWith("w_") && (key.endsWith("_sight") || key.endsWith("_muzzle"))
+    private fun isProfileModuleParameter(key: String): Boolean =
+        key.startsWith("w_") && listOf(
+            "_sight", "_muzzle", "_burst", "_gas", "_burst_delay",
+            "_extmag", "_clicker", "_hipfire", "_firemode",
+        ).any(key::endsWith)
+
+    private fun optimisticProfileModuleParams(key: String, value: String): Map<String, String> {
+        val next = snapshot.params.toMutableMap()
+        next[key] = value
+        if (key.endsWith("_burst") && value == "1") {
+            next[key.removeSuffix("_burst") + "_gas"] = "0"
+        } else if (key.endsWith("_gas") && value == "1") {
+            next[key.removeSuffix("_gas") + "_burst"] = "0"
+        }
+        return next
+    }
 
     private fun currentPreset(name: String): ControllerPreset {
         val activeProfile = snapshot.runtime?.activeProfile

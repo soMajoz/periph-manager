@@ -347,7 +347,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             "hipfire_mult" -> 0.1..3.0
             "stp_crouch", "stp_stand" -> 0.0..100.0
             "c1.f21" -> 1.0..1000.0
-            else -> null
+            else -> if (key.endsWith("_burst_delay")) 0.5..3.0 else null
         }
         if (numericRange == null) {
             repository.setParameter(key, raw)
@@ -432,11 +432,13 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
     private fun nudge(key: String, amount: Double) {
         val current = dashboard.numericValue(key) ?: return
         val next = (current + amount).coerceIn(
-            if (key == "fov") 1.0 else 0.0,
+            if (key == "fov" || key.endsWith("_burst_delay")) {
+                if (key.endsWith("_burst_delay")) 0.5 else 1.0
+            } else 0.0,
             when (key) {
                 "fov" -> 180.0
                 "sensitivity", "ads_sensitivity" -> 5.0
-                else -> 100.0
+                else -> if (key.endsWith("_burst_delay")) 3.0 else 100.0
             },
         )
         repository.setParameter(key, String.format(Locale.US, "%.2f", next).trimEnd('0').trimEnd('.'))

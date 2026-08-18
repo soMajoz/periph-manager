@@ -389,6 +389,49 @@ class Pm1BleContractTest {
     }
 
     @Test
+    fun burstAndGasToggleMutuallyExcludesAndUiSnapshotConverges() {
+        Pm1MemoryRig().use { rig ->
+            val snapshots = LinkedBlockingQueue<DeviceSnapshot>()
+            val repository = DeviceRepository(SessionConsole(), snapshots::offer)
+            try {
+                repository.attach(rig.client)
+                snapshots.awaitSnapshot { it.connected && !it.synchronizing }
+
+                repository.setProfileParameter("SAR", "gas", "1")
+                snapshots.awaitSnapshot { it.params["w_SAR_gas"] == "1" }
+
+                repository.toggleProfileParameter("SAR", "burst")
+                assertTrue(rig.controller.awaitCommand("S w_SAR_burst 1"))
+                assertTrue(rig.controller.awaitCommand("S w_SAR_gas 0"))
+                val burst = snapshots.awaitSnapshot {
+                    it.params["w_SAR_burst"] == "1" && it.params["w_SAR_gas"] == "0"
+                }
+                assertEquals("1", burst.params["w_SAR_burst"])
+                assertEquals("0", burst.params["w_SAR_gas"])
+
+                repository.toggleProfileParameter("SAR", "gas")
+                assertTrue(rig.controller.awaitCommand("S w_SAR_gas 1"))
+                assertTrue(rig.controller.awaitCommand("S w_SAR_burst 0"))
+                val gas = snapshots.awaitSnapshot {
+                    it.params["w_SAR_burst"] == "0" && it.params["w_SAR_gas"] == "1"
+                }
+                assertEquals("0", gas.params["w_SAR_burst"])
+                assertEquals("1", gas.params["w_SAR_gas"])
+
+                repository.setProfileParameter("SAR", "burst_delay", "2.00")
+                assertTrue(rig.controller.awaitCommand("S w_SAR_burst_delay 2.00"))
+                assertEquals(
+                    "2.00",
+                    snapshots.awaitSnapshot { it.params["w_SAR_burst_delay"] == "2.00" }
+                        .params["w_SAR_burst_delay"],
+                )
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
+    @Test
     fun sightSelectorUpdatesRepositoryImmediatelyAfterHotParamAck() {
         Pm1MemoryRig().use { rig ->
             val snapshots = LinkedBlockingQueue<DeviceSnapshot>()

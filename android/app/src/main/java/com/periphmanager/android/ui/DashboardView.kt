@@ -174,6 +174,7 @@ class DashboardView(
     }
 
     fun numericValue(key: String): Double? = snapshot.params[key]?.toDoubleOrNull()
+        ?: if (key.endsWith("_burst_delay")) 1.43 else null
 
     fun openGamepadBinder(mapping: GamepadMappingSnapshot? = snapshot.gamepadMapping) {
         gamepadBinder.open(mapping)
@@ -210,7 +211,7 @@ class DashboardView(
         val availability = moduleAvailability(activeProfileId())
         val moduleRows = 1 + (if (availability.sights.size > 1) 1 else 0) +
             (if (availability.muzzles.size > 1) 1 else 0) +
-            (if (availability.burst) 1 else 0) + (if (availability.gas) 1 else 0) +
+            (if (availability.burst) 2 else 0) + (if (availability.gas) 1 else 0) +
             (if (availability.extendedMags) 1 else 0) +
             (if (profiles().firstOrNull { it.id == activeProfileId() }?.semiAuto == true) 1 else 0) + 1
         // The cards below are deliberately sized from their real content.  In
@@ -381,6 +382,7 @@ class DashboardView(
             if (availability?.muzzles?.size ?: 0 > 1) add("muzzle")
             if (profile?.id?.replace('_', ' ')?.equals("PROTOTYPE 17", ignoreCase = true) == true) add("firemode")
             if (availability?.burst == true) add("burst")
+            if (availability?.burst == true) add("burst_delay")
             if (availability?.gas == true) add("gas")
             if (availability?.extendedMags == true) add("extmag")
             if (profile?.semiAuto == true) add("clicker")
@@ -396,7 +398,7 @@ class DashboardView(
         text(canvas, profile.label, x + dp(14f), y + dp(48f), 14f, TEXT, true)
         fields.forEachIndexed { index, field ->
             val rowY = y + dp(68f + index * 35f)
-            val key = "w_${profile.id}_$field"
+            val key = "w_${profile.id.replace(' ', '_')}_$field"
             val value = profileModuleValue(profile.id, field)
             val label = profileFieldLabel(field)
             text(canvas, label, x + dp(14f), rowY + dp(21f), 12f, TEXT, false)
@@ -407,6 +409,11 @@ class DashboardView(
             } else if (field == "hipfire") {
                 val display = value.toDoubleOrNull()?.let { String.format(Locale.US, "%.2f", it) } ?: value
                 button(canvas, RectF(x + width - dp(190f), rowY + dp(3f), x + width - dp(12f), rowY + dp(31f)), display, Action.SetParam(key, label, display), false)
+            } else if (field == "burst_delay") {
+                val display = value.toDoubleOrNull()?.let { String.format(Locale.US, "%.2f", it) } ?: "1.43"
+                button(canvas, RectF(x + width - dp(190f), rowY + dp(3f), x + width - dp(145f), rowY + dp(31f)), "−", Action.Adjust(key, -0.05), false)
+                button(canvas, RectF(x + width - dp(140f), rowY + dp(3f), x + width - dp(67f), rowY + dp(31f)), display, Action.SetParam(key, label, display), display == "1.43")
+                button(canvas, RectF(x + width - dp(62f), rowY + dp(3f), x + width - dp(12f), rowY + dp(31f)), "+", Action.Adjust(key, 0.05), false)
             } else {
                 button(canvas, RectF(x + width - dp(156f), rowY + dp(3f), x + width - dp(12f), rowY + dp(31f)), if (value == "1") "ON" else "OFF", Action.ToggleProfileParam(profile.id, field), value == "1")
             }
@@ -1212,6 +1219,7 @@ class DashboardView(
         "firemode" -> "Fire mode"
         "burst" -> "Burst module"
         "gas" -> "Gas compression"
+        "burst_delay" -> "Burst queue delay"
         "extmag" -> "Extended mags"
         "clicker" -> "Auto clicker"
         "hipfire" -> "Hip-fire scale"
@@ -1225,6 +1233,7 @@ class DashboardView(
         "firemode" -> "Burst (3)"
         "bind" -> "Unbound"
         "hipfire" -> "1.00"
+        "burst_delay" -> "1.43"
         else -> "0"
     }
 
@@ -1275,6 +1284,7 @@ class DashboardView(
         return when (field) {
             "silencer" -> if (snapshot.params["${keyBase}_muzzle"].isSilencerValue()) "1" else "0"
             "muzzle_boost" -> if (snapshot.params["${keyBase}_muzzle"].equals("Muzzle Boost", true)) "1" else "0"
+            "burst_delay" -> snapshot.params["${keyBase}_burst_delay"] ?: defaultProfileValue(field)
             "sight" -> {
                 val sight = canonicalSight(snapshot.params["${keyBase}_sight"] ?: defaultProfileValue(field))
                 sight.takeIf { it in moduleAvailability(profileId).sights } ?: "None"

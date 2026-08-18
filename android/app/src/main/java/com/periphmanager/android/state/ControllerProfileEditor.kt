@@ -14,6 +14,7 @@ object ControllerProfileEditor {
         "extmag" to "0",
         "clicker" to "0",
         "hipfire" to "1.00",
+        "burst_delay" to "1.43",
     )
 
     fun rename(encodedNames: String?, profileId: String, requestedName: String): String {

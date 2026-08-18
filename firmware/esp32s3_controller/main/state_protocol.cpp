@@ -96,7 +96,7 @@ const char *const WEAPON_NAMES[] = {
     "M39", "P250", "M92", "PROTOTYPE_17", "PYTHON", "REVOLVER", "MINIGUN", "SKS", nullptr,
 };
 const char *const WEAPON_FIELDS[] = {
-    "bind", "sight", "muzzle", "burst", "gas", "extmag", "laser", "target", "clicker", "hipfire", "sil", "boost", "firemode", "calib", nullptr,
+    "bind", "sight", "muzzle", "burst", "gas", "extmag", "laser", "target", "clicker", "hipfire", "sil", "boost", "firemode", "calib", "burst_delay", nullptr,
 };
 
 enum class UploadState : uint8_t { Idle, Receiving };

@@ -47,9 +47,10 @@ class ControllerProfileEditorTest {
             "AK-47",
         )
         assertEquals("active_weapon" to "AK-47", batch.first())
-        assertEquals(9, batch.size)
+        assertEquals(10, batch.size)
         assertEquals("1", batch.toMap().getValue("w_AK-47_gas"))
         assertEquals("Unbound", batch.toMap().getValue("w_AK-47_bind"))
         assertEquals("1.00", batch.toMap().getValue("w_AK-47_hipfire"))
+        assertEquals("1.43", batch.toMap().getValue("w_AK-47_burst_delay"))
     }
 }

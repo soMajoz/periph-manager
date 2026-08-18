@@ -2723,6 +2723,12 @@ impl PeriphDashboard {
                 changed = true;
                 changed_fields.insert("burst");
             }
+            let bounded_burst_delay = settings.burst_delay_multiplier.clamp(0.5, 3.0);
+            if (settings.burst_delay_multiplier - bounded_burst_delay).abs() > f32::EPSILON {
+                settings.burst_delay_multiplier = bounded_burst_delay;
+                changed = true;
+                changed_fields.insert("burst_delay");
+            }
             if !availability.gas && settings.gas {
                 settings.gas = false;
                 changed = true;
@@ -2839,6 +2845,35 @@ impl PeriphDashboard {
                         changed_fields.insert("gas");
                     }
                 }
+            }
+            if availability.burst {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("Burst queue delay")
+                                .size(13.5)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let field_changed = ui
+                                .add_sized(
+                                    [80.0, 32.0],
+                                    egui::DragValue::new(&mut settings.burst_delay_multiplier)
+                                        .range(0.5..=3.0)
+                                        .speed(0.05)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+                            changed |= field_changed;
+                            if field_changed {
+                                changed_fields.insert("burst_delay");
+                            }
+                        });
+                    },
+                );
             }
             if prototype_17 {
                 ui.allocate_ui_with_layout(
@@ -3080,6 +3115,7 @@ impl PeriphDashboard {
             silencer: weapon.silencer || weapon.muzzle == "Silencer",
             muzzle_boost: weapon.muzzle_boost || weapon.muzzle == "Muzzle Boost",
             burst: weapon.burst,
+            burst_delay_multiplier: weapon.burst_delay_multiplier,
             gas: weapon.gas,
             extended_mags: weapon.extended_mags,
             ..Default::default()
@@ -5265,6 +5301,12 @@ impl PeriphDashboard {
                             if v {
                                 settings.burst = false;
                             }
+                            changed = true;
+                        }
+                    }
+                    "burst_delay" => {
+                        if let Ok(v) = value.parse::<f32>() {
+                            settings.burst_delay_multiplier = v.clamp(0.5, 3.0);
                             changed = true;
                         }
                     }

@@ -47,6 +47,11 @@ pub struct ProfileOptions {
     pub silencer: bool,
     pub muzzle_boost: bool,
     pub burst: bool,
+    /// Multiplier for the cooldown after each generated three-shot Burst
+    /// queue.  The default 1.43 is the inverse of the canonical 0.70 Burst
+    /// fire-rate modifier, giving one vanilla repeat period as the starting
+    /// queue gap while retaining per-weapon tuning.
+    pub burst_delay_multiplier: f32,
     pub gas: bool,
     pub extended_mags: bool,
     pub crouch: bool,
@@ -89,6 +94,7 @@ impl Default for ProfileOptions {
             silencer: false,
             muzzle_boost: false,
             burst: false,
+            burst_delay_multiplier: 1.43,
             gas: false,
             extended_mags: false,
             crouch: true,
@@ -297,6 +303,13 @@ impl ProfileEngine {
                 // absolute cadence without adding a fake movement point.
                 if part == parts {
                     delay_ms += period_ms.saturating_sub(attack_ms);
+                    if options.burst && (bullet + 1) % 3 == 0 && bullet + 1 < bullets {
+                        let queue_delay = (period_ms as f32
+                            * options.burst_delay_multiplier.clamp(0.5, 3.0))
+                            .round()
+                            .max(1.0) as u64;
+                        delay_ms += queue_delay;
+                    }
                 }
                 output.push(MacroStep {
                     dx: intended_x - sent_x,
@@ -751,6 +764,37 @@ mod tests {
                 period_ms
             );
         }
+    }
+
+    #[test]
+    fn burst_queue_delay_is_explicit_and_scales_the_third_shot_boundary() {
+        let engine = engine();
+        let options = ProfileOptions {
+            burst: true,
+            burst_delay_multiplier: 2.0,
+            crouch: false,
+            ..ProfileOptions::default()
+        };
+        let pattern = engine
+            .calculate_pattern("THOMPSON", &options)
+            .expect("THOMPSON burst pattern");
+        let profile = engine.profile("THOMPSON").expect("THOMPSON profile");
+        let period_ms = (profile.shot_period_ms * 0.70).round().max(1.0) as u64;
+        let attack_ms = (profile.attack_ms * 0.70)
+            .round()
+            .max(1.0)
+            .min(period_ms as f32) as u64;
+        let parts = ((attack_ms + options.smooth_step_ms.max(1) - 1)
+            / options.smooth_step_ms.max(1))
+            .max(1) as usize;
+        let first_queue_ms: u64 = pattern
+            .chunks(parts)
+            .take(3)
+            .flat_map(|segment| segment.iter().map(|step| step.delay_ms))
+            .sum();
+        let expected = period_ms * 3 + (period_ms as f32 * 2.0).round() as u64;
+        assert_eq!(first_queue_ms, expected);
+        assert_eq!(first_queue_ms, period_ms * 3 + period_ms * 2);
     }
 
     #[test]
