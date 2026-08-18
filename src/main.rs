@@ -2750,9 +2750,12 @@ impl PeriphDashboard {
                 }
             }
             if settings.burst && settings.gas {
-                settings.gas = false;
+                // If a remote snapshot briefly contains both bits, keep Gas
+                // as the winning selection. Local Burst/Gas handlers already
+                // clear the opposite bit before queuing their hot update.
+                settings.burst = false;
                 changed = true;
-                changed_fields.insert("gas");
+                changed_fields.insert("burst");
             }
             if availability.sights.len() > 1 {
                 ui.allocate_ui_with_layout(
@@ -5250,12 +5253,18 @@ impl PeriphDashboard {
                     "burst" => {
                         if let Some(v) = flag(value) {
                             settings.burst = v;
+                            if v {
+                                settings.gas = false;
+                            }
                             changed = true;
                         }
                     }
                     "gas" => {
                         if let Some(v) = flag(value) {
                             settings.gas = v;
+                            if v {
+                                settings.burst = false;
+                            }
                             changed = true;
                         }
                     }

@@ -40,6 +40,8 @@ constexpr float SEMI_AUTO_ENDPOINT_SCALE = 0.40f;
 constexpr float SEMI_AUTO_ENDPOINT_X_SCALE = 0.25f;
 constexpr float SEMI_AUTO_WIND_SCALE = 0.90f;
 constexpr float SEMI_AUTO_WIND_X_SCALE = 0.80f;
+constexpr uint8_t BURST_SHOTS_PER_QUEUE = 3;
+constexpr int64_t BURST_MIN_QUEUE_DELAY_US = 50000;
 
 constexpr uint16_t CAP_HOLOSIGHT = 1u << 0;
 constexpr uint16_t CAP_SIMPLE_SIGHT = 1u << 1;
@@ -188,6 +190,11 @@ int64_t synthetic_click_release_us = 0;
 int64_t synthetic_click_next_us = 0;
 int64_t synthetic_click_hold_us = 0;
 int64_t synthetic_click_period_us = 0;
+// One synthetic press represents one complete Burst Module queue. The next
+// press is generated only after the queue cooldown has elapsed.
+int64_t synthetic_burst_queue_delay_us = 0;
+int64_t synthetic_burst_last_press_us = 0;
+int64_t synthetic_burst_boundary_us = 0;
 uint32_t synthetic_click_sequence = 0;
 uint32_t synthetic_click_rng_state = 0;
 bool trace_enabled = false;
@@ -336,6 +343,14 @@ int64_t randomized_click_period_us(int64_t base_period_us) {
     const int64_t percent = static_cast<int64_t>(random_click_range_ms(102, 112));
     const int64_t period_us = base_period_us * percent / 100;
     return period_us > 5000 ? period_us : 5000;
+}
+
+int64_t randomized_burst_queue_delay_us(int64_t shot_period_us) {
+    // Burst Module needs one adjusted shot interval between queues. Keep a
+    // small positive jitter so the synthetic edges are not perfectly periodic.
+    const int64_t percent = static_cast<int64_t>(random_click_range_ms(102, 115));
+    const int64_t delay_us = shot_period_us * percent / 100;
+    return delay_us > BURST_MIN_QUEUE_DELAY_US ? delay_us : BURST_MIN_QUEUE_DELAY_US;
 }
 
 float signed_unit(uint16_t raw) {
@@ -520,6 +535,9 @@ void reset_sequence() {
     synthetic_click_next_us = 0;
     synthetic_click_hold_us = 0;
     synthetic_click_period_us = 0;
+    synthetic_burst_queue_delay_us = 0;
+    synthetic_burst_last_press_us = 0;
+    synthetic_burst_boundary_us = 0;
     synthetic_click_sequence = 0;
     synthetic_click_rng_state = 0;
     shot_deadline_us = 0;
@@ -586,7 +604,10 @@ bool should_stream() {
 
 bool clicker_should_run(const ProfileDefinition &profile) {
     if (!settings.enabled || active_profile_index() < 0 || !should_stream()) return false;
-    return profile.semi_auto && profile.options.auto_clicker;
+    // Burst Module is itself a click-cycle mode: one held physical LMB must
+    // become repeated press/release queues. Semi-auto weapons still require
+    // the explicit Human-like Auto clicker toggle when Burst is not active.
+    return profile.options.burst || (profile.semi_auto && profile.options.auto_clicker);
 }
 
 // One source of truth for the fire cadence. The PMFW runtime applies these
@@ -619,6 +640,9 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         synthetic_click_next_us = 0;
         synthetic_click_hold_us = 0;
         synthetic_click_period_us = 0;
+        synthetic_burst_queue_delay_us = 0;
+        synthetic_burst_last_press_us = 0;
+        synthetic_burst_boundary_us = 0;
         synthetic_click_rng_state = 0;
         *buttons = physical_buttons;
         return changed;
@@ -626,37 +650,63 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
 
     const int64_t period_us = static_cast<int64_t>(fmaxf(5.0f,
         profile.shot_period_ms * fire_rate_multiplier(profile)) * 1000.0f);
+    const bool burst_clicker = profile.options.burst;
     if (!synthetic_clicker_active) {
         // Start with a real press. Subsequent transitions are emitted through
         // the same UART mouse-event stream, so RP2040 exposes normal HID
         // button edges to the operating system.
         synthetic_clicker_active = true;
         synthetic_left_pressed = true;
+        synthetic_burst_last_press_us = burst_clicker ? now_us : 0;
         ++synthetic_click_sequence;
         synthetic_click_rng_state = static_cast<uint32_t>(now_us) ^
             static_cast<uint32_t>(static_cast<uint64_t>(now_us) >> 32U) ^
             profile_generation.load(std::memory_order_relaxed) ^
             synthetic_click_sequence * 0x9E3779B9U;
-        synthetic_click_period_us = randomized_click_period_us(period_us);
-        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
-        synthetic_click_hold_us = fminf(
-            static_cast<float>(synthetic_click_hold_us),
-            static_cast<float>(synthetic_click_period_us - 5000));
+        synthetic_click_period_us = burst_clicker
+            ? period_us
+            : randomized_click_period_us(period_us);
+        if (burst_clicker) {
+            // Shot 1 is emitted on the leading edge; shots 2 and 3 happen on
+            // the adjusted weapon cadence while this press remains held.
+            synthetic_click_hold_us = period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
+                static_cast<int64_t>(random_click_range_ms(35, 65)) * 1000;
+            synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(period_us);
+        } else {
+            synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
+            synthetic_burst_queue_delay_us = 0;
+            synthetic_click_hold_us = fminf(
+                static_cast<float>(synthetic_click_hold_us),
+                static_cast<float>(synthetic_click_period_us - 5000));
+        }
         synthetic_click_release_us = now_us + synthetic_click_hold_us;
         synthetic_click_next_us = 0;
         changed = true;
     } else if (synthetic_left_pressed && now_us >= synthetic_click_release_us) {
         synthetic_left_pressed = false;
-        const int64_t gap_us = synthetic_click_period_us - synthetic_click_hold_us;
-        synthetic_click_next_us = now_us + (gap_us > 5000 ? gap_us : 5000);
+        if (burst_clicker) {
+            synthetic_click_next_us = now_us + synthetic_burst_queue_delay_us;
+        } else {
+            const int64_t gap_us = synthetic_click_period_us - synthetic_click_hold_us;
+            synthetic_click_next_us = now_us + (gap_us > 5000 ? gap_us : 5000);
+        }
         changed = true;
     } else if (!synthetic_left_pressed && now_us >= synthetic_click_next_us) {
         synthetic_left_pressed = true;
-        synthetic_click_period_us = randomized_click_period_us(period_us);
-        synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
-        synthetic_click_hold_us = fminf(
-            static_cast<float>(synthetic_click_hold_us),
-            static_cast<float>(synthetic_click_period_us - 5000));
+        if (burst_clicker) {
+            synthetic_burst_last_press_us = now_us;
+            synthetic_click_next_us = 0;
+            synthetic_click_period_us = period_us;
+            synthetic_click_hold_us = period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
+                static_cast<int64_t>(random_click_range_ms(35, 65)) * 1000;
+            synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(period_us);
+        } else {
+            synthetic_click_period_us = randomized_click_period_us(period_us);
+            synthetic_click_hold_us = static_cast<int64_t>(random_click_range_ms(55, 90)) * 1000;
+            synthetic_click_hold_us = fminf(
+                static_cast<float>(synthetic_click_hold_us),
+                static_cast<float>(synthetic_click_period_us - 5000));
+        }
         synthetic_click_release_us = now_us + synthetic_click_hold_us;
         changed = true;
     }
@@ -787,6 +837,10 @@ bool is_single_fire_mode(const char *value) {
 }
 
 void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_us) {
+    if (profile.options.burst &&
+        ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U)) {
+        synthetic_burst_boundary_us = now_us;
+    }
     const RawPoint &raw = pattern_points[profile.first_point + (bullet_index < profile.pattern_count ? bullet_index : profile.pattern_count - 1)];
     const float sensitivity = fmaxf(settings.sensitivity, 0.01f);
     const float ads_sensitivity = fmaxf(settings.ads_sensitivity, 0.01f);
@@ -840,10 +894,12 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_u
     // SARA moves during attack_ms (AT), then idles until the next shot
     // boundary (ST).  Keep the same cadence instead of spreading movement
     // through the idle portion.
-    const float segment_period_ms = profile.semi_auto && profile.options.auto_clicker &&
-            synthetic_clicker_active && synthetic_click_period_us > 0
-        ? static_cast<float>(synthetic_click_period_us) / 1000.0f
-        : profile.shot_period_ms * timing_multiplier;
+    const float segment_period_ms = profile.options.burst
+        ? profile.shot_period_ms * timing_multiplier
+        : profile.semi_auto && profile.options.auto_clicker &&
+              synthetic_clicker_active && synthetic_click_period_us > 0
+            ? static_cast<float>(synthetic_click_period_us) / 1000.0f
+            : profile.shot_period_ms * timing_multiplier;
     const float segment_attack_ms = fminf(
         segment_period_ms,
         fmaxf(1.0f, profile.attack_ms * timing_multiplier));
@@ -1281,6 +1337,18 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     if (now_us < next_due_us) return false;
     const Stance stance = current_stance();
     if (waiting_between_shots) {
+        // A Burst Module queue is complete after shot 3. Do not advance the
+        // recoil table while the generated button is still held or while the
+        // module cooldown is running; the next shot starts with the next
+        // generated press instead of requiring another physical click.
+        const bool burst_queue_boundary = profile.options.burst &&
+            ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U);
+        if (burst_queue_boundary) {
+            if (synthetic_burst_last_press_us <= synthetic_burst_boundary_us) {
+                next_due_us = now_us + 1000;
+                return false;
+            }
+        }
         waiting_between_shots = false;
         ++bullet_index;
         if (bullet_index >= max_shots) {

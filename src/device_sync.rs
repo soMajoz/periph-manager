@@ -1444,8 +1444,14 @@ fn merge_hot_weapon_parameter(
             settings.silencer = value.eq_ignore_ascii_case("Silencer");
             settings.muzzle_boost = value.eq_ignore_ascii_case("Muzzle Boost");
         }
-        "burst" => if let Some(value) = flag(value) { settings.burst = value; },
-        "gas" => if let Some(value) = flag(value) { settings.gas = value; },
+        "burst" => if let Some(value) = flag(value) {
+            settings.burst = value;
+            if value { settings.gas = false; }
+        },
+        "gas" => if let Some(value) = flag(value) {
+            settings.gas = value;
+            if value { settings.burst = false; }
+        },
         "extmag" => if let Some(value) = flag(value) { settings.extended_mags = value; },
         "clicker" => if let Some(value) = flag(value) { settings.auto_clicker = value; },
         "firemode" => {
