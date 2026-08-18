@@ -636,6 +636,24 @@ float fire_rate_multiplier(const ProfileDefinition &profile) {
     return multiplier;
 }
 
+// Keep the synthetic press alive through the complete third-shot attack
+// window.  A fixed 35--65 ms tail is shorter than the real attack window for
+// most Burst profiles (Prototype 17 is ~122 ms after its cadence modifier),
+// which made the final recoil segment get compressed and then appear as a
+// sharp late movement at the queue boundary.  The release jitter is added
+// only after the attack has finished; it can therefore never cut a recoil
+// segment in half.
+int64_t burst_click_hold_us(const ProfileDefinition &profile,
+                            int64_t period_us) {
+    const int64_t attack_us = static_cast<int64_t>(fmaxf(
+        1.0f, fminf(static_cast<float>(period_us),
+                    profile.attack_ms * fire_rate_multiplier(profile) * 1000.0f)));
+    const int64_t release_jitter_us =
+        static_cast<int64_t>(random_click_range_ms(8, 20)) * 1000;
+    return period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
+           attack_us + release_jitter_us;
+}
+
 bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) {
     if (buttons == nullptr) return false;
     consume_sequence_reset();
@@ -684,11 +702,9 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         if (burst_clicker) {
             // Shot 1 is emitted on the leading edge; shots 2 and 3 happen on
             // the adjusted weapon cadence while this press remains held.
-            // The third recoil segment is fitted to this release edge below,
-            // so keep the small human-like release jitter here. A late
-            // movement is never allowed to leak into the queue cooldown.
-            synthetic_click_hold_us = period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
-                static_cast<int64_t>(random_click_range_ms(35, 65)) * 1000;
+            // Release only after the third attack window has completed.  This
+            // keeps the game queue boundary and the recoil boundary aligned.
+            synthetic_click_hold_us = burst_click_hold_us(profile, period_us);
             synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(
                 period_us, profile.options.burst_delay_multiplier);
         } else {
@@ -719,8 +735,7 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
             synthetic_burst_last_press_us = now_us;
             synthetic_click_next_us = 0;
             synthetic_click_period_us = period_us;
-            synthetic_click_hold_us = period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
-                static_cast<int64_t>(random_click_range_ms(35, 65)) * 1000;
+            synthetic_click_hold_us = burst_click_hold_us(profile, period_us);
             synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(
                 period_us, profile.options.burst_delay_multiplier);
         } else {
@@ -834,7 +849,8 @@ void trace_record_shot(int64_t now_us, const ProfileDefinition &profile,
         static_cast<uint32_t>(now_us), spray_sequence, bullet_index,
         smoothing_ticks, static_cast<uint8_t>(stance),
         static_cast<uint8_t>(settings.humanizer_enabled ? 1 : 0),
-        static_cast<uint8_t>(profile.semi_auto ? 1 : 0), 0,
+        static_cast<uint8_t>(profile.semi_auto ? 1 : 0),
+        static_cast<uint8_t>(profile.options.burst ? 1 : 0),
         raw_x, raw_y, coefficient, sensitivity, ads_sensitivity, fov,
         sight_scale, recoil_multiplier, delta_x, delta_y,
         base_target_x, base_target_y, target_x, target_y,

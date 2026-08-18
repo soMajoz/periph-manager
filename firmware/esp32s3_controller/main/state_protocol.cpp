@@ -2722,7 +2722,7 @@ void send_profile_runtime_trace(bool include_records)
             if (!profile_runtime_trace_shot_at(index, &shot)) continue;
             protocol_print(
                 "PM1 TRACE SHOT index=%u time_us=%" PRIu32
-                " seq=%" PRIu32 " shot=%u ticks=%u stance=%u human=%u semi=%u"
+                " seq=%" PRIu32 " shot=%u ticks=%u stance=%u human=%u semi=%u burst=%u"
                 " raw_x=%.5f raw_y=%.5f coeff=%.7f sens=%.5f ads=%.5f"
                 " fov=%.3f sight=%.5f recoil=%.5f delta_x=%" PRId32
                 " delta_y=%" PRId32 " canonical_x=%" PRId32
@@ -2735,6 +2735,7 @@ void send_profile_runtime_trace(bool include_records)
                 static_cast<unsigned>(shot.stance),
                 static_cast<unsigned>(shot.humanizer),
                 static_cast<unsigned>(shot.semi_auto),
+                static_cast<unsigned>(shot.burst),
                 static_cast<double>(shot.raw_x), static_cast<double>(shot.raw_y),
                 static_cast<double>(shot.coefficient),
                 static_cast<double>(shot.sensitivity),

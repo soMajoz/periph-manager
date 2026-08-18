@@ -62,7 +62,7 @@ struct ProfileRuntimeTraceShot {
     uint8_t stance;
     uint8_t humanizer;
     uint8_t semi_auto;
-    uint8_t reserved;
+    uint8_t burst;
     float raw_x;
     float raw_y;
     float coefficient;
