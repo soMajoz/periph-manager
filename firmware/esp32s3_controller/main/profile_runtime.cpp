@@ -623,6 +623,23 @@ bool clicker_should_run(const ProfileDefinition &profile) {
     return profile.options.burst || (profile.semi_auto && profile.options.auto_clicker);
 }
 
+// The checked-in PMFW predates the current Prototype 17 fire-control timing
+// and carries a 600/175 ms fallback pair.  The weapon's native semi-auto and
+// three-round cadence is the rapid 100/85 ms pair; keeping that correction at
+// the runtime boundary also fixes devices which still have the older package
+// stored in LittleFS.
+bool is_prototype17_profile(const ProfileDefinition &profile) {
+    return strcasecmp(profile.id, "PROTOTYPE 17") == 0;
+}
+
+float profile_shot_period_ms(const ProfileDefinition &profile) {
+    return is_prototype17_profile(profile) ? 100.0f : profile.shot_period_ms;
+}
+
+float profile_attack_ms(const ProfileDefinition &profile) {
+    return is_prototype17_profile(profile) ? 85.0f : profile.attack_ms;
+}
+
 // One source of truth for the fire cadence. The PMFW runtime applies these
 // modifiers to both AT and ST; using the same factor for the generated HID
 // click interval keeps a held semi-auto trigger and the recoil table on the
@@ -647,7 +664,7 @@ int64_t burst_click_hold_us(const ProfileDefinition &profile,
                             int64_t period_us) {
     const int64_t attack_us = static_cast<int64_t>(fmaxf(
         1.0f, fminf(static_cast<float>(period_us),
-                    profile.attack_ms * fire_rate_multiplier(profile) * 1000.0f)));
+                    profile_attack_ms(profile) * fire_rate_multiplier(profile) * 1000.0f)));
     const int64_t release_jitter_us =
         static_cast<int64_t>(random_click_range_ms(8, 20)) * 1000;
     return period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
@@ -681,7 +698,7 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
     }
 
     const int64_t period_us = static_cast<int64_t>(fmaxf(5.0f,
-        profile.shot_period_ms * fire_rate_multiplier(profile)) * 1000.0f);
+        profile_shot_period_ms(profile) * fire_rate_multiplier(profile)) * 1000.0f);
     const bool burst_clicker = profile.options.burst;
     if (!synthetic_clicker_active) {
         // Start with a real press. Subsequent transitions are emitted through
@@ -875,10 +892,6 @@ bool is_single_fire_mode(const char *value) {
         strcasecmp(value, "semi_auto") == 0;
 }
 
-bool is_prototype17_profile(const ProfileDefinition &profile) {
-    return strcasecmp(profile.id, "PROTOTYPE 17") == 0;
-}
-
 void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_us) {
     if (profile.options.burst &&
         ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U)) {
@@ -938,14 +951,14 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_u
     // boundary (ST).  Keep the same cadence instead of spreading movement
     // through the idle portion.
     const float segment_period_ms = profile.options.burst
-        ? profile.shot_period_ms * timing_multiplier
+        ? profile_shot_period_ms(profile) * timing_multiplier
         : profile.semi_auto && profile.options.auto_clicker &&
               synthetic_clicker_active && synthetic_click_period_us > 0
             ? static_cast<float>(synthetic_click_period_us) / 1000.0f
-            : profile.shot_period_ms * timing_multiplier;
+            : profile_shot_period_ms(profile) * timing_multiplier;
     float segment_attack_ms = fminf(
         segment_period_ms,
-        fmaxf(1.0f, profile.attack_ms * timing_multiplier));
+        fmaxf(1.0f, profile_attack_ms(profile) * timing_multiplier));
     int64_t segment_deadline_us = now_us + static_cast<int64_t>(
         fmaxf(1.0f, segment_period_ms) * 1000.0f);
     // The game finishes a Burst queue after the third shot. The generated

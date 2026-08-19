@@ -31,6 +31,7 @@ private data class SprayPoint(
 )
 
 object PatternPreviewBuilder {
+    private const val PROTOTYPE17_SHOT_PERIOD_MS = 100f
     private const val RANDOM_RADIUS_BASE = 0.75f
     private const val RANDOM_RADIUS_PER_STRENGTH = 0.75f
     private const val WIND_BASE = 0.35f
@@ -66,7 +67,12 @@ object PatternPreviewBuilder {
             (if (params["${keyBase}_muzzle"].equals("Muzzle Boost", true)) 0.9f else 1f) *
             (if (params["${keyBase}_burst"].asBool()) 0.70f else 1f) *
             (if (params["${keyBase}_gas"].asBool()) 1.20f else 1f)
-        val periodMs = max(1f, kotlin.math.round(profile.shotPeriodMs * timingMultiplier))
+        val basePeriodMs = if (profile.id.equals("PROTOTYPE 17", ignoreCase = true)) {
+            PROTOTYPE17_SHOT_PERIOD_MS
+        } else {
+            profile.shotPeriodMs
+        }
+        val periodMs = max(1f, kotlin.math.round(basePeriodMs * timingMultiplier))
         val burstDelayMs = if (params["${keyBase}_burst"].asBool()) {
             periodMs * (params["${keyBase}_burst_delay"]?.toFloatOrNull() ?: 1.43f)
                 .coerceIn(0.5f, 10f)

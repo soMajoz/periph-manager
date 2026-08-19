@@ -13,6 +13,16 @@ use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
 const RUST_MOUSE_INPUT_SCALE: f32 = 3.6;
 const CROUCH_RECOIL_SCALE: f32 = 0.5;
 const MAGNIFIED_SCOPE_RECOIL_SCALE: f32 = 1.5;
+const PROTOTYPE17_SHOT_PERIOD_MS: f32 = 100.0;
+const PROTOTYPE17_ATTACK_MS: f32 = 85.0;
+
+fn effective_profile_timing(profile: &FirmwareProfile) -> (f32, f32) {
+    if profile.id.eq_ignore_ascii_case("PROTOTYPE 17") {
+        (PROTOTYPE17_SHOT_PERIOD_MS, PROTOTYPE17_ATTACK_MS)
+    } else {
+        (profile.shot_period_ms, profile.attack_ms)
+    }
+}
 
 // The renderer treats the complete spray as one continuous trajectory: adjacent
 // shot segments share the same WindMouse-adjusted boundary velocity instead of
@@ -208,10 +218,11 @@ impl ProfileEngine {
         // SARA moves for AT milliseconds and then sleeps ST milliseconds until
         // the next shot.  Do not spread the correction over the entire fire
         // period: that makes compensation arrive late in the game.
-        let period_ms = (profile.shot_period_ms * fire_rate_multiplier)
+        let (base_period_ms, base_attack_ms) = effective_profile_timing(profile);
+        let period_ms = (base_period_ms * fire_rate_multiplier)
             .round()
             .max(1.0) as u64;
-        let attack_ms = (profile.attack_ms * fire_rate_multiplier)
+        let attack_ms = (base_attack_ms * fire_rate_multiplier)
             .round()
             .max(1.0)
             .min(period_ms as f32) as u64;
@@ -516,7 +527,10 @@ fn sight_multiplier(availability: &ModuleAvailability, profile_id: &str, sight: 
 
 #[cfg(test)]
 mod tests {
-    use super::{sara_quantize, sight_multiplier, HumanizeMode, ProfileEngine, ProfileOptions};
+    use super::{
+        sara_quantize, sight_multiplier, HumanizeMode, ProfileEngine, ProfileOptions,
+        PROTOTYPE17_SHOT_PERIOD_MS,
+    };
     use crate::kinematic::endpoint_randomization_radius;
 
     fn engine() -> ProfileEngine {
@@ -795,6 +809,30 @@ mod tests {
         let expected = period_ms * 3 + (period_ms as f32 * 2.0).round() as u64;
         assert_eq!(first_queue_ms, expected);
         assert_eq!(first_queue_ms, period_ms * 3 + period_ms * 2);
+    }
+
+    #[test]
+    fn prototype17_uses_rapid_native_cadence_in_both_fire_modes() {
+        let engine = engine();
+        let semi = engine
+            .calculate_preview("PROTOTYPE 17", &ProfileOptions::default(), 7)
+            .expect("Prototype 17 semi-auto preview");
+        assert_eq!(semi.shot_period_ms, PROTOTYPE17_SHOT_PERIOD_MS);
+
+        let burst = engine
+            .calculate_preview(
+                "PROTOTYPE 17",
+                &ProfileOptions {
+                    burst: true,
+                    ..ProfileOptions::default()
+                },
+                7,
+            )
+            .expect("Prototype 17 burst preview");
+        // The preview reports the average cycle, so the explicit queue pause
+        // makes it larger than the 70 ms intra-burst period. It must still be
+        // below the old 600 ms fallback timing.
+        assert!(burst.shot_period_ms < PROTOTYPE17_SHOT_PERIOD_MS);
     }
 
     #[test]
