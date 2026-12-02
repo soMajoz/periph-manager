@@ -33,6 +33,25 @@ data class ControllerPreset(
     val toggleButton: String?,
 )
 
+/**
+ * A Rust loadout is a named view of an existing firmware profile.  It stores
+ * only the profile selector and module choices; global sensitivity/ADS/FOV
+ * deliberately do not belong here because they are controller-wide settings.
+ */
+data class ControllerLoadout(
+    val name: String,
+    val baseProfile: String,
+    val sight: String = "None",
+    val muzzle: String = "None",
+    val burst: Boolean = false,
+    val gas: Boolean = false,
+    val extendedMags: Boolean = false,
+    val autoClicker: Boolean = false,
+    val fireMode: String = "Burst (3)",
+    val hipfireMultiplier: Double = 1.0,
+    val burstDelayMultiplier: Double = 1.43,
+)
+
 data class ControllerArchive(
     val formatVersion: Int = CURRENT_VERSION,
     val createdAtUtc: String,
@@ -41,6 +60,7 @@ data class ControllerArchive(
     val apexSettings: Map<String, Any?>?,
     val macroVault: ControllerVault,
     val presets: Map<String, ControllerPreset>,
+    val loadouts: Map<String, ControllerLoadout> = emptyMap(),
     val gamepadMapping: ByteArray? = null,
 ) {
     companion object {
@@ -50,6 +70,40 @@ data class ControllerArchive(
 }
 
 object ControllerArchiveEditor {
+    fun saveLoadout(archive: ControllerArchive, loadout: ControllerLoadout): ControllerArchive {
+        val name = loadout.name.trim()
+        require(name.isNotEmpty()) { "Loadout name cannot be empty" }
+        require(loadout.baseProfile.isNotBlank()) { "Loadout base profile cannot be empty" }
+        require(!(loadout.burst && loadout.gas)) { "Burst module and gas compression are mutually exclusive" }
+        require(loadout.fireMode == "Burst (3)" || loadout.fireMode.equals("Semi-auto", true)) {
+            "Unsupported loadout fire mode"
+        }
+        require(loadout.hipfireMultiplier.isFinite() && loadout.hipfireMultiplier in 0.1..3.0) {
+            "Hip-fire multiplier is outside the supported range"
+        }
+        require(loadout.burstDelayMultiplier.isFinite() && loadout.burstDelayMultiplier in 0.5..10.0) {
+            "Burst delay multiplier is outside the supported range"
+        }
+        return archive.copy(
+            loadouts = (archive.loadouts + (name to loadout.copy(name = name))).toSortedMap(),
+        )
+    }
+
+    fun deleteLoadout(archive: ControllerArchive, name: String): ControllerArchive {
+        require(name in archive.loadouts) { "Loadout was not found" }
+        return archive.copy(loadouts = archive.loadouts - name)
+    }
+
+    fun renameLoadout(archive: ControllerArchive, currentName: String, requestedName: String): ControllerArchive {
+        val loadout = archive.loadouts[currentName] ?: throw IllegalArgumentException("Loadout was not found")
+        val newName = requestedName.trim()
+        require(newName.isNotEmpty()) { "Loadout name cannot be empty" }
+        require(newName == currentName || newName !in archive.loadouts) { "Loadout $newName already exists" }
+        return archive.copy(
+            loadouts = ((archive.loadouts - currentName) + (newName to loadout.copy(name = newName))).toSortedMap(),
+        )
+    }
+
     fun savePreset(archive: ControllerArchive, preset: ControllerPreset): ControllerArchive {
         val name = preset.name.trim()
         require(name.isNotEmpty()) { "Preset name cannot be empty" }
@@ -110,6 +164,7 @@ object ControllerArchiveCodec {
             .put("apex_settings", archive.apexSettings?.let(::mapToJson) ?: JSONObject.NULL)
             .put("macro_vault", vaultToJson(archive.macroVault))
             .put("presets", presetsToJson(archive.presets))
+            .put("loadouts", loadoutsToJson(archive.loadouts))
             .put("gamepad_mapping_b64", mapping.encodeBase64())
         return root.toString().toByteArray(StandardCharsets.UTF_8)
     }
@@ -123,6 +178,7 @@ object ControllerArchiveCodec {
             apexSettings = null,
             macroVault = decodeVault(root.requiredObject("macro_vault")),
             presets = decodePresets(root.optionalObject("presets")),
+            loadouts = decodeLoadouts(root.optionalObject("loadouts")),
         )
     }
 
@@ -151,6 +207,7 @@ object ControllerArchiveCodec {
             apexSettings = apex,
             macroVault = decodeVault(root.requiredObject("macro_vault")),
             presets = decodePresets(root.optionalObject("presets")),
+            loadouts = decodeLoadouts(root.optionalObject("loadouts")),
             gamepadMapping = mapping,
         )
     }
@@ -212,6 +269,37 @@ object ControllerArchiveCodec {
         }
     }
 
+    private fun decodeLoadouts(value: JSONObject?): Map<String, ControllerLoadout> {
+        if (value == null) return emptyMap()
+        return value.sortedKeys().associateWith { key ->
+            val loadout = value.optJSONObject(key)
+                ?: throw IllegalArgumentException("Loadout $key is not an object")
+            ControllerLoadout(
+                name = loadout.requiredString("name"),
+                baseProfile = loadout.requiredString("base_profile"),
+                sight = loadout.optString("sight", "None"),
+                muzzle = loadout.optString("muzzle", "None"),
+                burst = loadout.optBoolean("burst", false),
+                gas = loadout.optBoolean("gas", false),
+                extendedMags = loadout.optBoolean("extmag", false),
+                autoClicker = loadout.optBoolean("clicker", false),
+                fireMode = loadout.optString("firemode", "Burst (3)"),
+                hipfireMultiplier = loadout.optDouble("hipfire", 1.0),
+                burstDelayMultiplier = loadout.optDouble("burst_delay", 1.43),
+            ).also {
+                require(it.name.isNotBlank() && it.baseProfile.isNotBlank()) { "Loadout $key has an invalid identity" }
+                require(!(it.burst && it.gas)) { "Loadout $key enables mutually exclusive modules" }
+                require(it.fireMode == "Burst (3)" || it.fireMode.equals("Semi-auto", true)) {
+                    "Loadout $key has an unsupported fire mode"
+                }
+                require(it.hipfireMultiplier.isFinite() && it.hipfireMultiplier in 0.1..3.0 &&
+                    it.burstDelayMultiplier.isFinite() && it.burstDelayMultiplier in 0.5..10.0) {
+                    "Loadout $key contains an out-of-range numeric value"
+                }
+            }
+        }
+    }
+
     private fun vaultToJson(vault: ControllerVault): JSONObject = JSONObject()
         .put("index_pvault", vault.indexPvault?.encodeBase64() ?: JSONObject.NULL)
         .put("pack_files", JSONArray().also { files ->
@@ -236,6 +324,23 @@ object ControllerArchiveCodec {
                 .put("delay_ms", preset.delayMs)
                 .put("trigger_button", preset.triggerButton ?: JSONObject.NULL)
                 .put("toggle_button", preset.toggleButton ?: JSONObject.NULL))
+        }
+    }
+
+    private fun loadoutsToJson(loadouts: Map<String, ControllerLoadout>): JSONObject = JSONObject().also { output ->
+        loadouts.toSortedMap().forEach { (key, loadout) ->
+            output.put(key, JSONObject()
+                .put("name", loadout.name)
+                .put("base_profile", loadout.baseProfile)
+                .put("sight", loadout.sight)
+                .put("muzzle", loadout.muzzle)
+                .put("burst", loadout.burst)
+                .put("gas", loadout.gas)
+                .put("extmag", loadout.extendedMags)
+                .put("clicker", loadout.autoClicker)
+                .put("firemode", loadout.fireMode)
+                .put("hipfire", loadout.hipfireMultiplier)
+                .put("burst_delay", loadout.burstDelayMultiplier))
         }
     }
 

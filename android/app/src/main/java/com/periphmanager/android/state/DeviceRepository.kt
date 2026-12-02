@@ -36,8 +36,6 @@ data class DeviceSnapshot(
     val capabilities: Capabilities? = null,
     val params: Map<String, String> = emptyMap(),
     val firmware: ProfileFirmware? = null,
-    val archive: ControllerArchive? = null,
-    val methodPacks: Map<String, List<String>> = emptyMap(),
     val transfer: DeviceTransfer? = null,
     val activeContext: ControllerContext = ControllerContext.RUST,
     val inputMode: ControllerInputMode = ControllerInputMode.MOUSE,
@@ -79,14 +77,12 @@ data class ApexRuntimeState(
 class DeviceRepository(
     private val console: SessionConsole,
     private val onChanged: (DeviceSnapshot) -> Unit,
-    private val calibrationStore: CalibrationStore? = null,
 ) : Closeable {
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private var client: Pm1Client? = null
     private var eventMode = false
     private var eventTracker = EventSequenceTracker()
     private var firmwareAttempted = false
-    private var archiveAttempted = false
     private var snapshot = DeviceSnapshot()
     private var pendingProfileId: String? = null
     private var profileWriteScheduled = false
@@ -110,7 +106,6 @@ class DeviceRepository(
             eventMode = false
             eventTracker = EventSequenceTracker()
             firmwareAttempted = false
-            archiveAttempted = false
             pendingProfileId = null
             profileWriteScheduled = false
             contextSelection.reset()
@@ -169,8 +164,8 @@ class DeviceRepository(
     }
 
     fun toggleMacro() = enqueueWrite {
-        val current = snapshot.params["macro_enabled"]?.let { it == "1" }
-            ?: snapshot.runtime?.macroEnabled
+        val current = snapshot.runtime?.macroEnabled
+            ?: snapshot.params["macro_enabled"]?.let { it == "1" }
             ?: false
         writeParameter("macro_enabled", if (current) "0" else "1")
     }
@@ -385,17 +380,6 @@ class DeviceRepository(
         } else {
             writeParameter(profileKey(profileId, field), value)
         }
-        if (field == "sight" || field == "muzzle") {
-            val sight = if (field == "sight") value else snapshot.params[profileKey(profileId, "sight")] ?: "None"
-            val muzzle = if (field == "muzzle") value else snapshot.params[profileKey(profileId, "muzzle")] ?: "None"
-            applyStoredCalibration(profileId, sight, muzzle)
-        }
-    }
-
-    /** Apply the Android calibration for the active sight/muzzle combination. */
-    fun setRecoilCalibration(profileId: String, sight: String, muzzle: String, value: Float) = enqueueWrite {
-        val normalized = calibrationStore?.set(profileId, sight, muzzle, value) ?: value.coerceIn(0.25f, 2.5f)
-        writeParameter(profileKey(profileId, "calib"), formatCalibration(normalized))
     }
 
     fun toggleProfileParameter(profileId: String, field: String) = enqueueWrite {
@@ -416,275 +400,6 @@ class DeviceRepository(
         }
     }
 
-    fun uploadFirmware(bytes: ByteArray, onDone: (String) -> Unit = {}) = worker.execute {
-        mutationBlockReason()?.let { reason ->
-            publish(snapshot.copy(status = reason))
-            onDone(reason)
-            return@execute
-        }
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            publish(snapshot.copy(
-                transfer = DeviceTransfer("Uploading profile firmware", 0, bytes.size),
-                status = "Uploading profile firmware",
-                lastError = null,
-            ))
-            active.saveProfileFirmware(bytes) { completed, total ->
-                publish(snapshot.copy(
-                    transfer = DeviceTransfer("Uploading profile firmware", completed, total),
-                    status = "Uploading profile firmware",
-                ))
-            }
-            firmwareAttempted = false
-            snapshot = snapshot.copy(firmware = null, transfer = null)
-            refreshInternal(includeRuntime = !eventMode)
-            onDone("Profile firmware uploaded")
-        } catch (error: Exception) {
-            publish(snapshot.copy(transfer = null, status = "Profile firmware upload failed", lastError = error.message))
-            onDone(error.message ?: "Profile firmware upload failed")
-        }
-    }
-
-    fun downloadFirmware(onData: (ByteArray?) -> Unit) = worker.execute {
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            publish(snapshot.copy(
-                transfer = DeviceTransfer("Downloading profile firmware", 0, 0),
-                status = "Downloading profile firmware",
-                lastError = null,
-            ))
-            val firmware = active.loadProfileFirmware { completed, total ->
-                publish(snapshot.copy(
-                    transfer = DeviceTransfer("Downloading profile firmware", completed, total),
-                    status = "Downloading profile firmware",
-                ))
-            }
-            publish(snapshot.copy(transfer = null, status = "Profile firmware downloaded", lastError = null))
-            onData(firmware?.raw)
-        } catch (error: Exception) {
-            publish(snapshot.copy(transfer = null, status = "Profile firmware download failed", lastError = error.message))
-            onData(null)
-        }
-    }
-
-    fun uploadArchive(bytes: ByteArray, onDone: (String) -> Unit = {}) = worker.execute {
-        mutationBlockReason()?.let { reason ->
-            publish(snapshot.copy(status = reason))
-            onDone(reason)
-            return@execute
-        }
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            publish(snapshot.copy(
-                transfer = DeviceTransfer("Preparing controller archive", 0, 1, "steps"),
-                status = "Preparing controller archive",
-                lastError = null,
-            ))
-            val decoded = ControllerArchiveCodec.decode(bytes)
-            require(decoded.context == snapshot.activeContext) {
-                "Archive context does not match the active controller context"
-            }
-            val encoded = ControllerArchiveCodec.encode(decoded)
-            active.saveDeviceArchive(encoded) { completed, total ->
-                publish(snapshot.copy(
-                    transfer = DeviceTransfer("Uploading controller archive", completed, total),
-                    status = "Uploading controller archive",
-                ))
-            }
-            archiveAttempted = true
-            publish(snapshot.copy(
-                archive = decoded,
-                methodPacks = methodPackSummary(decoded),
-                transfer = null,
-                status = "Controller archive uploaded",
-            ))
-            refreshInternal(includeRuntime = !eventMode)
-            onDone("Device archive uploaded")
-        } catch (error: Exception) {
-            publish(snapshot.copy(transfer = null, status = "Device archive upload failed", lastError = error.message))
-            onDone(error.message ?: "Device archive upload failed")
-        }
-    }
-
-    fun downloadArchive(onData: (ByteArray?) -> Unit) = worker.execute {
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            publish(snapshot.copy(
-                transfer = DeviceTransfer("Downloading controller archive", 0, 0),
-                status = "Downloading controller archive",
-                lastError = null,
-            ))
-            val bytes = active.loadDeviceArchive { completed, total ->
-                publish(snapshot.copy(
-                    transfer = DeviceTransfer("Downloading controller archive", completed, total),
-                    status = "Downloading controller archive",
-                ))
-            }
-            publish(snapshot.copy(transfer = null, status = "Controller archive downloaded", lastError = null))
-            onData(bytes)
-        } catch (error: Exception) {
-            publish(snapshot.copy(transfer = null, status = "Device archive download failed", lastError = error.message))
-            onData(null)
-        }
-    }
-
-    fun saveCurrentPreset(name: String, onDone: (String) -> Unit = {}) = worker.execute {
-        mutationBlockReason()?.let { reason ->
-            publish(snapshot.copy(status = reason))
-            onDone(reason)
-            return@execute
-        }
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            val archive = snapshot.archive
-                ?: throw IllegalStateException("No controller archive is available for this context")
-            val updated = ControllerArchiveEditor.savePreset(archive, currentPreset(name))
-            persistControllerArchive(active, updated, "Preset saved on ESP32")
-            onDone("Preset saved on ESP32")
-        } catch (error: Exception) {
-            val message = error.message ?: "Preset save failed"
-            publish(snapshot.copy(status = "Preset save failed", lastError = message))
-            onDone(message)
-        }
-    }
-
-    fun deletePreset(name: String, onDone: (String) -> Unit = {}) = worker.execute {
-        mutationBlockReason()?.let { reason ->
-            publish(snapshot.copy(status = reason))
-            onDone(reason)
-            return@execute
-        }
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            val archive = snapshot.archive
-                ?: throw IllegalStateException("No controller archive is available for this context")
-            val updated = ControllerArchiveEditor.deletePreset(archive, name)
-            persistControllerArchive(active, updated, "Preset deleted from ESP32")
-            onDone("Preset deleted from ESP32")
-        } catch (error: Exception) {
-            val message = error.message ?: "Preset delete failed"
-            publish(snapshot.copy(status = "Preset delete failed", lastError = message))
-            onDone(message)
-        }
-    }
-
-    fun renamePreset(currentName: String, newName: String, onDone: (String) -> Unit = {}) = worker.execute {
-        mutationBlockReason()?.let { reason ->
-            publish(snapshot.copy(status = reason))
-            onDone(reason)
-            return@execute
-        }
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            val archive = snapshot.archive
-                ?: throw IllegalStateException("No controller archive is available for this context")
-            val updated = ControllerArchiveEditor.renamePreset(archive, currentName, newName)
-            persistControllerArchive(active, updated, "Preset renamed on ESP32")
-            onDone("Preset renamed on ESP32")
-        } catch (error: Exception) {
-            val message = error.message ?: "Preset rename failed"
-            publish(snapshot.copy(status = "Preset rename failed", lastError = message))
-            onDone(message)
-        }
-    }
-
-    fun applyPreset(name: String) = enqueueWrite {
-        val preset = snapshot.archive?.presets?.get(name)
-            ?: return@enqueueWrite publish(snapshot.copy(status = "Preset was not found on ESP32"))
-        writeParameter("sensitivity", preset.sensitivity.toString())
-        writeParameter("ads_sensitivity", preset.adsSensitivity.toString())
-        writeParameter("fov", preset.fov.toString())
-        writeParameter("humanizer_enabled", if (preset.humanize) "1" else "0")
-        if ("pull_strength" in snapshot.params) {
-            writeParameter("pull_strength", preset.pullStrength.toString())
-        }
-        if ("delay_ms" in snapshot.params) {
-            writeParameter("delay_ms", preset.delayMs.toString())
-        }
-        val activeProfile = snapshot.runtime?.activeProfile
-            ?: snapshot.params["active_weapon"]
-        if (!activeProfile.isNullOrBlank()) {
-            writeParameter(profileKey(activeProfile, "sight"), preset.sight)
-            writeParameter(profileKey(activeProfile, "muzzle"), preset.muzzle)
-        }
-        publish(snapshot.copy(status = "Preset applied by ESP32", lastError = null))
-    }
-
-    fun importMethodPacks(
-        files: List<Pair<String, ByteArray>>,
-        onDone: (String) -> Unit = {},
-    ) = worker.execute {
-        mutationBlockReason()?.let { reason ->
-            publish(snapshot.copy(status = reason))
-            onDone(reason)
-            return@execute
-        }
-        try {
-            require(files.isNotEmpty()) { "No method-pack files were selected" }
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            var updated = snapshot.archive
-                ?: throw IllegalStateException("No controller archive is available for this context")
-            var methodCount = 0
-            val packNames = linkedSetOf<String>()
-            files.forEachIndexed { index, (fileName, bytes) ->
-                publish(snapshot.copy(
-                    transfer = DeviceTransfer("Preparing method packs", index, files.size, "files"),
-                    status = "Preparing method packs",
-                    lastError = null,
-                ))
-                val imported = ControllerMethodVault.importPack(updated, fileName, bytes)
-                updated = imported.archive
-                methodCount += imported.methodNames.size
-                packNames += imported.packName
-                publish(snapshot.copy(
-                    transfer = DeviceTransfer("Preparing method packs", index + 1, files.size, "files"),
-                    status = "Preparing method packs",
-                ))
-            }
-            val destination = if (packNames.size == 1) packNames.single() else "${packNames.size} packs"
-            val noun = if (methodCount == 1) "method" else "methods"
-            val message = "Imported $methodCount $noun into $destination on ESP32"
-            persistControllerArchive(active, updated, message)
-            onDone(message)
-        } catch (error: Exception) {
-            val message = error.message ?: "Method-pack import failed"
-            publish(snapshot.copy(transfer = null, status = "Method-pack import failed", lastError = message))
-            onDone(message)
-        }
-    }
-
-    fun exportMethodPack(packName: String, onData: (ByteArray?) -> Unit) = worker.execute {
-        try {
-            val archive = snapshot.archive
-                ?: throw IllegalStateException("No controller archive is available for this context")
-            onData(ControllerMethodVault.exportPack(archive.macroVault, packName))
-        } catch (error: Exception) {
-            publish(snapshot.copy(status = "Method-pack export failed", lastError = error.message))
-            onData(null)
-        }
-    }
-
-    fun deleteMethodPack(packName: String, onDone: (String) -> Unit = {}) = worker.execute {
-        mutationBlockReason()?.let { reason ->
-            publish(snapshot.copy(status = reason))
-            onDone(reason)
-            return@execute
-        }
-        try {
-            val active = client ?: throw IllegalStateException("Controller is not connected")
-            val archive = snapshot.archive
-                ?: throw IllegalStateException("No controller archive is available for this context")
-            val updated = ControllerMethodVault.deletePack(archive, packName)
-            val message = "Deleted $packName from ESP32"
-            persistControllerArchive(active, updated, message)
-            onDone(message)
-        } catch (error: Exception) {
-            val message = error.message ?: "Method-pack delete failed"
-            publish(snapshot.copy(status = "Method-pack delete failed", lastError = message))
-            onDone(message)
-        }
-    }
-
     private fun writeParameter(key: String, value: String) {
         mutationBlockReason()?.let { reason ->
             publish(snapshot.copy(status = reason))
@@ -701,7 +416,7 @@ class DeviceRepository(
             val nextParams = if (isProfileModuleParameter(key)) {
                 optimisticProfileModuleParams(key, value)
             } else {
-                snapshot.params
+                snapshot.params + (key to value)
             }
             publish(snapshot.copy(
                 connected = true,
@@ -731,70 +446,6 @@ class DeviceRepository(
             next[key.removeSuffix("_gas") + "_burst"] = "0"
         }
         return next
-    }
-
-    private fun currentPreset(name: String): ControllerPreset {
-        val activeProfile = snapshot.runtime?.activeProfile
-            ?: snapshot.params["active_weapon"]
-        fun profileValue(field: String): String = activeProfile
-            ?.let { snapshot.params[profileKey(it, field)] }
-            ?: "None"
-        return ControllerPreset(
-            name = name,
-            packName = snapshot.params["pack_name"],
-            macroName = snapshot.params["macro_name"] ?: "None",
-            sight = profileValue("sight"),
-            muzzle = profileValue("muzzle"),
-            sensitivity = snapshot.params["sensitivity"]?.toDoubleOrNull() ?: 0.4,
-            adsSensitivity = snapshot.params["ads_sensitivity"]?.toDoubleOrNull() ?: 0.833,
-            fov = snapshot.params["fov"]?.toIntOrNull()?.coerceIn(0, 65_535) ?: 78,
-            pullStrength = snapshot.params["pull_strength"]?.toIntOrNull()?.coerceIn(0, 65_535) ?: 100,
-            humanize = snapshot.params["humanizer_enabled"] == "1",
-            delayMs = snapshot.params["delay_ms"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 15L,
-            triggerButton = snapshot.params["trigger_bind"],
-            toggleButton = snapshot.params["toggle_bind"],
-        )
-    }
-
-    private fun persistControllerArchive(
-        active: Pm1Client,
-        updated: ControllerArchive,
-        status: String,
-    ) {
-        publish(snapshot.copy(
-            transfer = DeviceTransfer("Preparing controller archive", 0, 1, "steps"),
-            status = "Preparing controller archive",
-            lastError = null,
-        ))
-        val encoded = ControllerArchiveCodec.encode(updated)
-        try {
-            active.saveDeviceArchive(encoded) { completed, total ->
-                publish(snapshot.copy(
-                    transfer = DeviceTransfer("Saving controller archive", completed, total),
-                    status = "Saving controller archive",
-                ))
-            }
-        } catch (error: Exception) {
-            publish(snapshot.copy(transfer = null))
-            throw error
-        }
-        archiveAttempted = true
-        publish(snapshot.copy(
-            archive = updated,
-            methodPacks = methodPackSummary(updated),
-            transfer = null,
-            status = status,
-            lastError = null,
-        ))
-    }
-
-    private fun methodPackSummary(archive: ControllerArchive?): Map<String, List<String>> {
-        if (archive == null) return emptyMap()
-        return runCatching { ControllerMethodVault.listPacks(archive.macroVault) }
-            .onFailure { error ->
-                console.push(SessionConsoleKind.WARN, error.message ?: "controller method-pack index read failed")
-            }
-            .getOrDefault(emptyMap())
     }
 
     private fun enqueueWrite(action: () -> Unit) {
@@ -909,12 +560,6 @@ class DeviceRepository(
         if (profileId != null) {
             val batch = ControllerProfileEditor.activationBatch(snapshot.params, profileId)
             batch.forEach { (key, value) -> writeParameter(key, value) }
-            val values = batch.toMap()
-            applyStoredCalibration(
-                profileId,
-                values[profileKey(profileId, "sight")] ?: "None",
-                values[profileKey(profileId, "muzzle")] ?: "None",
-            )
         }
         val continueDraining = synchronized(this) {
             if (pendingProfileId == null) {
@@ -929,8 +574,6 @@ class DeviceRepository(
         "w_${profileId.replace(' ', '_')}_$field"
 
     private fun availableProfileIds(): List<String> {
-        val firmwareIds = snapshot.firmware?.profiles.orEmpty().map { it.id }
-        if (firmwareIds.isNotEmpty()) return firmwareIds
         val ids = linkedSetOf<String>()
         val encodedOrder = snapshot.params["profile_order"]
         if (!encodedOrder.isNullOrBlank()) runCatching {
@@ -955,7 +598,6 @@ class DeviceRepository(
             (if (includeRuntime) 1 else 0) +
             (if (readDeviceDetails) 2 else 0) +
             (if (!firmwareAttempted) 1 else 0) +
-            (if (!archiveAttempted) 1 else 0) +
             (if (readDeviceDetails) 1 else 0)
         var completedSteps = 0
         fun stage(title: String) {
@@ -987,44 +629,21 @@ class DeviceRepository(
             val firmware = if (firmwareAttempted) {
                 snapshot.firmware
             } else {
-                stage("Reading profile firmware")
+                stage("Reading provisioned profile package")
                 runCatching {
                     active.loadProfileFirmware { completed, total ->
                         publish(snapshot.copy(
-                            transfer = DeviceTransfer("Reading profile firmware", completed, total),
-                            status = "Reading profile firmware",
+                            transfer = DeviceTransfer("Reading provisioned profile package", completed, total),
+                            status = "Reading provisioned profile package",
                         ))
                     }
                 }
                     .onSuccess { firmwareAttempted = true }
                     .onFailure { error ->
-                        // Keep the rest of the controller snapshot usable, but
-                        // do not permanently hide modules after one interrupted
-                        // PMFW transfer. A later refresh may retry it.
                         firmwareAttempted = false
-                        console.push(SessionConsoleKind.WARN, error.message ?: "profile firmware read failed")
+                        console.push(SessionConsoleKind.WARN, error.message ?: "provisioned profile package read failed")
                     }
                     .getOrElse { snapshot.firmware }
-                    .also { finishStep() }
-            }
-            val archive = if (archiveAttempted) {
-                snapshot.archive
-            } else {
-                stage("Reading controller archive")
-                runCatching {
-                    active.loadDeviceArchive { completed, total ->
-                        publish(snapshot.copy(
-                            transfer = DeviceTransfer("Reading controller archive", completed, total),
-                            status = "Reading controller archive",
-                        ))
-                    }?.let(ControllerArchiveCodec::decode)
-                }
-                    .onSuccess { archiveAttempted = true }
-                    .onFailure { error ->
-                        archiveAttempted = false
-                        console.push(SessionConsoleKind.WARN, error.message ?: "controller archive read failed")
-                    }
-                    .getOrElse { snapshot.archive }
                     .also { finishStep() }
             }
             if (readDeviceDetails) {
@@ -1048,8 +667,6 @@ class DeviceRepository(
                 capabilities = capabilities,
                 params = params,
                 firmware = firmware,
-                archive = archive,
-                methodPacks = methodPackSummary(archive),
                 transfer = null,
                 activeContext = runtime?.context ?: snapshot.activeContext,
                 inputMode = runtime?.inputMode ?: snapshot.inputMode,
@@ -1057,13 +674,6 @@ class DeviceRepository(
                 gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
                 lastError = null,
             ))
-            runtime?.activeProfile?.takeIf { it.isNotBlank() }?.let { profileId ->
-                applyStoredCalibration(
-                    profileId,
-                    params[profileKey(profileId, "sight")] ?: "None",
-                    params[profileKey(profileId, "muzzle")] ?: "None",
-                )
-            }
         } catch (error: Exception) {
             console.push(SessionConsoleKind.ERROR, error.message ?: "controller read failed")
             publish(snapshot.copy(
@@ -1116,6 +726,7 @@ class DeviceRepository(
                 publish(snapshot.copy(
                     connected = true,
                     status = "Synchronized with ESP32",
+                    params = snapshot.params + ("macro_enabled" to if (event.macroEnabled) "1" else "0"),
                     runtime = RuntimeState(
                         macroEnabled = event.macroEnabled,
                         streaming = event.streaming,
@@ -1203,9 +814,6 @@ class DeviceRepository(
                     activeContext = event.context,
                     inputMode = event.inputMode,
                     params = if (contextChanged) emptyMap() else snapshot.params,
-                    firmware = if (contextChanged || event.changed.contains("profiles", true)) null else snapshot.firmware,
-                    archive = if (contextChanged || event.changed.contains("archive", true)) null else snapshot.archive,
-                    methodPacks = if (contextChanged || event.changed.contains("archive", true)) emptyMap() else snapshot.methodPacks,
                     apexRuntime = if (event.context == ControllerContext.APEX) snapshot.apexRuntime else null,
                     gamepadMapping = gamepadMappingModel.confirmed,
                     gamepadMappingFresh = !gamepadMappingModel.needsRefresh,
@@ -1215,7 +823,6 @@ class DeviceRepository(
                     event.changed.contains("profiles", ignoreCase = true) ||
                     event.changed.contains("archive", ignoreCase = true)) {
                     firmwareAttempted = false
-                    if (contextChanged || event.changed.contains("archive", true)) archiveAttempted = false
                     refreshInternal(includeRuntime = false, readDeviceDetails = false)
                 }
             }
@@ -1348,16 +955,6 @@ class DeviceRepository(
         snapshot = next
         onChanged(next)
     }
-
-    private fun applyStoredCalibration(profileId: String, sight: String, muzzle: String) {
-        val store = calibrationStore ?: return
-        writeParameter(
-            profileKey(profileId, "calib"),
-            formatCalibration(store.multiplier(profileId, sight, muzzle)),
-        )
-    }
-
-    private fun formatCalibration(value: Float): String = "%.4f".format(java.util.Locale.US, value)
 
     override fun close() {
         worker.execute { client?.close(); client = null }

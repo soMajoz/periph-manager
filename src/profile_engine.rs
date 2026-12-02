@@ -13,6 +13,8 @@ use crate::profile_firmware::{FirmwareProfile, ProfileFirmware};
 const RUST_MOUSE_INPUT_SCALE: f32 = 3.6;
 const CROUCH_RECOIL_SCALE: f32 = 0.5;
 const MAGNIFIED_SCOPE_RECOIL_SCALE: f32 = 1.5;
+const EXTENDED_MAGAZINE_SCALE_NUMERATOR: usize = 5;
+const EXTENDED_MAGAZINE_SCALE_DENOMINATOR: usize = 4;
 const PROTOTYPE17_SHOT_PERIOD_MS: f32 = 100.0;
 const PROTOTYPE17_ATTACK_MS: f32 = 85.0;
 
@@ -21,6 +23,26 @@ fn effective_profile_timing(profile: &FirmwareProfile) -> (f32, f32) {
         (PROTOTYPE17_SHOT_PERIOD_MS, PROTOTYPE17_ATTACK_MS)
     } else {
         (profile.shot_period_ms, profile.attack_ms)
+    }
+}
+
+/// Return the exact number of rounds that can be fired for this profile.
+/// Rust's Extended Magazine modifier is `ceil(builtInSize * 1.25)` in
+/// `BaseProjectile.DelayedModsChanged`; keep the integer calculation here so
+/// the desktop preview and firmware package cannot drift on rounding.
+fn effective_shot_count(
+    profile: &FirmwareProfile,
+    availability: &ModuleAvailability,
+    options: &ProfileOptions,
+) -> usize {
+    let base = profile.shots as usize;
+    if options.extended_mags && availability.extended_mags {
+        (base * EXTENDED_MAGAZINE_SCALE_NUMERATOR
+            + EXTENDED_MAGAZINE_SCALE_DENOMINATOR
+            - 1)
+            / EXTENDED_MAGAZINE_SCALE_DENOMINATOR
+    } else {
+        base
     }
 }
 
@@ -185,12 +207,7 @@ impl ProfileEngine {
         // PMFW v2 stores one trajectory per profile; retain slot_num as a
         // compatibility input for callers that still serialize it.
         let _slot_num = options.slot_num.max(1);
-        let shot_limit = if options.extended_mags && availability.extended_mags {
-            ((profile.shots as f32) * 1.5).ceil() as u16
-        } else {
-            profile.shots
-        };
-        let bullets = shot_limit.min(profile.points.len() as u16) as usize;
+        let bullets = effective_shot_count(profile, &availability, options);
         if bullets == 0 {
             return None;
         }
@@ -266,7 +283,11 @@ impl ProfileEngine {
             vec![SprayRandomizationPoint::default(); bullets]
         };
         for bullet in 0..bullets {
-            let point = profile.points[bullet];
+            let point = profile
+                .points
+                .get(bullet)
+                .copied()
+                .or_else(|| profile.points.last().copied())?;
             let scaled_x = point.x * stance_multiplier * sight_multiplier * recoil_multiplier
                 / divisor;
             let scaled_y = point.y * stance_multiplier * sight_multiplier * recoil_multiplier
@@ -342,12 +363,7 @@ impl ProfileEngine {
     ) -> Option<PatternPreview> {
         let profile = self.profile(profile_id)?;
         let availability = self.module_availability(profile_id)?;
-        let shot_limit = if options.extended_mags && availability.extended_mags {
-            ((profile.shots as f32) * 1.5).ceil() as u16
-        } else {
-            profile.shots
-        };
-        let bullets = shot_limit.min(profile.points.len() as u16) as usize;
+        let bullets = effective_shot_count(profile, &availability, options);
         if bullets == 0 {
             return None;
         }
@@ -910,13 +926,55 @@ mod tests {
     fn checked_in_package_uses_current_rust_magazine_lengths() {
         let engine = engine();
         for (profile_id, expected_shots) in [
-            ("Custom SMG", 24_u16),
+            ("Custom SMG", 30_u16),
             ("T1_SMG", 18_u16),
             ("SKS", 15_u16),
+            ("PROTOTYPE 17", 18_u16),
         ] {
             let profile = engine.profile(profile_id).expect("profile in PMFW");
             assert_eq!(profile.shots, expected_shots, "{profile_id} magazine size");
             assert_eq!(profile.points.len(), expected_shots as usize, "{profile_id} vector length");
         }
+    }
+
+    #[test]
+    fn extended_magazine_uses_rust_ceil_125_percent_and_repeats_last_point() {
+        let engine = engine();
+        let options = ProfileOptions {
+            extended_mags: true,
+            ..ProfileOptions::default()
+        };
+        for (profile_id, expected_shots) in [
+            ("AK47", 38_usize),
+            ("THOMPSON", 25_usize),
+            ("Custom SMG", 38_usize),
+            ("PROTOTYPE 17", 23_usize),
+            ("PYTHON", 6_usize),
+        ] {
+            let preview = engine
+                .calculate_preview(profile_id, &options, 0x1234)
+                .expect("preview for checked-in profile");
+            assert_eq!(preview.vanilla.shots.len(), expected_shots, "{profile_id}");
+            assert_eq!(preview.randomized.shots.len(), expected_shots, "{profile_id}");
+        }
+    }
+
+    #[test]
+    fn burst_preview_stops_at_exact_capacity_including_partial_final_queue() {
+        let engine = engine();
+        let preview = engine
+            .calculate_preview(
+                "AK47",
+                &ProfileOptions {
+                    burst: true,
+                    extended_mags: true,
+                    ..ProfileOptions::default()
+                },
+                0xBEEF,
+            )
+            .expect("AK47 burst preview");
+        assert_eq!(preview.vanilla.shots.len(), 38);
+        // 38 rounds are 12 complete queues plus a final two-round queue.
+        assert_eq!(preview.vanilla.shots.len() % 3, 2);
     }
 }

@@ -96,7 +96,7 @@ const char *const WEAPON_NAMES[] = {
     "M39", "P250", "M92", "PROTOTYPE_17", "PYTHON", "REVOLVER", "MINIGUN", "SKS", nullptr,
 };
 const char *const WEAPON_FIELDS[] = {
-    "bind", "sight", "muzzle", "burst", "gas", "extmag", "laser", "target", "clicker", "hipfire", "sil", "boost", "firemode", "calib", "burst_delay", nullptr,
+    "bind", "sight", "muzzle", "burst", "gas", "extmag", "laser", "target", "clicker", "hipfire", "sil", "boost", "firemode", "burst_delay", nullptr,
 };
 
 enum class UploadState : uint8_t { Idle, Receiving };
@@ -1232,6 +1232,37 @@ bool active_firmware(char &slot, uint32_t &length, uint32_t &crc)
     return true;
 }
 
+bool provision_bundled_release_firmware()
+{
+#if defined(PM_RELEASE_BUILD)
+    if (active_game_is_apex() || !storage_ready) return false;
+    char slot = 'a';
+    uint32_t length = 0;
+    uint32_t crc = 0;
+    if (active_firmware(slot, length, crc)) return true;
+    uint32_t bundled_length = 0;
+    uint32_t bundled_crc = 0;
+    if (!file_size(RUST_FIRMWARE_SLOT_A_PATH, bundled_length) ||
+        !crc32_file(RUST_FIRMWARE_SLOT_A_PATH, bundled_crc)) {
+        ESP_LOGE(TAG, "release PMFW bundle is missing or unreadable");
+        return false;
+    }
+    if (nvs_set_u32(preferences, "fw_rust_a_len", bundled_length) != ESP_OK ||
+        nvs_set_u32(preferences, "fw_rust_a_crc", bundled_crc) != ESP_OK ||
+        nvs_set_u8(preferences, "fw_rust_a_ver", 1) != ESP_OK ||
+        nvs_set_str(preferences, "fw_active_rust", "a") != ESP_OK ||
+        nvs_commit(preferences) != ESP_OK) {
+        ESP_LOGE(TAG, "cannot provision bundled release PMFW metadata");
+        return false;
+    }
+    ESP_LOGI(TAG, "provisioned bundled release PMFW: %u bytes",
+             static_cast<unsigned>(bundled_length));
+    return true;
+#else
+    return false;
+#endif
+}
+
 void reset_upload(bool remove_file)
 {
     if (upload_file != nullptr) {
@@ -2238,12 +2269,51 @@ void set_hot_param(char *payload)
     protocol_print("PM1 PARAM_OK %s\n", wire_key);
 }
 
-void send_hot_param_if_present(const char *key)
+const char *rust_default_parameter_value(const char *key)
+{
+    if (key == nullptr) return nullptr;
+    const char *value = nullptr;
+    if (strcmp(key, "sensitivity") == 0) value = "0.7";
+    else if (strcmp(key, "ads_sensitivity") == 0) value = "0.7";
+    else if (strcmp(key, "fov") == 0) value = "90";
+    else if (strcmp(key, "crouch_enabled") == 0) value = "1";
+    else if (strcmp(key, "crouch_bind") == 0) value = "Left Ctrl";
+    else if (strcmp(key, "humanizer_enabled") == 0) value = "0";
+    else if (strcmp(key, "humanizer_strength") == 0) value = "1.0";
+    else if (strcmp(key, "cycle_bind") == 0) value = "Left Alt";
+    else if (strcmp(key, "toggle_bind") == 0) value = "Unbound";
+    else if (strcmp(key, "macro_enabled") == 0) value = "1";
+    else if (strcmp(key, "ads_only") == 0) value = "1";
+    else if (strcmp(key, "ads_bind") == 0) value = "Mouse Right";
+    else if (strcmp(key, "hipfire_en") == 0) value = "0";
+    else if (strcmp(key, "stp_crouch") == 0) value = "100";
+    else if (strcmp(key, "stp_stand") == 0) value = "100";
+    else if (strcmp(key, "active_weapon") == 0) value = profile_runtime_active_profile();
+    return value;
+}
+
+bool rust_default_parameter(const char *key, char *output, size_t output_size)
+{
+    if (output == nullptr || output_size == 0) return false;
+    const char *value = rust_default_parameter_value(key);
+    if (value == nullptr || *value == '\0') return false;
+    strncpy(output, value, output_size - 1);
+    output[output_size - 1] = '\0';
+    return true;
+}
+
+bool send_hot_param_if_present(const char *key)
 {
     char value[PARAM_VALUE_MAX_LEN + 1] = {};
     if (hot_parameter_string(key, value, sizeof(value))) {
         protocol_print("%s %s\n", key, value);
+        return true;
     }
+    if (rust_default_parameter(key, value, sizeof(value))) {
+        protocol_print("%s %s\n", key, value);
+        return true;
+    }
+    return false;
 }
 
 void send_apex_effective_parameter(size_t index)
@@ -2281,7 +2351,8 @@ void send_hot_params()
     uint32_t count = 0;
     for (size_t index = 0; PARAM_KEYS[index] != nullptr; ++index) {
         if (command_route_cancelled()) return;
-        if (hot_parameter_has_string(PARAM_KEYS[index])) {
+        if (hot_parameter_has_string(PARAM_KEYS[index]) ||
+            rust_default_parameter_value(PARAM_KEYS[index]) != nullptr) {
             ++count;
         }
         if ((index & 0x0Fu) == 0) vTaskDelay(1);
@@ -2863,11 +2934,23 @@ void process_command(char *command)
     } else if (strcmp(command, "F") == 0 || strcmp(command, "f") == 0) {
         send_active_profile_firmware();
     } else if (command[0] == 'U' || command[0] == 'u') {
+#if defined(PM_RELEASE_BUILD)
+        send_error("COMMAND", "profile package upload is disabled in release firmware");
+#else
         start_firmware_upload(&command[1]);
+#endif
     } else if (command[0] == 'X' || command[0] == 'x') {
+#if defined(PM_RELEASE_BUILD)
+        send_error("COMMAND", "profile package upload is disabled in release firmware");
+#else
         append_firmware_upload(&command[1]);
+#endif
     } else if (strcmp(command, "Y") == 0 || strcmp(command, "y") == 0) {
+#if defined(PM_RELEASE_BUILD)
+        send_error("COMMAND", "profile package upload is disabled in release firmware");
+#else
         finalize_firmware_upload();
+#endif
     } else if (command[0] == 'S' || command[0] == 's') {
         set_hot_param(&command[1]);
     } else if (strcmp(command, "L") == 0 || strcmp(command, "l") == 0) {
@@ -2919,6 +3002,7 @@ bool state_protocol_init()
     }
     storage_ready = true;
     migrate_legacy_rust_storage();
+    provision_bundled_release_firmware();
     migrate_hot_parameters_to_littlefs();
     if (!hot_parameter_string_for_game(
             GLOBAL_PARAMETER_GAME, GAMEPAD_USB_TOGGLE_BIND_KEY,

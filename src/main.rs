@@ -15,6 +15,7 @@ mod gamepad_geometry;
 mod gamepad_mapping;
 mod kinematic;
 mod macro_vault;
+mod loadouts;
 mod port_bus;
 mod presets;
 mod profile_engine;
@@ -49,8 +50,9 @@ use gamepad_binder::{render_gamepad_binder, GamepadBinderAction, GamepadBinderSt
 use gamepad_geometry::GamepadGeometry;
 use gamepad_mapping::{GamepadMappingSnapshot, TargetId};
 use macro_vault::MacroVault;
+use loadouts::{LoadoutStore, RustLoadout};
 use port_bus::{BusAbortHandle, BusInterface, ControllerRuntimeStatus, SharedBus};
-use presets::{MacroPreset, PresetStore};
+use presets::MacroPreset;
 use profile_engine::{
     HumanizeMode, PatternPreview, PatternPreviewSample, PatternPreviewTrack, ProfileEngine,
     ProfileOptions,
@@ -144,6 +146,18 @@ fn main() -> Result<(), eframe::Error> {
                 preset_draft: MacroPreset::default(),
                 preset_status: String::new(),
                 pending_preset_delete: None,
+                loadout_draft: RustLoadout {
+                    name: "New Loadout".to_string(),
+                    base_profile: selected_profile.clone(),
+                    sight: "None".to_string(),
+                    muzzle: "None".to_string(),
+                    fire_mode: "Burst (3)".to_string(),
+                    hipfire_multiplier: 1.0,
+                    burst_delay_multiplier: 1.43,
+                    ..Default::default()
+                },
+                loadout_status: String::new(),
+                pending_loadout_delete: None,
                 profile_engine,
                 // The catalog is immutable compile-time data; runtime
                 // values remain controller-owned. Seeding this cache avoids
@@ -255,6 +269,9 @@ struct PeriphDashboard {
     preset_draft: MacroPreset,
     preset_status: String,
     pending_preset_delete: Option<String>,
+    loadout_draft: RustLoadout,
+    loadout_status: String,
+    pending_loadout_delete: Option<String>,
     profile_engine: ProfileEngine,
     /// In-memory copy of the controller-owned Rust PMFW package. It avoids
     /// re-reading the full package on every Apex/Rust context switch while
@@ -655,20 +672,23 @@ impl eframe::App for PeriphDashboard {
 impl PeriphDashboard {
     fn render_navigation(&mut self, ui: &mut egui::Ui) {
         let gap = ui.spacing().item_spacing.x;
-        let slot_width = ((ui.available_width() - gap * 5.0).max(0.0)) / 6.0;
+        let mut navigation = vec![
+            (DashboardPage::Control, "RUST"),
+            (DashboardPage::MacroPacks, "METHOD PACKS"),
+        ];
+        if self.active_game == GameId::Rust {
+            navigation.push((DashboardPage::Presets, "LOADOUTS"));
+        }
+        navigation.extend([
+            (DashboardPage::Firmware, "PROFILE FIRMWARE"),
+            (DashboardPage::Console, "CONSOLE"),
+            (DashboardPage::Settings, "SETTINGS"),
+        ]);
+        let slot_count = navigation.len().max(1) as f32;
+        let slot_width = ((ui.available_width() - gap * (slot_count - 1.0)).max(0.0)) / slot_count;
         ui.horizontal(|row| {
             row.spacing_mut().item_spacing.x = gap;
-            for (index, (page, label)) in [
-                (DashboardPage::Control, "RUST"),
-                (DashboardPage::MacroPacks, "METHOD PACKS"),
-                (DashboardPage::Presets, "PRESETS"),
-                (DashboardPage::Firmware, "PROFILE FIRMWARE"),
-                (DashboardPage::Console, "CONSOLE"),
-                (DashboardPage::Settings, "SETTINGS"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (index, (page, label)) in navigation.iter().copied().enumerate() {
                 if index == 0 {
                     row.allocate_ui_with_layout(
                         Vec2::new(slot_width, 28.0),
@@ -677,10 +697,14 @@ impl PeriphDashboard {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let arrow_width = 22.0;
                             let body_width = (slot_width - arrow_width).max(44.0);
-                            // The selector represents the active game even
-                            // while another page is open, so both segments
-                            // use the same active-tab fill.
-                            let fill = Color32::from_rgb(25, 57, 104);
+                            // On a secondary page the game selector is a
+                            // neutral navigation control; only the currently
+                            // open game page receives the active fill.
+                            let fill = if self.page == DashboardPage::Control {
+                                Color32::from_rgb(25, 57, 104)
+                            } else {
+                                SURFACE
+                            };
                             let body = ui.add_sized(
                                 [body_width, 28.0],
                                 egui::Button::new("")
@@ -1562,111 +1586,112 @@ impl PeriphDashboard {
     fn render_presets_page(&mut self, ui: &mut egui::Ui) {
         render_panel_card(
             ui,
-            "SAVED PRESETS",
-            "Save and reuse base settings and mouse bindings.",
+            "RUST LOADOUTS",
+            "Named combinations of an existing weapon profile and every compatible module. Global sensitivity, ADS and FOV stay outside loadouts.",
             0.0,
             |ui, this| {
                 ui.columns(2, |columns| {
-                    columns[0].label(
-                        RichText::new("AVAILABLE PRESETS")
-                            .size(10.0)
-                            .strong()
-                            .color(MUTED),
-                    );
-                    for name in PresetStore::list().into_keys() {
-                        if columns[0].button(&name).clicked() {
-                            if let Some(preset) = PresetStore::get(&name) {
-                                this.preset_draft = preset;
-                                this.preset_status = format!("Loaded {name}.");
-                            }
+                    columns[0].label(RichText::new("CUSTOM LOADOUTS").size(10.0).strong().color(MUTED));
+                    for (name, loadout) in LoadoutStore::list() {
+                        if columns[0].selectable_label(this.loadout_draft.name == name, &name).clicked() {
+                            this.loadout_draft = loadout;
+                            this.loadout_status = format!("Loaded {name}.");
+                            this.pending_loadout_delete = None;
                         }
                     }
-                    columns[1].label(
-                        RichText::new("PRESET DETAILS")
-                            .size(10.0)
-                            .strong()
-                            .color(MUTED),
-                    );
+                    columns[0].add_space(8.0);
+                    columns[0].label(RichText::new("BASE PROFILES ALSO REMAIN IN RUST").size(10.0).color(MUTED));
+                    columns[1].label(RichText::new("LOADOUT DETAILS").size(10.0).strong().color(MUTED));
+                    columns[1].horizontal(|ui| { ui.label("Name"); ui.text_edit_singleline(&mut this.loadout_draft.name); });
                     columns[1].horizontal(|ui| {
-                        ui.label("Name");
-                        ui.text_edit_singleline(&mut this.preset_draft.name);
+                        ui.label("Base weapon");
+                        egui::ComboBox::from_id_source("loadout_base_profile")
+                            .selected_text(&this.loadout_draft.base_profile)
+                            .show_ui(ui, |ui| {
+                                for id in this.profile_engine.profile_ids() {
+                                    ui.selectable_value(&mut this.loadout_draft.base_profile, id.clone(), id);
+                                }
+                            });
+                    });
+                    let availability = this.profile_engine.module_availability(&this.loadout_draft.base_profile);
+                    if let Some(availability) = availability {
+                        if !availability.sights.iter().any(|value| value.eq_ignore_ascii_case(&this.loadout_draft.sight)) {
+                            this.loadout_draft.sight = availability.sights.first().copied().unwrap_or("None").to_string();
+                        }
+                        if !availability.muzzles.iter().any(|value| value.eq_ignore_ascii_case(&this.loadout_draft.muzzle)) {
+                            this.loadout_draft.muzzle = availability.muzzles.first().copied().unwrap_or("None").to_string();
+                        }
+                        if !availability.burst { this.loadout_draft.burst = false; }
+                        if !availability.gas { this.loadout_draft.gas = false; }
+                        if !availability.extended_mags { this.loadout_draft.extended_mags = false; }
+                        if !this.profile_engine.profile(&this.loadout_draft.base_profile).is_some_and(|profile| profile.semi_auto) {
+                            this.loadout_draft.auto_clicker = false;
+                        }
+                        if this.loadout_draft.burst && this.loadout_draft.gas { this.loadout_draft.gas = false; }
+                        columns[1].horizontal(|ui| {
+                            ui.label("Sight");
+                            egui::ComboBox::from_id_source("loadout_sight")
+                                .selected_text(&this.loadout_draft.sight)
+                                .show_ui(ui, |ui| { for option in &availability.sights { ui.selectable_value(&mut this.loadout_draft.sight, option.to_string(), *option); } });
+                        });
+                        columns[1].horizontal(|ui| {
+                            ui.label("Muzzle");
+                            egui::ComboBox::from_id_source("loadout_muzzle")
+                                .selected_text(&this.loadout_draft.muzzle)
+                                .show_ui(ui, |ui| { for option in &availability.muzzles { ui.selectable_value(&mut this.loadout_draft.muzzle, option.to_string(), *option); } });
+                        });
+                        if availability.burst && this.loadout_draft.base_profile != "PROTOTYPE 17" {
+                            columns[1].checkbox(&mut this.loadout_draft.burst, "Burst module");
+                        }
+                        if availability.gas {
+                            let before = this.loadout_draft.gas;
+                            if columns[1].checkbox(&mut this.loadout_draft.gas, "Gas compression").changed() && this.loadout_draft.gas { this.loadout_draft.burst = false; }
+                            if before != this.loadout_draft.gas && this.loadout_draft.gas { this.loadout_draft.burst = false; }
+                        }
+                        if availability.extended_mags { columns[1].checkbox(&mut this.loadout_draft.extended_mags, "Extended magazine"); }
+                        if this.profile_engine.profile(&this.loadout_draft.base_profile).is_some_and(|profile| profile.semi_auto) {
+                            columns[1].checkbox(&mut this.loadout_draft.auto_clicker, "Human-like auto clicker");
+                        }
+                        if this.loadout_draft.base_profile.eq_ignore_ascii_case("PROTOTYPE 17") {
+                            columns[1].horizontal(|ui| {
+                                ui.label("Fire mode");
+                                egui::ComboBox::from_id_source("loadout_fire_mode").selected_text(&this.loadout_draft.fire_mode).show_ui(ui, |ui| {
+                                    for mode in ["Burst (3)", "Semi-auto"] { ui.selectable_value(&mut this.loadout_draft.fire_mode, mode.to_string(), mode); }
+                                });
+                            });
+                            this.loadout_draft.burst = this.loadout_draft.fire_mode == "Burst (3)";
+                        }
+                    }
+                    columns[1].horizontal(|ui| {
+                        ui.label("Hip-fire scale");
+                        ui.add(egui::DragValue::new(&mut this.loadout_draft.hipfire_multiplier).range(0.1..=3.0).speed(0.01));
                     });
                     columns[1].horizontal(|ui| {
-                        ui.label("Method");
-                        ui.text_edit_singleline(&mut this.preset_draft.macro_name);
+                        ui.label("Burst queue delay");
+                        ui.add(egui::DragValue::new(&mut this.loadout_draft.burst_delay_multiplier).range(0.5..=10.0).speed(0.05));
                     });
-                    columns[1].horizontal(|ui| {
-                        ui.label("Sensitivity");
-                        ui.add(
-                            egui::DragValue::new(&mut this.preset_draft.sensitivity).speed(0.01),
-                        );
-                    });
-                    columns[1].horizontal(|ui| {
-                        ui.label("ADS");
-                        ui.add(
-                            egui::DragValue::new(&mut this.preset_draft.ads_sensitivity)
-                                .speed(0.01),
-                        );
-                    });
-                    columns[1].horizontal(|ui| {
-                        ui.label("Delay (ms)");
-                        ui.add(
-                            egui::DragValue::new(&mut this.preset_draft.delay_ms).range(1..=1000),
-                        );
-                    });
-                    if columns[1]
-                        .button(
-                            RichText::new("SAVE PRESET")
-                                .size(11.0)
-                                .strong()
-                                .color(ACCENT_BRIGHT),
-                        )
-                        .clicked()
-                    {
-                        this.preset_status = match PresetStore::save(this.preset_draft.clone()) {
-                            Ok(()) => {
-                                this.mark_device_changed();
-                                "Preset saved.".to_string()
-                            }
+                    if columns[1].button(RichText::new("SAVE LOADOUT").size(11.0).strong().color(ACCENT_BRIGHT)).clicked() {
+                        this.loadout_status = match LoadoutStore::save(this.loadout_draft.clone()) {
+                            Ok(()) => { this.mark_device_changed(); "Loadout saved.".to_string() }
                             Err(error) => error,
                         };
                     }
-                    let confirm = this.pending_preset_delete.as_deref()
-                        == Some(this.preset_draft.name.as_str());
-                    if columns[1]
-                        .button(
-                            RichText::new(if confirm {
-                                "CONFIRM DELETE"
-                            } else {
-                                "DELETE PRESET"
-                            })
-                            .size(10.0)
-                            .color(Color32::from_rgb(255, 140, 150)),
-                        )
-                        .clicked()
-                    {
+                    if columns[1].button("APPLY LOADOUT").clicked() {
+                        this.apply_rust_loadout(this.loadout_draft.clone());
+                        this.loadout_status = format!("Applied {}.", this.loadout_draft.name);
+                    }
+                    let confirm = this.pending_loadout_delete.as_deref() == Some(this.loadout_draft.name.as_str());
+                    if columns[1].button(RichText::new(if confirm { "CONFIRM DELETE" } else { "DELETE LOADOUT" }).size(10.0).color(Color32::from_rgb(255, 140, 150))).clicked() {
                         if confirm {
-                            this.preset_status = match PresetStore::delete(&this.preset_draft.name)
-                            {
-                                Ok(true) => {
-                                    this.mark_device_changed();
-                                    "Preset deleted.".to_string()
-                                }
-                                Ok(false) => "Preset was not found.".to_string(),
-                                Err(error) => error,
-                            };
-                            this.pending_preset_delete = None;
+                            this.loadout_status = if LoadoutStore::delete(&this.loadout_draft.name) { this.mark_device_changed(); "Loadout deleted.".to_string() } else { "Loadout was not found.".to_string() };
+                            this.pending_loadout_delete = None;
                         } else {
-                            this.pending_preset_delete = Some(this.preset_draft.name.clone());
-                            this.preset_status =
-                                "Click DELETE PRESET again to confirm.".to_string();
+                            this.pending_loadout_delete = Some(this.loadout_draft.name.clone());
+                            this.loadout_status = "Click DELETE LOADOUT again to confirm.".to_string();
                         }
                     }
                 });
-                if !this.preset_status.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(&this.preset_status).size(11.0).color(MUTED));
-                }
+                if !this.loadout_status.is_empty() { ui.add_space(8.0); ui.label(RichText::new(&this.loadout_status).size(11.0).color(MUTED)); }
             },
             self,
         );
@@ -2266,6 +2291,22 @@ impl PeriphDashboard {
                 }
             });
         self.render_profile_library_scrollbar(ui, scroll_output.inner_rect, grid_height);
+
+        // Custom loadouts are shown in the same Rust profile panel as the
+        // firmware profiles. They still resolve to the existing base profile
+        // when applied, so no duplicate recoil table is created.
+        if !LoadoutStore::list().is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("CUSTOM LOADOUTS").size(10.0).strong().color(ACCENT_BRIGHT));
+            ui.horizontal_wrapped(|row| {
+                for (name, loadout) in LoadoutStore::list() {
+                    let selected = self.rust_loadout_matches_active(&loadout);
+                    if row.add(egui::Button::new(RichText::new(&name).size(10.0)).fill(if selected { Color32::from_rgb(25, 57, 104) } else { SURFACE_RAISED })).clicked() {
+                        self.apply_rust_loadout(loadout);
+                    }
+                }
+            });
+        }
 
         if !pointer_released {
             if let (Some(drag), Some(tile_width), Some(pointer)) = (
@@ -3182,6 +3223,51 @@ impl PeriphDashboard {
             .profile_engine
             .summary(&self.selected_profile, &self.active_profile_options());
         self.binding_message = format!("{} selected", self.selected_profile);
+    }
+
+    fn apply_rust_loadout(&mut self, loadout: RustLoadout) {
+        if self.active_game != GameId::Rust || self.profile_engine.profile(&loadout.base_profile).is_none() {
+            self.loadout_status = "Loadout base profile is unavailable in the current Rust PMFW.".to_string();
+            return;
+        }
+        self.saved_control.weapons.insert(loadout.base_profile.clone(), WeaponSettings {
+            sight: loadout.sight.clone(),
+            muzzle: loadout.muzzle.clone(),
+            silencer: loadout.muzzle.eq_ignore_ascii_case("Silencer"),
+            muzzle_boost: loadout.muzzle.eq_ignore_ascii_case("Muzzle Boost"),
+            burst: loadout.burst,
+            gas: loadout.gas,
+            extended_mags: loadout.extended_mags,
+            auto_clicker: loadout.auto_clicker,
+            fire_mode: loadout.fire_mode.clone(),
+            hipfire_multiplier: loadout.hipfire_multiplier,
+            burst_delay_multiplier: loadout.burst_delay_multiplier,
+            ..self.saved_control.weapons.get(&loadout.base_profile).cloned().unwrap_or_default()
+        });
+        self.selected_profile = loadout.base_profile.clone();
+        self.saved_control.selected_weapon = Some(self.selected_profile.clone());
+        self.pending_profile_selection = Some(self.selected_profile.clone());
+        self.device_sync.queue_profile_activation(
+            ProtocolContext::Primary,
+            &self.saved_control,
+            &self.selected_profile,
+            self.connected,
+        );
+        self.persist_control_state();
+        self.profile_status = format!("Applied Rust loadout {}.", loadout.name);
+    }
+
+    fn rust_loadout_matches_active(&self, loadout: &RustLoadout) -> bool {
+        if self.active_game != GameId::Rust || self.selected_profile != loadout.base_profile {
+            return false;
+        }
+        let Some(settings) = self.saved_control.weapons.get(&loadout.base_profile) else { return false; };
+        settings.sight == loadout.sight && settings.muzzle == loadout.muzzle &&
+            settings.burst == loadout.burst && settings.gas == loadout.gas &&
+            settings.extended_mags == loadout.extended_mags && settings.auto_clicker == loadout.auto_clicker &&
+            settings.fire_mode == loadout.fire_mode &&
+            (settings.hipfire_multiplier - loadout.hipfire_multiplier).abs() < f32::EPSILON &&
+            (settings.burst_delay_multiplier - loadout.burst_delay_multiplier).abs() < f32::EPSILON
     }
 
     fn persist_control_state(&mut self) {
@@ -5385,6 +5471,18 @@ mod runtime_status_tests {
             preset_draft: MacroPreset::default(),
             preset_status: String::new(),
             pending_preset_delete: None,
+            loadout_draft: RustLoadout {
+                name: "New Loadout".to_string(),
+                base_profile: selected_profile.clone(),
+                sight: "None".to_string(),
+                muzzle: "None".to_string(),
+                fire_mode: "Burst (3)".to_string(),
+                hipfire_multiplier: 1.0,
+                burst_delay_multiplier: 1.43,
+                ..Default::default()
+            },
+            loadout_status: String::new(),
+            pending_loadout_delete: None,
             profile_engine,
             rust_profile_firmware_cache: Some(device_sync::bundled_profile_firmware()),
             hot_context_cache: [None, None],

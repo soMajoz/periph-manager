@@ -1,0 +1,529 @@
+{
+  "metadata": {
+    "source_lua": "F:\\real\\New Rust Logitech - SARA SCRIPTS .lua",
+    "weapon": "AK47",
+    "mode": "live",
+    "sensitivity": 1.0,
+    "ads_sensitivity": 1.0,
+    "fov": 90.0,
+    "shots_requested": 30,
+    "shots_planned": 30,
+    "attack_ms": 100,
+    "sara_ak47_rpm_variable_ms": 133.3,
+    "period_ms": 133.3,
+    "remainder_ms": 33.30000000000001,
+    "module_multiplier": 1.0,
+    "silencer": 1.0,
+    "sara_semantics": "Smoothing + X/Y fractional overflow"
+  },
+  "shots": [
+    {
+      "shot": 0,
+      "raw_x": -0.000154824,
+      "raw_y": -1.35924,
+      "scaled_x": 0.0015928395061728393,
+      "scaled_y": 13.98395061728395,
+      "target_x": 0,
+      "target_y": 14,
+      "overflow_x": -0.0015928395061728393,
+      "overflow_y": 0.9839506172839503
+    },
+    {
+      "shot": 1,
+      "raw_x": 0.194862,
+      "raw_y": -1.3698,
+      "scaled_x": -2.004753086419753,
+      "scaled_y": 14.09259259259259,
+      "target_x": -2,
+      "target_y": 15,
+      "overflow_x": 0.0031602469135802993,
+      "overflow_y": 0.07654320987654017
+    },
+    {
+      "shot": 2,
+      "raw_x": 0.392001,
+      "raw_y": -1.36752,
+      "scaled_x": -4.032932098765432,
+      "scaled_y": 14.069135802469136,
+      "target_x": -4,
+      "target_y": 14,
+      "overflow_x": 0.036092345679012316,
+      "overflow_y": 0.14567901234567593
+    },
+    {
+      "shot": 3,
+      "raw_x": 0.511897,
+      "raw_y": -1.36385,
+      "scaled_x": -5.2664300411522635,
+      "scaled_y": 14.031378600823045,
+      "target_x": -5,
+      "target_y": 14,
+      "overflow_x": 0.30252238683127586,
+      "overflow_y": 0.1770576131687207
+    },
+    {
+      "shot": 4,
+      "raw_x": 0.645919,
+      "raw_y": -1.36371,
+      "scaled_x": -6.64525720164609,
+      "scaled_y": 14.029938271604937,
+      "target_x": -7,
+      "target_y": 14,
+      "overflow_x": -0.052220411522634125,
+      "overflow_y": 0.20699588477365793
+    },
+    {
+      "shot": 5,
+      "raw_x": 0.764742,
+      "raw_y": -1.34659,
+      "scaled_x": -7.867716049382715,
+      "scaled_y": 13.853806584362138,
+      "target_x": -8,
+      "target_y": 15,
+      "overflow_x": -0.18450436213991872,
+      "overflow_y": 0.06080246913579579
+    },
+    {
+      "shot": 6,
+      "raw_x": 0.801947,
+      "raw_y": -1.3577,
+      "scaled_x": -8.250483539094649,
+      "scaled_y": 13.96810699588477,
+      "target_x": -8,
+      "target_y": 15,
+      "overflow_x": 0.06597917695473021,
+      "overflow_y": 0.02890946502056657
+    },
+    {
+      "shot": 7,
+      "raw_x": 0.804774,
+      "raw_y": -1.33788,
+      "scaled_x": -8.279567901234566,
+      "scaled_y": 13.764197530864196,
+      "target_x": -8,
+      "target_y": 14,
+      "overflow_x": 0.3455470781892964,
+      "overflow_y": 0.793106995884763
+    },
+    {
+      "shot": 8,
+      "raw_x": 0.907648,
+      "raw_y": -1.33298,
+      "scaled_x": -9.337942386831275,
+      "scaled_y": 13.713786008230452,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": 0.683489465020571,
+      "overflow_y": 0.5068930041152147
+    },
+    {
+      "shot": 9,
+      "raw_x": 0.906877,
+      "raw_y": -1.33926,
+      "scaled_x": -9.330010288065843,
+      "scaled_y": 13.778395061728393,
+      "target_x": -8,
+      "target_y": 15,
+      "overflow_x": 0.013499753086413824,
+      "overflow_y": 0.28528806584360744
+    },
+    {
+      "shot": 10,
+      "raw_x": 0.870256,
+      "raw_y": -1.33672,
+      "scaled_x": -8.953251028806584,
+      "scaled_y": 13.752263374485594,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": -0.03324921810700254,
+      "overflow_y": 0.03755144032920121
+    },
+    {
+      "shot": 11,
+      "raw_x": 0.900738,
+      "raw_y": -1.33718,
+      "scaled_x": -9.266851851851852,
+      "scaled_y": 13.756995884773662,
+      "target_x": -9,
+      "target_y": 14,
+      "overflow_x": 0.23360263374484957,
+      "overflow_y": 0.7945473251028634
+    },
+    {
+      "shot": 12,
+      "raw_x": 0.841535,
+      "raw_y": -1.32712,
+      "scaled_x": -8.657767489711933,
+      "scaled_y": 13.653497942386831,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": -0.10862987654321743,
+      "overflow_y": 0.44804526748969487
+    },
+    {
+      "shot": 13,
+      "raw_x": 0.903115,
+      "raw_y": -1.32424,
+      "scaled_x": -9.29130658436214,
+      "scaled_y": 13.623868312757201,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": 0.1826767078189222,
+      "overflow_y": 0.0719135802468962
+    },
+    {
+      "shot": 14,
+      "raw_x": 0.962317,
+      "raw_y": -1.33916,
+      "scaled_x": -9.900380658436212,
+      "scaled_y": 13.777366255144031,
+      "target_x": -10,
+      "target_y": 14,
+      "overflow_x": 0.0830573662551346,
+      "overflow_y": 0.8492798353909272
+    },
+    {
+      "shot": 15,
+      "raw_x": 0.873101,
+      "raw_y": -1.31421,
+      "scaled_x": -8.982520576131687,
+      "scaled_y": 13.52067901234568,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": 0.06557794238682191,
+      "overflow_y": 0.3699588477366067
+    },
+    {
+      "shot": 16,
+      "raw_x": 0.825863,
+      "raw_y": -1.36902,
+      "scaled_x": -8.496532921810699,
+      "scaled_y": 14.084567901234566,
+      "target_x": -8,
+      "target_y": 14,
+      "overflow_x": 0.562110864197521,
+      "overflow_y": 0.4545267489711726
+    },
+    {
+      "shot": 17,
+      "raw_x": 0.954904,
+      "raw_y": -1.38373,
+      "scaled_x": -9.824115226337447,
+      "scaled_y": 14.235905349794237,
+      "target_x": -10,
+      "target_y": 14,
+      "overflow_x": 0.38622609053496837,
+      "overflow_y": 0.6904320987654096
+    },
+    {
+      "shot": 18,
+      "raw_x": 0.912344,
+      "raw_y": -1.3473,
+      "scaled_x": -9.386255144032921,
+      "scaled_y": 13.861111111111109,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": 0.7724812345678893,
+      "overflow_y": 0.5515432098765185
+    },
+    {
+      "shot": 19,
+      "raw_x": 0.903819,
+      "raw_y": -1.35011,
+      "scaled_x": -9.298549382716049,
+      "scaled_y": 13.890020576131684,
+      "target_x": -8,
+      "target_y": 15,
+      "overflow_x": 0.07103061728393789,
+      "overflow_y": 0.4415637860082029
+    },
+    {
+      "shot": 20,
+      "raw_x": 0.883716,
+      "raw_y": -1.40818,
+      "scaled_x": -9.091728395061727,
+      "scaled_y": 14.48744855967078,
+      "target_x": -9,
+      "target_y": 14,
+      "overflow_x": 0.16275901234566503,
+      "overflow_y": 0.9290123456789825
+    },
+    {
+      "shot": 21,
+      "raw_x": 0.943278,
+      "raw_y": -1.34967,
+      "scaled_x": -9.704506172839505,
+      "scaled_y": 13.885493827160492,
+      "target_x": -10,
+      "target_y": 15,
+      "overflow_x": -0.13273481481483018,
+      "overflow_y": 0.814506172839474
+    },
+    {
+      "shot": 22,
+      "raw_x": 0.913942,
+      "raw_y": -1.38841,
+      "scaled_x": -9.402695473251029,
+      "scaled_y": 14.284053497942384,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": 0.2699606584361989,
+      "overflow_y": 0.09855967078185834
+    },
+    {
+      "shot": 23,
+      "raw_x": 0.857227,
+      "raw_y": -1.33484,
+      "scaled_x": -8.81920781893004,
+      "scaled_y": 13.732921810699587,
+      "target_x": -9,
+      "target_y": 14,
+      "overflow_x": 0.08916847736623956,
+      "overflow_y": 0.8314814814814451
+    },
+    {
+      "shot": 24,
+      "raw_x": 0.935489,
+      "raw_y": -1.35557,
+      "scaled_x": -9.624372427983538,
+      "scaled_y": 13.946193415637858,
+      "target_x": -10,
+      "target_y": 15,
+      "overflow_x": -0.2864590946502228,
+      "overflow_y": 0.7776748971193026
+    },
+    {
+      "shot": 25,
+      "raw_x": 0.909998,
+      "raw_y": -1.37813,
+      "scaled_x": -9.362119341563785,
+      "scaled_y": 14.178292181069958,
+      "target_x": -9,
+      "target_y": 14,
+      "overflow_x": 0.07566024691356232,
+      "overflow_y": 0.9559670781892606
+    },
+    {
+      "shot": 26,
+      "raw_x": 0.936868,
+      "raw_y": -1.35181,
+      "scaled_x": -9.638559670781893,
+      "scaled_y": 13.907510288065842,
+      "target_x": -10,
+      "target_y": 15,
+      "overflow_x": -0.28578008230454466,
+      "overflow_y": 0.8634773662551023
+    },
+    {
+      "shot": 27,
+      "raw_x": 0.91538,
+      "raw_y": -1.34071,
+      "scaled_x": -9.417489711934156,
+      "scaled_y": 13.793312757201646,
+      "target_x": -9,
+      "target_y": 15,
+      "overflow_x": 0.1317096296296112,
+      "overflow_y": 0.6567901234567479
+    },
+    {
+      "shot": 28,
+      "raw_x": 0.937147,
+      "raw_y": -1.35047,
+      "scaled_x": -9.641430041152262,
+      "scaled_y": 13.893724279835391,
+      "target_x": -10,
+      "target_y": 15,
+      "overflow_x": -0.22686032921812704,
+      "overflow_y": 0.550514403292139
+    },
+    {
+      "shot": 29,
+      "raw_x": 0.935447,
+      "raw_y": -1.32359,
+      "scaled_x": -9.623940329218106,
+      "scaled_y": 13.617181069958846,
+      "target_x": -10,
+      "target_y": 15,
+      "overflow_x": -0.6029200000000208,
+      "overflow_y": 0.16769547325098522
+    }
+  ],
+  "runtime": {
+    "status": "released-or-f12-or-sendinput-failure",
+    "sent_events": 258,
+    "sent_sum_x": -86,
+    "sent_sum_y": 188,
+    "elapsed_ms": 1701.2995999975828,
+    "shots": [
+      {
+        "shot": 0,
+        "intended": [
+          0,
+          14
+        ],
+        "sent": [
+          0,
+          14
+        ],
+        "sendinput_events": 14,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 1,
+        "intended": [
+          -2,
+          15
+        ],
+        "sent": [
+          -2,
+          15
+        ],
+        "sendinput_events": 17,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 2,
+        "intended": [
+          -4,
+          14
+        ],
+        "sent": [
+          -4,
+          14
+        ],
+        "sendinput_events": 18,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 3,
+        "intended": [
+          -5,
+          14
+        ],
+        "sent": [
+          -5,
+          14
+        ],
+        "sendinput_events": 18,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 4,
+        "intended": [
+          -7,
+          14
+        ],
+        "sent": [
+          -7,
+          14
+        ],
+        "sendinput_events": 21,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 5,
+        "intended": [
+          -8,
+          15
+        ],
+        "sent": [
+          -8,
+          15
+        ],
+        "sendinput_events": 21,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 6,
+        "intended": [
+          -8,
+          15
+        ],
+        "sent": [
+          -8,
+          15
+        ],
+        "sendinput_events": 21,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 7,
+        "intended": [
+          -8,
+          14
+        ],
+        "sent": [
+          -8,
+          14
+        ],
+        "sendinput_events": 22,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 8,
+        "intended": [
+          -9,
+          15
+        ],
+        "sent": [
+          -9,
+          15
+        ],
+        "sendinput_events": 21,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 9,
+        "intended": [
+          -8,
+          15
+        ],
+        "sent": [
+          -8,
+          15
+        ],
+        "sendinput_events": 21,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 10,
+        "intended": [
+          -9,
+          15
+        ],
+        "sent": [
+          -9,
+          15
+        ],
+        "sendinput_events": 21,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 11,
+        "intended": [
+          -9,
+          14
+        ],
+        "sent": [
+          -9,
+          14
+        ],
+        "sendinput_events": 23,
+        "smoothing_completed": true
+      },
+      {
+        "shot": 12,
+        "intended": [
+          -9,
+          15
+        ],
+        "sent": [
+          -9,
+          14
+        ],
+        "sendinput_events": 20,
+        "smoothing_completed": false
+      }
+    ]
+  }
+}

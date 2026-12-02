@@ -36,10 +36,10 @@ PROFILE_PREFABS = {
     "M39": "assets/prefabs/weapons/m39 emr/m39.entity.prefab",
     "P250": "assets/prefabs/weapons/semi auto pistol/pistol_semiauto.entity.prefab",
     "M92": "assets/prefabs/weapons/m92/m92.entity.prefab",
-    # Prototype 17 is present in the item catalogue, but its entity prefab is
-    # not shipped in this client bundle.  Keep it explicit rather than
-    # silently substituting the unrelated M16A2 burst rifle.
-    "PROTOTYPE 17": None,
+    # Prototype 17 uses the Glock entity prefab in the current client.  The
+    # item catalogue points to this prefab even though the weapon keeps its
+    # own Prototype 17 item shortname.
+    "PROTOTYPE 17": "assets/prefabs/weapons/glockskin/glock.entity.prefab",
     "PYTHON": "assets/prefabs/weapons/python/python.entity.prefab",
     "REVOLVER": "assets/prefabs/weapons/revolver/pistol_revolver.entity.prefab",
     "MINIGUN": "assets/prefabs/weapons/minigun/minigun.entity.prefab",

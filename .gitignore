@@ -11,3 +11,18 @@
 /firmware/rp2040_mouse_bridge/build/
 .superdesign/tmp/
 /captures/
+
+# Local logs and debug captures
+/*.log
+/debug-*/
+/release/
+/target-*/
+*.out
+**/build_out.txt
+**/flash_out.txt
+
+# Local-only tooling and machine-specific files
+/.superpowers/
+/android/.kotlin/
+/android/local.properties
+**/__pycache__/

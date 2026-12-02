@@ -64,6 +64,8 @@ enum Stance : uint8_t { Crouch = 0, Stand = 1, HipFire = 2 };
 enum Sight : uint8_t { SightNone, Holo, Simple, Small, X8, X16, Handmade };
 enum Muzzle : uint8_t { MuzzleNone, Brake, Boost, Silencer };
 
+#include "generated_recoil_calibration.hpp"
+
 struct RawPoint {
     float x;
     float y;
@@ -83,7 +85,6 @@ struct ProfileOptions {
     bool gas = false;
     bool extended_mags = false;
     bool auto_clicker = false;
-    float recoil_scale = 1.0f;
     float hipfire_multiplier = 1.0f;
     float burst_delay_multiplier = DEFAULT_BURST_DELAY_MULTIPLIER;
 };
@@ -191,6 +192,11 @@ int64_t next_due_us = 0;
 int64_t shot_deadline_us = 0;
 bool synthetic_left_pressed = false;
 bool synthetic_clicker_active = false;
+// Once the magazine is exhausted, the human-like clicker emits a small
+// random dry-fire tail.  It is deliberately separate from the recoil state:
+// these presses must never advance or move the compensation trajectory.
+uint8_t synthetic_post_capacity_clicks_remaining = 0;
+bool synthetic_clicker_suppressed_until_release = false;
 int64_t synthetic_click_release_us = 0;
 int64_t synthetic_click_next_us = 0;
 int64_t synthetic_click_hold_us = 0;
@@ -204,6 +210,7 @@ int64_t synthetic_burst_boundary_us = 0;
 // recoil trajectory until the next synthetic Burst press actually begins.
 // This prevents the next table point from being applied in the queue cooldown.
 bool burst_motion_blocked = false;
+uint16_t pending_semi_shots = 0;
 uint32_t synthetic_click_sequence = 0;
 uint32_t synthetic_click_rng_state = 0;
 bool trace_enabled = false;
@@ -529,6 +536,7 @@ void reset_sequence() {
     sequence_finished = false;
     shot_active = false;
     waiting_between_shots = false;
+    pending_semi_shots = 0;
     bullet_index = 0;
     smoothing_tick = 0;
     smoothing_ticks_total = 0;
@@ -543,6 +551,8 @@ void reset_sequence() {
     next_due_us = 0;
     synthetic_left_pressed = false;
     synthetic_clicker_active = false;
+    synthetic_post_capacity_clicks_remaining = 0;
+    synthetic_clicker_suppressed_until_release = false;
     synthetic_click_release_us = 0;
     synthetic_click_next_us = 0;
     synthetic_click_hold_us = 0;
@@ -609,10 +619,41 @@ void cycle_profile(int direction) {
     }
 }
 
-bool should_stream() {
-    if (!settings.enabled || active_profile_index() < 0 || !is_pressed(1)) return false;
+bool aiming_gate_active() {
     const bool aiming = is_pressed(settings.ads_button) || settings.keyboard_ads;
     return !settings.ads_only || aiming || settings.hipfire_enabled;
+}
+
+uint16_t effective_shot_count(const ProfileDefinition &profile) {
+    uint32_t shots = profile.shots;
+    // Rust's BaseProjectile.DelayedModsChanged applies
+    // Mathf.CeilToInt(builtInSize * 1.25f) for Extended Magazine.  Use the
+    // exact integer ceil here: it gives 38 for a 30-round AK and 23 for an
+    // 18-round Prototype 17, without the old 1.5 multiplier.
+    if (profile.options.extended_mags &&
+        (profile.capabilities & CAP_EXTENDED_MAGS) != 0) {
+        shots = (shots * 5U + 3U) / 4U;
+    }
+    return static_cast<uint16_t>(fminf(static_cast<float>(MAX_SHOTS),
+                                       static_cast<float>(shots)));
+}
+
+bool manual_semi_sequence_active(const ProfileDefinition &profile) {
+    return profile.semi_auto && !profile.options.auto_clicker &&
+           !profile.options.burst && (sequence_started || pending_semi_shots > 0);
+}
+
+bool should_stream() {
+    if (!settings.enabled || active_profile_index() < 0 || !aiming_gate_active()) return false;
+    if (is_pressed(1)) return true;
+    // A physical semi-auto click is an edge, not a held trigger.  Keep the
+    // already queued shot alive after the user releases LMB, while still
+    // stopping immediately when ADS/hip-fire gating is left.
+    ProfileDefinition profile{};
+    if (copy_active_profile(active_profile_index(), &profile)) {
+        return manual_semi_sequence_active(profile);
+    }
+    return false;
 }
 
 bool clicker_should_run(const ProfileDefinition &profile) {
@@ -661,13 +702,16 @@ float fire_rate_multiplier(const ProfileDefinition &profile) {
 // only after the attack has finished; it can therefore never cut a recoil
 // segment in half.
 int64_t burst_click_hold_us(const ProfileDefinition &profile,
-                            int64_t period_us) {
+                            int64_t period_us,
+                            uint8_t queue_shots = BURST_SHOTS_PER_QUEUE) {
+    const uint8_t bounded_queue_shots = queue_shots == 0
+        ? 1 : (queue_shots > BURST_SHOTS_PER_QUEUE ? BURST_SHOTS_PER_QUEUE : queue_shots);
     const int64_t attack_us = static_cast<int64_t>(fmaxf(
         1.0f, fminf(static_cast<float>(period_us),
                     profile_attack_ms(profile) * fire_rate_multiplier(profile) * 1000.0f)));
     const int64_t release_jitter_us =
         static_cast<int64_t>(random_click_range_ms(8, 20)) * 1000;
-    return period_us * (BURST_SHOTS_PER_QUEUE - 1U) +
+    return period_us * (bounded_queue_shots - 1U) +
            attack_us + release_jitter_us;
 }
 
@@ -693,8 +737,22 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         synthetic_burst_boundary_us = 0;
         burst_motion_blocked = false;
         synthetic_click_rng_state = 0;
+        synthetic_post_capacity_clicks_remaining = 0;
+        synthetic_clicker_suppressed_until_release = false;
         *buttons = physical_buttons;
         return changed;
+    }
+
+    // Do not restart the clicker while the physical trigger is still held
+    // after its dry-fire tail.  Waiting for a real release/re-press also
+    // prevents an accidental extra edge from entering the next magazine.
+    if (synthetic_clicker_suppressed_until_release) {
+        if ((physical_buttons & 1u) == 0) {
+            synthetic_clicker_suppressed_until_release = false;
+            synthetic_post_capacity_clicks_remaining = 0;
+        }
+        *buttons = static_cast<uint8_t>(physical_buttons & ~1u);
+        return false;
     }
 
     const int64_t period_us = static_cast<int64_t>(fmaxf(5.0f,
@@ -713,6 +771,8 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
             static_cast<uint32_t>(static_cast<uint64_t>(now_us) >> 32U) ^
             profile_generation.load(std::memory_order_relaxed) ^
             synthetic_click_sequence * 0x9E3779B9U;
+        synthetic_post_capacity_clicks_remaining =
+            static_cast<uint8_t>(random_click_range_ms(2, 6));
         synthetic_click_period_us = burst_clicker
             ? period_us
             : randomized_click_period_us(period_us);
@@ -744,6 +804,19 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
         }
         changed = true;
     } else if (!synthetic_left_pressed && now_us >= synthetic_click_next_us) {
+        if (sequence_finished) {
+            if (synthetic_post_capacity_clicks_remaining == 0) {
+                synthetic_clicker_active = false;
+                synthetic_clicker_suppressed_until_release = true;
+                changed = true;
+                *buttons = static_cast<uint8_t>(physical_buttons & ~1u);
+                return changed;
+            }
+            // One press/release cycle is one human-like dry click.  Recoil is
+            // already finished, so this branch never touches bullet_index or
+            // the compensation scheduler.
+            --synthetic_post_capacity_clicks_remaining;
+        }
         synthetic_left_pressed = true;
         if (burst_clicker) {
             // The queue cooldown is over at this leading edge. Re-enable the
@@ -752,7 +825,22 @@ bool profile_runtime_take_output_buttons_impl(int64_t now_us, uint8_t *buttons) 
             synthetic_burst_last_press_us = now_us;
             synthetic_click_next_us = 0;
             synthetic_click_period_us = period_us;
-            synthetic_click_hold_us = burst_click_hold_us(profile, period_us);
+            uint8_t queue_shots = BURST_SHOTS_PER_QUEUE;
+            // A 38-round extended magazine ends with a two-round queue
+            // (36/37). Release the synthetic trigger after those two shots;
+            // otherwise the game would fire an untracked 39th round while
+            // the compensation scheduler has already stopped at capacity.
+            if (!sequence_finished && sequence_started && burst_motion_blocked &&
+                ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U)) {
+                const uint16_t max_shots = effective_shot_count(profile);
+                const uint16_t next_queue_start = bullet_index + 1U;
+                const uint16_t remaining = next_queue_start < max_shots
+                    ? static_cast<uint16_t>(max_shots - next_queue_start) : 0;
+                if (remaining > 0 && remaining < BURST_SHOTS_PER_QUEUE) {
+                    queue_shots = static_cast<uint8_t>(remaining);
+                }
+            }
+            synthetic_click_hold_us = burst_click_hold_us(profile, period_us, queue_shots);
             synthetic_burst_queue_delay_us = randomized_burst_queue_delay_us(
                 period_us, profile.options.burst_delay_multiplier);
         } else {
@@ -824,6 +912,18 @@ Sight parse_sight(const char *value) {
     return SightNone;
 }
 
+float baked_recoil_multiplier(const ProfileDefinition &profile) {
+    for (size_t index = 0; index < BAKED_RECOIL_CALIBRATION_COUNT; ++index) {
+        const BakedRecoilCalibration &entry = BAKED_RECOIL_CALIBRATION[index];
+        if (strcmp(entry.profile, profile.id) == 0 &&
+            entry.sight == profile.options.sight &&
+            entry.muzzle == profile.options.muzzle) {
+            return entry.multiplier;
+        }
+    }
+    return 1.0f;
+}
+
 uint16_t sight_capability(Sight sight) {
     switch (sight) {
         case Holo: return CAP_HOLOSIGHT;
@@ -893,11 +993,23 @@ bool is_single_fire_mode(const char *value) {
 }
 
 void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_us) {
+    if (profile.pattern_count == 0) {
+        shot_active = false;
+        sequence_finished = true;
+        return;
+    }
     if (profile.options.burst &&
         ((bullet_index + 1U) % BURST_SHOTS_PER_QUEUE == 0U)) {
         synthetic_burst_boundary_us = now_us;
     }
-    const RawPoint &raw = pattern_points[profile.first_point + (bullet_index < profile.pattern_count ? bullet_index : profile.pattern_count - 1)];
+    // A table can be shorter than an installed magazine (for example a
+    // legacy deterministic vector paired with a current extended magazine).
+    // Rust's recoil source is stochastic beyond the known points; repeating
+    // the final known point is the deterministic, bounded fallback used by
+    // both desktop preview and firmware.
+    const uint16_t point_index = bullet_index < profile.pattern_count
+        ? bullet_index : static_cast<uint16_t>(profile.pattern_count - 1U);
+    const RawPoint &raw = pattern_points[profile.first_point + point_index];
     const float sensitivity = fmaxf(settings.sensitivity, 0.01f);
     const float ads_sensitivity = fmaxf(settings.ads_sensitivity, 0.01f);
     const float fov = fmaxf(settings.fov, 1.0f);
@@ -909,10 +1021,9 @@ void prepare_shot(const ProfileDefinition &profile, Stance stance, int64_t now_u
     if (profile.options.muzzle == Brake) recoil_multiplier *= 0.5f;
     if (profile.options.burst) recoil_multiplier *= 0.65f;
     if (profile.options.gas) recoil_multiplier *= 1.10f;
-    // Android calibration is a final per-profile/module correction.  The
-    // phone selects the value for the active sight/muzzle combination and
-    // sends it as `w_<profile>_calib` without changing the canonical table.
-    recoil_multiplier *= profile.options.recoil_scale;
+    // Release correction is compiled into the controller. The Android app
+    // deliberately has no calibration editor or writable `calib` parameter.
+    recoil_multiplier *= baked_recoil_multiplier(profile);
     // SARA-backed PMFW points are its no-module standing vectors. The
     // synchronizer applies SARA's q=2/r=1.98 standing factors to raw
     // qwnvnw473 values; the existing 0.5 crouch factor restores the
@@ -1309,8 +1420,6 @@ void profile_runtime_apply_parameter(const char *key, const char *value) {
             profile.options.extended_mags = parse_bool(value, profile.options.extended_mags);
         } else if (strcmp(field, "clicker") == 0 && profile.semi_auto) {
             profile.options.auto_clicker = parse_bool(value, profile.options.auto_clicker);
-        } else if (strcmp(field, "calib") == 0) {
-            profile.options.recoil_scale = fminf(2.5f, fmaxf(0.25f, parse_float(value, profile.options.recoil_scale)));
         } else if (strcmp(field, "burst_delay") == 0) {
             profile.options.burst_delay_multiplier = fminf(
                 10.0f, fmaxf(0.5f, parse_float(value, profile.options.burst_delay_multiplier)));
@@ -1364,6 +1473,20 @@ void profile_runtime_on_mouse_report(uint8_t buttons, int8_t wheel) {
         if (button != 0 && (pressed & (1u << (button - 1u))) != 0) select_profile(static_cast<int>(index));
     }
     current_buttons = buttons;
+    if ((pressed & 1u) != 0) {
+        // Manual semi-auto mode is edge-driven: queue exactly one table point
+        // for each physical LMB press, even when the user releases the button
+        // before the 20 ms click-to-recoil phase has elapsed.
+        ProfileDefinition profile{};
+        if (copy_active_profile(active_profile_index(), &profile) &&
+            profile.semi_auto && !profile.options.auto_clicker &&
+            !profile.options.burst && should_stream() && !sequence_finished) {
+            const uint16_t capacity = effective_shot_count(profile);
+            const uint32_t queued = static_cast<uint32_t>(pending_semi_shots) + 1U;
+            pending_semi_shots = static_cast<uint16_t>(
+                queued > capacity ? capacity : queued);
+        }
+    }
     if ((settings.keyboard_cycle || (settings.cycle_button != 0 && is_pressed(settings.cycle_button))) && wheel != 0) {
         cycle_profile(wheel > 0 ? 1 : -1);
     }
@@ -1383,10 +1506,11 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
     }
     ProfileDefinition profile{};
     if (!copy_active_profile(index, &profile)) return false;
-    const uint16_t max_shots = static_cast<uint16_t>(fminf(
-        static_cast<float>(MAX_SHOTS),
-        profile.shots * (profile.options.extended_mags ? 1.5f : 1.0f)));
+    const uint16_t max_shots = effective_shot_count(profile);
+    const bool manual_semi = profile.semi_auto && !profile.options.auto_clicker &&
+        !profile.options.burst;
     if (!sequence_started) {
+        if (manual_semi && pending_semi_shots == 0) return false;
         const int64_t prepare_started_us = esp_timer_get_time();
         ++spray_sequence;
         const uint32_t seed = static_cast<uint32_t>(now_us) ^
@@ -1406,6 +1530,7 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
                 prepare_elapsed_us, std::memory_order_release);
         }
         sequence_started = true;
+        if (manual_semi) --pending_semi_shots;
         const int64_t click_offset = profile.semi_auto && profile.options.auto_clicker
             ? SEMI_AUTO_CLICK_TO_RECOIL_US
             : 5000;
@@ -1445,15 +1570,26 @@ bool profile_runtime_take_due(int64_t now_us, int16_t *x, int16_t *y) {
                 return false;
             }
         }
-        waiting_between_shots = false;
-        ++bullet_index;
-        if (bullet_index >= max_shots) {
+        if (bullet_index + 1U >= max_shots) {
             sequence_finished = true;
+            pending_semi_shots = 0;
             return false;
         }
+        if (manual_semi) {
+            if (pending_semi_shots == 0) {
+                // Stay on this boundary until another physical click edge is
+                // observed.  Holding LMB cannot advance a semi-auto table.
+                next_due_us = now_us + 1000;
+                return false;
+            }
+            --pending_semi_shots;
+        }
+        waiting_between_shots = false;
+        ++bullet_index;
         shot_active = false;
     }
     if (!shot_active) prepare_shot(profile, stance, now_us);
+    if (sequence_finished || !shot_active || smoothing_ticks_total == 0) return false;
     if (generation != profile_generation.load(std::memory_order_acquire) || index != active_profile_index()) {
         reset_sequence();
         return false;

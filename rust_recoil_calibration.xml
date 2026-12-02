@@ -1,0 +1,201 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <float name="calib|HMLMG|Handmade Sight|Muzzle Brake" value="1.1999998" />
+    <float name="calib|M249|None|Muzzle Brake" value="1.1499999" />
+    <float name="calib|MP5A4|None|Muzzle Brake" value="1.2499998" />
+    <float name="calib|HMLMG|X16 Scope|Muzzle Brake" value="1.2499998" />
+    <float name="calib|LR300|X16 Scope|Muzzle Brake" value="1.1999998" />
+    <float name="calib|SKS|Holosight|Silencer" value="0.84999996" />
+    <float name="calib|PYTHON|None|None" value="1.0999999" />
+    <float name="calib|HMLMG|None|Silencer" value="1.2499998" />
+    <float name="calib|M249|X8 Scope|None" value="0.9" />
+    <float name="calib|Custom SMG|X8 Scope|Muzzle Boost" value="1.1499999" />
+    <float name="calib|SAR|X16 Scope|Silencer" value="0.99999994" />
+    <float name="calib|MP5A4|X16 Scope|Muzzle Boost" value="1.1999998" />
+    <float name="calib|M249|X16 Scope|Muzzle Brake" value="1.2999997" />
+    <float name="calib|P250|Holosight|Silencer" value="1.1999998" />
+    <float name="calib|MP5A4|None|None" value="1.2499998" />
+    <float name="calib|T1_SMG|Handmade Sight|None" value="0.6999999" />
+    <float name="calib|PYTHON|X16 Scope|None" value="1.2999997" />
+    <float name="calib|Custom SMG|Handmade Sight|Muzzle Brake" value="1.2499998" />
+    <float name="calib|M39|X8 Scope|Muzzle Boost" value="0.74999994" />
+    <float name="calib|HMLMG|None|Muzzle Brake" value="1.1499999" />
+    <float name="calib|M39|X16 Scope|Silencer" value="1.1499999" />
+    <float name="calib|HMLMG|None|None" value="1.2999997" />
+    <float name="calib|SKS|Holosight|Muzzle Brake" value="0.84999996" />
+    <float name="calib|SAR|X8 Scope|None" value="0.64999986" />
+    <float name="calib|LR300|Handmade Sight|None" value="1.0999999" />
+    <float name="calib|HMLMG|Holosight|None" value="1.2999997" />
+    <float name="calib|HMLMG|X16 Scope|Silencer" value="1.2999997" />
+    <float name="calib|M39|None|Muzzle Boost" value="0.9" />
+    <float name="calib|SKS|X16 Scope|Silencer" value="0.79999995" />
+    <float name="calib|M39|None|None" value="0.9" />
+    <float name="calib|SKS|X16 Scope|Muzzle Brake" value="0.79999995" />
+    <float name="calib|M249|X16 Scope|None" value="1.2999997" />
+    <float name="calib|PROTOTYPE 17|None|None" value="0.5499999" />
+    <float name="calib|M92|X16 Scope|Muzzle Boost" value="1.4999995" />
+    <float name="calib|THOMPSON|Handmade Sight|Muzzle Brake" value="1.1499999" />
+    <float name="calib|P250|X16 Scope|Muzzle Boost" value="1.3499997" />
+    <float name="calib|P250|X16 Scope|Silencer" value="1.2999997" />
+    <float name="calib|THOMPSON|Holosight|Muzzle Boost" value="1.2999997" />
+    <float name="calib|HMLMG|Holosight|Muzzle Brake" value="1.2499998" />
+    <float name="calib|P250|Holosight|None" value="1.2499998" />
+    <float name="calib|SAR|X8 Scope|Silencer" value="0.6499999" />
+    <float name="calib|MP5A4|X8 Scope|None" value="0.84999996" />
+    <float name="calib|M92|Handmade Sight|Silencer" value="1.2499998" />
+    <float name="calib|HMLMG|X16 Scope|Muzzle Boost" value="1.2999997" />
+    <float name="calib|AK47|X8 Scope|Muzzle Boost" value="0.84999996" />
+    <float name="calib|M39|Holosight|Muzzle Brake" value="1.1499999" />
+    <float name="calib|P250|X8 Scope|Muzzle Brake" value="0.9" />
+    <float name="calib|LR300|Holosight|Muzzle Brake" value="1.0999999" />
+    <float name="calib|MP5A4|None|Muzzle Boost" value="1.2499998" />
+    <float name="calib|M249|X16 Scope|Muzzle Boost" value="1.3999996" />
+    <float name="calib|LR300|X16 Scope|Muzzle Boost" value="1.1999998" />
+    <float name="calib|M92|Handmade Sight|None" value="1.1499999" />
+    <float name="calib|HMLMG|Handmade Sight|None" value="1.2999997" />
+    <float name="calib|M92|X16 Scope|Silencer" value="1.4999995" />
+    <float name="calib|Custom SMG|X8 Scope|Muzzle Brake" value="1.0999999" />
+    <float name="calib|M249|Holosight|Muzzle Boost" value="1.2999997" />
+    <float name="calib|M92|None|Muzzle Boost" value="1.05" />
+    <float name="calib|M249|None|Muzzle Boost" value="1.0999999" />
+    <float name="calib|HMLMG|Handmade Sight|Muzzle Boost" value="1.2999997" />
+    <float name="calib|LR300|Handmade Sight|Muzzle Brake" value="1.0999999" />
+    <float name="calib|AK47|X8 Scope|Silencer" value="0.84999996" />
+    <float name="calib|M92|X16 Scope|Muzzle Brake" value="1.4999995" />
+    <float name="calib|Custom SMG|X8 Scope|Silencer" value="1.1499999" />
+    <float name="calib|MP5A4|X16 Scope|Silencer" value="1.1999998" />
+    <float name="calib|THOMPSON|X8 Scope|Silencer" value="1.0" />
+    <float name="calib|M249|Holosight|Silencer" value="1.2499998" />
+    <float name="calib|LR300|Holosight|Silencer" value="1.0999999" />
+    <float name="calib|AK47|X16 Scope|Muzzle Boost" value="1.1999998" />
+    <float name="calib|MP5A4|Holosight|None" value="0.99999994" />
+    <float name="calib|LR300|X16 Scope|Silencer" value="1.1999998" />
+    <float name="calib|HMLMG|X8 Scope|Muzzle Brake" value="0.84999996" />
+    <float name="calib|M249|X16 Scope|Silencer" value="1.3999996" />
+    <float name="calib|P250|Holosight|Muzzle Boost" value="1.1999998" />
+    <float name="calib|Custom SMG|Handmade Sight|None" value="1.4499996" />
+    <float name="calib|M39|X8 Scope|None" value="0.74999994" />
+    <float name="calib|T1_SMG|Handmade Sight|Muzzle Brake" value="0.6499999" />
+    <float name="calib|SAR|Handmade Sight|Muzzle Boost" value="0.95" />
+    <float name="calib|THOMPSON|X16 Scope|Muzzle Boost" value="1.4999995" />
+    <float name="calib|THOMPSON|Handmade Sight|Muzzle Boost" value="1.1999998" />
+    <float name="calib|LR300|Holosight|None" value="1.0999999" />
+    <float name="calib|AK47|Holosight|None" value="1.0999999" />
+    <float name="calib|T1_SMG|Holosight|None" value="0.95" />
+    <float name="calib|M92|Holosight|Silencer" value="1.4999995" />
+    <float name="calib|M39|X16 Scope|None" value="1.1499999" />
+    <float name="calib|HMLMG|Holosight|Muzzle Boost" value="1.2499998" />
+    <float name="calib|M92|None|Silencer" value="1.0999999" />
+    <float name="calib|M39|Holosight|Muzzle Boost" value="1.1499999" />
+    <float name="calib|THOMPSON|X16 Scope|None" value="1.4499996" />
+    <float name="calib|THOMPSON|Holosight|Muzzle Brake" value="1.3499997" />
+    <float name="calib|SKS|None|None" value="0.84999996" />
+    <float name="calib|Custom SMG|None|Muzzle Boost" value="1.3499997" />
+    <float name="calib|MINIGUN|None|None" value="1.0" />
+    <float name="calib|M249|None|Silencer" value="1.1499999" />
+    <float name="calib|THOMPSON|None|Muzzle Brake" value="1.0999999" />
+    <float name="calib|M249|Holosight|Muzzle Brake" value="1.1999998" />
+    <float name="calib|Custom SMG|None|None" value="1.4499996" />
+    <float name="calib|THOMPSON|Holosight|Silencer" value="1.2999997" />
+    <float name="calib|LR300|Holosight|Muzzle Boost" value="1.0999999" />
+    <float name="calib|AK47|X8 Scope|None" value="0.74999994" />
+    <float name="calib|LR300|Handmade Sight|Silencer" value="1.0999999" />
+    <float name="calib|M39|None|Silencer" value="0.9" />
+    <float name="calib|THOMPSON|X16 Scope|Silencer" value="1.3999996" />
+    <float name="calib|THOMPSON|Handmade Sight|None" value="1.1999998" />
+    <float name="calib|LR300|X8 Scope|Muzzle Boost" value="0.84999996" />
+    <float name="calib|PYTHON|Holosight|None" value="1.2999997" />
+    <float name="calib|PYTHON|Handmade Sight|None" value="1.1999998" />
+    <float name="calib|LR300|Handmade Sight|Muzzle Boost" value="1.0999999" />
+    <float name="calib|T1_SMG|Handmade Sight|Silencer" value="0.74999994" />
+    <float name="calib|M39|X16 Scope|Muzzle Boost" value="1.1499999" />
+    <float name="calib|SAR|X8 Scope|Muzzle Brake" value="0.6499999" />
+    <float name="calib|M39|Handmade Sight|Muzzle Brake" value="0.95" />
+    <float name="calib|AK47|X16 Scope|Muzzle Brake" value="1.1999998" />
+    <float name="calib|MP5A4|None|Silencer" value="1.2499998" />
+    <float name="calib|T1_SMG|None|Silencer" value="0.84999996" />
+    <float name="calib|SAR|Handmade Sight|Silencer" value="0.95" />
+    <float name="calib|T1_SMG|None|Muzzle Boost" value="0.79999995" />
+    <float name="calib|M92|X16 Scope|None" value="1.5499995" />
+    <float name="calib|LR300|X8 Scope|None" value="0.84999996" />
+    <float name="calib|THOMPSON|Holosight|None" value="1.3999996" />
+    <float name="calib|M92|Holosight|Muzzle Brake" value="1.2999997" />
+    <float name="calib|SKS|None|Muzzle Brake" value="0.84999996" />
+    <float name="calib|SKS|None|Silencer" value="0.79999995" />
+    <float name="calib|THOMPSON|X16 Scope|Muzzle Brake" value="1.3499997" />
+    <float name="calib|Custom SMG|None|Silencer" value="1.3999996" />
+    <float name="calib|P250|Holosight|Muzzle Brake" value="1.1999998" />
+    <float name="calib|Custom SMG|X16 Scope|Muzzle Brake" value="1.6499994" />
+    <float name="calib|AK47|X16 Scope|None" value="1.1999999" />
+    <float name="calib|T1_SMG|Handmade Sight|Muzzle Boost" value="0.6999999" />
+    <float name="calib|MP5A4|X16 Scope|None" value="1.1999998" />
+    <float name="calib|Custom SMG|None|Muzzle Brake" value="1.2499998" />
+    <float name="calib|P250|X8 Scope|None" value="0.9" />
+    <float name="calib|M92|None|None" value="0.99999994" />
+    <float name="calib|THOMPSON|Handmade|None" value="1.2999997" />
+    <float name="calib|T1_SMG|X8 Scope|Muzzle Brake" value="0.6499999" />
+    <float name="calib|Custom SMG|Handmade Sight|Silencer" value="1.4999995" />
+    <float name="calib|SAR|X16 Scope|Muzzle Brake" value="0.95" />
+    <float name="calib|Custom SMG|Holosight|Muzzle Brake" value="1.6999993" />
+    <float name="calib|SKS|X8 Scope|Muzzle Brake" value="0.5499999" />
+    <float name="calib|LR300|None|Muzzle Boost" value="1.0999999" />
+    <float name="calib|THOMPSON|None|Silencer" value="1.1499999" />
+    <float name="calib|HMLMG|X16 Scope|None" value="1.2999997" />
+    <float name="calib|LR300|Handmade|None" value="1.0999999" />
+    <float name="calib|Custom SMG|Holosight|None" value="1.7999992" />
+    <float name="calib|LR300|None|Silencer" value="1.0999999" />
+    <float name="calib|HMLMG|X8 Scope|Muzzle Boost" value="0.84999996" />
+    <float name="calib|M249|Holosight|None" value="1.1499999" />
+    <float name="calib|SKS|Handmade Sight|Muzzle Brake" value="0.79999995" />
+    <float name="calib|P250|X8 Scope|Silencer" value="0.84999996" />
+    <float name="calib|LR300|None|None" value="1.1499999" />
+    <float name="calib|T1_SMG|X8 Scope|Silencer" value="0.6999999" />
+    <float name="calib|THOMPSON|None|Muzzle Boost" value="1.1499999" />
+    <float name="calib|HMLMG|X8 Scope|None" value="0.84999996" />
+    <float name="calib|MP5A4|Holosight|Muzzle Brake" value="0.9" />
+    <float name="calib|AK47|X16 Scope|Silencer" value="1.1999998" />
+    <float name="calib|SKS|Holosight|None" value="0.84999996" />
+    <float name="calib|Custom SMG|X16 Scope|None" value="1.6499994" />
+    <float name="calib|M39|X16 Scope|Muzzle Brake" value="1.1499999" />
+    <float name="calib|SKS|Handmade Sight|Silencer" value="0.84999996" />
+    <float name="calib|Custom SMG|Holosight|Silencer" value="1.6999993" />
+    <float name="calib|HMLMG|Holosight|Silencer" value="1.2499998" />
+    <float name="calib|LR300|X8 Scope|Muzzle Brake" value="0.84999996" />
+    <float name="calib|P250|X16 Scope|Muzzle Brake" value="1.2999997" />
+    <float name="calib|SAR|X8 Scope|Muzzle Boost" value="0.6499999" />
+    <float name="calib|Custom SMG|Handmade Sight|Muzzle Boost" value="1.4999995" />
+    <float name="calib|M39|X8 Scope|Silencer" value="0.79999995" />
+    <float name="calib|THOMPSON|Handmade Sight|Silencer" value="1.1999998" />
+    <float name="calib|M39|Holosight|Silencer" value="1.1499999" />
+    <float name="calib|T1_SMG|None|Muzzle Brake" value="0.79999995" />
+    <float name="calib|Custom SMG|X16 Scope|Muzzle Boost" value="1.6499994" />
+    <float name="calib|SKS|Holosight|Muzzle Boost" value="0.79999995" />
+    <float name="calib|P250|X16 Scope|None" value="1.3499997" />
+    <float name="calib|M39|X8 Scope|Muzzle Brake" value="0.74999994" />
+    <float name="calib|T1_SMG|X8 Scope|None" value="0.6999999" />
+    <float name="calib|T1_SMG|None|None" value="0.84999996" />
+    <float name="calib|SKS|None|Muzzle Boost" value="0.84999996" />
+    <float name="calib|HMLMG|None|Muzzle Boost" value="1.1999998" />
+    <float name="calib|Custom SMG|X8 Scope|None" value="1.1499999" />
+    <float name="calib|Custom SMG|X16 Scope|Silencer" value="1.6499994" />
+    <float name="calib|T1_SMG|X8 Scope|Muzzle Boost" value="0.6999999" />
+    <float name="calib|HMLMG|X8 Scope|Silencer" value="0.84999996" />
+    <float name="calib|REVOLVER|None|None" value="0.99999994" />
+    <float name="calib|M39|None|Muzzle Brake" value="0.84999996" />
+    <float name="calib|SKS|X16 Scope|Muzzle Boost" value="0.79999995" />
+    <float name="calib|LR300|X8 Scope|Silencer" value="0.84999996" />
+    <float name="calib|SKS|Handmade Sight|Muzzle Boost" value="0.84999996" />
+    <float name="calib|THOMPSON|None|None" value="1.1999998" />
+    <float name="calib|SKS|X8 Scope|Silencer" value="0.5499999" />
+    <float name="calib|HMLMG|Handmade Sight|Silencer" value="1.2999997" />
+    <float name="calib|LR300|X16 Scope|None" value="1.1999998" />
+    <float name="calib|M249|None|None" value="1.1499999" />
+    <float name="calib|M92|Holosight|None" value="1.6499994" />
+    <float name="calib|Custom SMG|Holosight|Muzzle Boost" value="1.6999993" />
+    <float name="calib|LR300|None|Muzzle Brake" value="1.0999999" />
+    <float name="calib|SKS|X8 Scope|Muzzle Boost" value="0.5499999" />
+    <float name="calib|P250|X8 Scope|Muzzle Boost" value="0.9" />
+    <float name="calib|AK47|X8 Scope|Muzzle Brake" value="0.84999996" />
+    <float name="calib|M39|Holosight|None" value="1.1499999" />
+    <float name="calib|M92|Holosight|Muzzle Boost" value="1.5499995" />
+</map>

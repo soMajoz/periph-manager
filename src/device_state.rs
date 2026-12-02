@@ -9,6 +9,7 @@ use crate::app_state::SavedControlState;
 use crate::apex_state::ApexSettings;
 use crate::game_context::ProtocolContext;
 use crate::macro_vault::MacroVault;
+use crate::loadouts::{LoadoutStore, RustLoadout};
 use crate::presets::{MacroPreset, PresetStore};
 
 pub const DEVICE_ARCHIVE_VERSION: u32 = 1;
@@ -64,6 +65,8 @@ pub struct DeviceArchive {
     pub macro_vault: VaultArchive,
     #[serde(default)]
     pub presets: BTreeMap<String, MacroPreset>,
+    #[serde(default)]
+    pub loadouts: BTreeMap<String, RustLoadout>,
     #[serde(default, with = "optional_base64_bytes",
             skip_serializing_if = "Option::is_none")]
     pub gamepad_mapping_b64: Option<Vec<u8>>,
@@ -92,6 +95,7 @@ impl DeviceArchive {
             control_state,
             macro_vault,
             presets,
+            loadouts: LoadoutStore::snapshot(),
             gamepad_mapping_b64: None,
         }).map_err(|error| format!("Cannot serialize device archive: {error}"))
     }
@@ -114,6 +118,7 @@ impl DeviceArchive {
                     .ok_or_else(|| "Primary archive has no control state".to_string())?,
                 macro_vault: envelope.macro_vault,
                 presets: envelope.presets,
+                loadouts: envelope.loadouts,
                 gamepad_mapping_b64: envelope.gamepad_mapping_b64,
             });
         }
@@ -127,6 +132,7 @@ impl DeviceArchive {
         let archive = Self::decode(bytes)?;
         MacroVault::replace_archive(&archive.macro_vault)?;
         PresetStore::replace(archive.presets.clone());
+        LoadoutStore::replace(archive.loadouts.clone());
         Ok(RestoredState {
             control_state: archive.control_state,
             gamepad_mapping_b64: archive.gamepad_mapping_b64,
@@ -152,6 +158,8 @@ pub struct DeviceArchiveV2 {
     pub macro_vault: VaultArchive,
     #[serde(default)]
     pub presets: BTreeMap<String, MacroPreset>,
+    #[serde(default)]
+    pub loadouts: BTreeMap<String, RustLoadout>,
     #[serde(default, with = "optional_base64_bytes")]
     pub gamepad_mapping_b64: Option<Vec<u8>>,
 }
@@ -176,6 +184,7 @@ impl DeviceArchiveV2 {
                 apex_settings: None,
                 macro_vault: legacy.macro_vault,
                 presets: legacy.presets,
+                loadouts: legacy.loadouts,
                 gamepad_mapping_b64: None,
             });
         }
@@ -219,6 +228,7 @@ impl DeviceArchiveV2 {
             apex_settings: Some(settings),
             macro_vault: vault,
             presets,
+            loadouts: BTreeMap::new(),
             gamepad_mapping_b64: Some(gamepad_mapping),
         }).map_err(|error| format!("Cannot serialize Apex device archive: {error}"))
     }
@@ -238,6 +248,7 @@ impl DeviceArchiveV2 {
             apex_settings: None,
             macro_vault: vault,
             presets,
+            loadouts: LoadoutStore::snapshot(),
             gamepad_mapping_b64: Some(gamepad_mapping),
         }).map_err(|error| format!("Cannot serialize Rust device archive: {error}"))
     }

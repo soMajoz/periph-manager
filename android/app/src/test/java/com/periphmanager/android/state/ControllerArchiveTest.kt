@@ -140,6 +140,45 @@ class ControllerArchiveTest {
         }
     }
 
+    @Test
+    fun rustLoadoutRoundTripKeepsAllModulesWithoutGlobalSensitivityFields() {
+        val original = ControllerArchive(
+            createdAtUtc = "now",
+            context = ControllerContext.RUST,
+            controlState = emptyMap(),
+            apexSettings = null,
+            macroVault = ControllerVault(),
+            presets = emptyMap(),
+            loadouts = mapOf("AK 8x" to ControllerLoadout(
+                name = "AK 8x",
+                baseProfile = "AK47",
+                sight = "X8 Scope",
+                muzzle = "Silencer",
+                burst = false,
+                gas = true,
+                extendedMags = true,
+                autoClicker = false,
+                fireMode = "Burst (3)",
+                hipfireMultiplier = 1.05,
+                burstDelayMultiplier = 1.43,
+            )),
+            gamepadMapping = byteArrayOf(1, 2, 3, 4),
+        )
+
+        val decoded = ControllerArchiveCodec.decode(ControllerArchiveCodec.encode(original))
+        val loadout = decoded.loadouts.getValue("AK 8x")
+        assertEquals("AK47", loadout.baseProfile)
+        assertEquals("X8 Scope", loadout.sight)
+        assertEquals("Silencer", loadout.muzzle)
+        assertEquals(true, loadout.gas)
+        assertEquals(true, loadout.extendedMags)
+        assertEquals(1.05, loadout.hipfireMultiplier)
+        assertEquals(1.43, loadout.burstDelayMultiplier)
+        assertFailsWith<IllegalArgumentException> {
+            ControllerArchiveEditor.saveLoadout(original, loadout.copy(name = "bad", burst = true, gas = true))
+        }
+    }
+
     private fun v2(
         context: String,
         control: String,

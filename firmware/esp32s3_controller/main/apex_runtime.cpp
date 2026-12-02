@@ -4,6 +4,215 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(PM_RELEASE_BUILD)
+
+#include <strings.h>
+
+namespace {
+
+constexpr uint8_t MOUSE_LEFT = 0x01;
+constexpr uint8_t MOUSE_RIGHT = 0x02;
+constexpr size_t MAX_BIND_BYTES = 48;
+constexpr int64_t JITTER_MIN_DELAY_US = 1000;
+
+struct ReleaseApexState {
+    uint8_t previous_buttons = 0;
+    bool jitter_enabled = false;
+    bool jitter_active = false;
+    bool joystick_output = false;
+    bool lmb = false;
+    bool rmb = false;
+    bool changed = true;
+    uint8_t jitter_step = 0;
+    uint8_t jitter_cadence = 0;
+    int16_t jitter_amplitude = 3;
+    int64_t next_jitter_us = 0;
+    int64_t last_now_us = 0;
+    char jitter_bind[MAX_BIND_BYTES + 1] = {};
+};
+
+ReleaseApexState state;
+
+bool parse_bool(const char *value, bool fallback)
+{
+    if (value == nullptr) return fallback;
+    if (strcmp(value, "1") == 0 || strcmp(value, "true") == 0 || strcmp(value, "on") == 0) return true;
+    if (strcmp(value, "0") == 0 || strcmp(value, "false") == 0 || strcmp(value, "off") == 0) return false;
+    return fallback;
+}
+
+bool bind_matches(const char *received, const char *configured)
+{
+    if (received == nullptr || configured == nullptr || *configured == '\0' ||
+        strcasecmp(configured, "Unbound") == 0) return false;
+    return strcasecmp(received, configured) == 0;
+}
+
+void mark_changed() { state.changed = true; }
+
+void reset_jitter()
+{
+    state.jitter_step = 0;
+    state.next_jitter_us = 0;
+}
+
+bool jitter_gate_active()
+{
+    return state.jitter_enabled && state.jitter_active && state.lmb && state.rmb &&
+           !state.joystick_output;
+}
+
+bool take_jitter(int64_t now_us, int16_t *x, int16_t *y)
+{
+    if (x == nullptr || y == nullptr || !jitter_gate_active() ||
+        now_us < state.next_jitter_us) return false;
+    if (state.jitter_step == 0) {
+        *y = static_cast<int16_t>(1 + state.jitter_cadence % 3);
+        state.jitter_step = 1;
+    } else if (state.jitter_step == 1) {
+        state.jitter_amplitude = static_cast<int16_t>(3 + state.jitter_cadence % 3);
+        *x = static_cast<int16_t>(-state.jitter_amplitude);
+        *y = state.jitter_amplitude;
+        state.jitter_step = 2;
+    } else {
+        *x = state.jitter_amplitude;
+        *y = static_cast<int16_t>(-state.jitter_amplitude);
+        state.jitter_step = 1;
+        ++state.jitter_cadence;
+    }
+    state.next_jitter_us = now_us + JITTER_MIN_DELAY_US;
+    return true;
+}
+
+} // namespace
+
+void apex_runtime_reset()
+{
+    state = ReleaseApexState{};
+    state.changed = true;
+}
+
+bool apex_runtime_apply_parameter(uint16_t field_id, const char *value)
+{
+    if (value == nullptr) return false;
+    if (field_id == 7) {
+        state.jitter_enabled = parse_bool(value, state.jitter_enabled);
+        state.jitter_active = state.jitter_enabled;
+        if (!state.jitter_enabled) reset_jitter();
+        mark_changed();
+        return true;
+    }
+    if (field_id == 14) {
+        strncpy(state.jitter_bind, value, MAX_BIND_BYTES);
+        state.jitter_bind[MAX_BIND_BYTES] = '\0';
+        return true;
+    }
+    // All removed Apex actions and their bindings are invalid in release.
+    return false;
+}
+
+void apex_runtime_set_joystick_output(bool enabled, int64_t now_us)
+{
+    if (now_us >= 0) state.last_now_us = now_us;
+    if (state.joystick_output != enabled) {
+        state.joystick_output = enabled;
+        reset_jitter();
+    }
+}
+
+void apex_runtime_on_mouse_report(uint8_t buttons, int32_t, int32_t, int8_t,
+                                  int64_t now_us, int16_t *overlay_x,
+                                  int16_t *overlay_y, bool joystick_output)
+{
+    if (now_us >= 0) state.last_now_us = now_us;
+    apex_runtime_set_joystick_output(joystick_output, now_us);
+    const bool old_lmb = state.lmb;
+    const bool old_rmb = state.rmb;
+    state.lmb = (buttons & MOUSE_LEFT) != 0;
+    state.rmb = (buttons & MOUSE_RIGHT) != 0;
+    state.previous_buttons = buttons;
+    if (!jitter_gate_active()) reset_jitter();
+    if (overlay_x != nullptr) *overlay_x = 0;
+    if (overlay_y != nullptr) *overlay_y = 0;
+    if (state.lmb != old_lmb || state.rmb != old_rmb) mark_changed();
+}
+
+void apex_runtime_on_keyboard_binding(uint16_t bind_id, bool pressed, int64_t now_us)
+{
+    if (now_us >= 0) state.last_now_us = now_us;
+    if (bind_id == 3 && pressed && state.jitter_enabled) {
+        state.jitter_active = !state.jitter_active;
+        if (!state.jitter_active) reset_jitter();
+        mark_changed();
+    }
+}
+
+void apex_runtime_on_physical_keyboard_binding(const char *label, bool pressed,
+                                               int64_t now_us)
+{
+    if (bind_matches(label, state.jitter_bind)) {
+        apex_runtime_on_keyboard_binding(3, pressed, now_us);
+    }
+}
+
+void apex_runtime_tick(int64_t now_us)
+{
+    if (now_us >= 0) state.last_now_us = now_us;
+}
+
+bool apex_runtime_take_scheduled_mouse_output(int64_t now_us,
+                                              ApexMouseOutput *output)
+{
+    if (output == nullptr || now_us < 0) return false;
+    output->x = 0;
+    output->y = 0;
+    output->generated_buttons = 0;
+    return take_jitter(now_us, &output->x, &output->y);
+}
+
+bool apex_runtime_take_gamepad_output(int64_t, ApexGamepadOutput *output)
+{
+    if (output != nullptr) *output = ApexGamepadOutput{};
+    return false;
+}
+
+uint8_t apex_runtime_generated_mouse_buttons() { return 0; }
+
+void apex_runtime_cancel_generated_output(int64_t now_us)
+{
+    if (now_us >= 0) state.last_now_us = now_us;
+    state.lmb = false;
+    state.rmb = false;
+    state.previous_buttons = 0;
+    reset_jitter();
+    mark_changed();
+}
+
+bool apex_runtime_take_keyboard_report(uint8_t[8]) { return false; }
+
+bool apex_runtime_has_runtime_change() { return state.changed; }
+
+bool apex_runtime_take_runtime_change(ApexRuntimeSnapshot *snapshot)
+{
+    if (snapshot == nullptr || !state.changed) return false;
+    snapshot->phase = 0;
+    snapshot->jitter_active = state.jitter_enabled && state.jitter_active;
+    snapshot->armor_armed = false;
+    snapshot->lmb = state.lmb;
+    snapshot->rmb = state.rmb;
+    snapshot->shift = false;
+    snapshot->e = false;
+    snapshot->space = false;
+    snapshot->w = false;
+    snapshot->keys_released = true;
+    state.changed = false;
+    return true;
+}
+
+uint32_t apex_runtime_movement_blocked_count() { return 0; }
+
+#else
+
 namespace {
 
 enum ApexPhase : uint8_t {
@@ -852,3 +1061,5 @@ uint32_t apex_runtime_movement_blocked_count()
 {
     return state.movement_blocked_count;
 }
+
+#endif

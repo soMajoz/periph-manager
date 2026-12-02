@@ -12,6 +12,7 @@ pub mod gamepad_geometry;
 pub mod gamepad_mapping;
 pub mod kinematic;
 pub mod macro_vault;
+pub mod loadouts;
 pub mod port_bus;
 pub mod profile_firmware;
 pub mod presets;

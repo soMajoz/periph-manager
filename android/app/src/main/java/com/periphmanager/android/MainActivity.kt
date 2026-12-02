@@ -7,24 +7,19 @@ import android.hardware.usb.UsbDevice
 import android.net.Uri
 import android.os.Bundle
 import android.content.pm.PackageManager
-import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.Toast
 import com.periphmanager.android.state.DeviceRepository
-import com.periphmanager.android.state.CalibrationStore
 import com.periphmanager.android.transport.Pm1Client
 import com.periphmanager.android.transport.BlePm1Transport
 import com.periphmanager.android.transport.BleUiState
-import com.periphmanager.android.transport.ProfileFirmwareParser
 import com.periphmanager.android.transport.SessionConsole
 import com.periphmanager.android.transport.UsbCh343Transport
 import com.periphmanager.android.ui.DashboardView
 import com.periphmanager.android.ui.GamepadBinderExternalAction
-import java.io.IOException
 import java.util.Locale
 
 class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Listener {
@@ -34,9 +29,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
     private lateinit var connectionStore: BleConnectionStore
     private lateinit var bleTransport: BlePm1Transport
     private lateinit var sessionConsole: SessionConsole
-    private lateinit var calibrationStore: CalibrationStore
-
-    private var pendingFirmware: ByteArray? = null
     private var pendingDocumentBytes: ByteArray? = null
     private var blePermissionRequestPending = false
 
@@ -47,8 +39,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         window.decorView.setBackgroundColor(0xFF070B13.toInt())
         
         connectionStore = BleConnectionStore(this)
-        calibrationStore = CalibrationStore(this)
-        dashboard = DashboardView(this, calibrationStore)
+        dashboard = DashboardView(this)
         dashboard.setConnectionMode(connectionStore.mode())
         dashboard.onAction = { action -> handleAction(action) }
         val scroll = ScrollView(this).apply {
@@ -64,7 +55,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         }
         repository = DeviceRepository(sessionConsole, { snapshot ->
             runOnUiThread { dashboard.render(snapshot) }
-        }, calibrationStore)
+        })
         usbTransport = UsbCh343Transport(this, this)
         bleTransport = BlePm1Transport(this, connectionStore, this)
         
@@ -143,25 +134,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             is DashboardView.Action.RenameProfile -> promptProfileRename(action.profileId, action.currentName)
             is DashboardView.Action.MoveProfile -> repository.moveProfile(action.profileId, action.delta)
             is DashboardView.Action.ChooseProfileParam -> chooseProfileValue(action)
-            is DashboardView.Action.ChooseParam -> chooseValue(action)
             is DashboardView.Action.ToggleProfileParam -> repository.toggleProfileParameter(action.profileId, action.field)
-            is DashboardView.Action.AdjustCalibration -> repository.setRecoilCalibration(
-                action.profileId,
-                action.sight,
-                action.muzzle,
-                calibrationStore.adjust(action.profileId, action.sight, action.muzzle, action.delta),
-            )
-            is DashboardView.Action.ResetCalibration -> repository.setRecoilCalibration(
-                action.profileId,
-                action.sight,
-                action.muzzle,
-                calibrationStore.reset(action.profileId, action.sight, action.muzzle),
-            )
-            DashboardView.Action.ExportCalibration -> createDocument(
-                calibrationStore.exportJson().toByteArray(Charsets.UTF_8),
-                "application/json",
-                "rust-recoil-calibration.json",
-            )
             is DashboardView.Action.Tab -> Unit
             is DashboardView.Action.Connection -> selectConnectionMode(action.mode)
             is DashboardView.Action.Context -> repository.selectContext(action.context)
@@ -169,39 +142,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             DashboardView.Action.PairBle -> bleTransport.pair()
             DashboardView.Action.ForgetBleOwner -> confirmBleOwnerReset()
             DashboardView.Action.ClearConsole -> sessionConsole.clear()
-            is DashboardView.Action.ConsoleFilter -> Unit
-            DashboardView.Action.ImportFirmware -> openFile(REQUEST_IMPORT_FIRMWARE, "application/octet-stream")
-            DashboardView.Action.UploadFirmware -> {
-                val bytes = pendingFirmware
-                if (bytes == null) toast("Import and validate a .pmfw file first")
-                else repository.uploadFirmware(bytes) { message -> runOnUiThread { toast(message, message != "Profile firmware uploaded") } }
-            }
-            DashboardView.Action.DownloadFirmware -> repository.downloadFirmware { bytes ->
-                runOnUiThread {
-                    if (bytes == null) toast("No profile firmware stored on ESP32", true)
-                    else createDocument(bytes, "application/octet-stream", "profiles.pmfw")
-                }
-            }
-            DashboardView.Action.ExportArchive -> repository.downloadArchive { bytes ->
-                runOnUiThread {
-                    if (bytes == null) toast("No device archive stored on ESP32", true)
-                    else createDocument(bytes, "application/json", "device-archive.json")
-                }
-            }
-            DashboardView.Action.ImportArchive -> openFile(REQUEST_IMPORT_ARCHIVE, "application/octet-stream")
-            DashboardView.Action.CreatePreset -> promptPresetName()
-            is DashboardView.Action.ApplyPreset -> repository.applyPreset(action.name)
-            is DashboardView.Action.RenamePreset -> promptPresetRename(action.name)
-            is DashboardView.Action.DeletePreset -> confirmPresetDelete(action.name)
-            DashboardView.Action.ImportMethodFiles -> openMethodFiles()
-            DashboardView.Action.ImportMethodFolder -> openMethodFolder()
-            is DashboardView.Action.ExportMethodPack -> repository.exportMethodPack(action.name) { bytes ->
-                runOnUiThread {
-                    if (bytes == null) toast("Unable to export method pack", true)
-                    else createDocument(bytes, "application/json", "${safeDocumentName(action.name)}.json")
-                }
-            }
-            is DashboardView.Action.DeleteMethodPack -> confirmMethodPackDelete(action.name)
             DashboardView.Action.OpenGamepadBinder -> Unit
             DashboardView.Action.OpenPatternViewer,
             DashboardView.Action.ClosePatternViewer,
@@ -265,22 +205,10 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             .show()
     }
 
-    private fun chooseValue(action: DashboardView.Action.ChooseParam) {
-        val selected = action.options.indexOf(action.current).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle(action.title)
-            .setSingleChoiceItems(action.options.toTypedArray(), selected) { dialog, which ->
-                sendParameter(action.key, action.options[which])
-                dialog.dismiss()
-            }
-            .setNegativeButton("CANCEL", null)
-            .show()
-    }
-
     private fun isBindingKey(key: String): Boolean =
         key.endsWith("_bind") || key == "crouch_bind" || key == "ads_bind" ||
             key == "cycle_bind" || key == "toggle_bind" ||
-            key.matches(Regex("c1\\.f(1[2-9]|20)"))
+            key == "c1.f14"
 
     private fun chooseBinding(title: String, key: String) {
         var completed = false
@@ -346,7 +274,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             "humanizer_strength" -> 0.1..2.0
             "hipfire_mult" -> 0.1..3.0
             "stp_crouch", "stp_stand" -> 0.0..100.0
-            "c1.f21" -> 1.0..1000.0
             else -> if (key.endsWith("_burst_delay")) 0.5..10.0 else null
         }
         if (numericRange == null) {
@@ -359,74 +286,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
             return
         }
         repository.setParameter(key, String.format(Locale.US, "%.6f", value).trimEnd('0').trimEnd('.'))
-    }
-
-    private fun promptPresetName() {
-        val input = EditText(this).apply {
-            hint = "Preset name"
-            inputType = InputType.TYPE_CLASS_TEXT
-            isSingleLine = true
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Save current settings")
-            .setMessage("The preset will be stored in the ESP32 controller archive.")
-            .setView(input)
-            .setPositiveButton("SAVE") { _, _ ->
-                val name = input.text.toString().trim()
-                if (name.isEmpty()) toast("Preset name is required", true)
-                else repository.saveCurrentPreset(name) { message ->
-                    runOnUiThread { toast(message, message != "Preset saved on ESP32") }
-                }
-            }
-            .setNegativeButton("CANCEL", null)
-            .show()
-    }
-
-    private fun confirmPresetDelete(name: String) {
-        AlertDialog.Builder(this)
-            .setTitle("Delete $name?")
-            .setMessage("This removes the preset from the ESP32 controller archive.")
-            .setPositiveButton("DELETE") { _, _ ->
-                repository.deletePreset(name) { message ->
-                    runOnUiThread { toast(message, message != "Preset deleted from ESP32") }
-                }
-            }
-            .setNegativeButton("CANCEL", null)
-            .show()
-    }
-
-    private fun promptPresetRename(currentName: String) {
-        val input = EditText(this).apply {
-            setText(currentName)
-            selectAll()
-            inputType = InputType.TYPE_CLASS_TEXT
-            isSingleLine = true
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Rename preset")
-            .setView(input)
-            .setPositiveButton("RENAME") { _, _ ->
-                val newName = input.text.toString().trim()
-                if (newName.isEmpty()) toast("Preset name is required", true)
-                else repository.renamePreset(currentName, newName) { message ->
-                    runOnUiThread { toast(message, message != "Preset renamed on ESP32") }
-                }
-            }
-            .setNegativeButton("CANCEL", null)
-            .show()
-    }
-
-    private fun confirmMethodPackDelete(name: String) {
-        AlertDialog.Builder(this)
-            .setTitle("Delete method pack $name?")
-            .setMessage("The encrypted pack and all its methods will be removed from the ESP32 archive.")
-            .setPositiveButton("DELETE") { _, _ ->
-                repository.deleteMethodPack(name) { message ->
-                    runOnUiThread { toast(message, message != "Deleted $name from ESP32") }
-                }
-            }
-            .setNegativeButton("CANCEL", null)
-            .show()
     }
 
     private fun nudge(key: String, amount: Double) {
@@ -482,31 +341,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         bleTransport.onPermissionResult(granted)
     }
 
-    private fun openFile(requestCode: Int, mime: String) {
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = mime
-        }, requestCode)
-    }
-
-    private fun openMethodFiles() {
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-        }, REQUEST_IMPORT_METHOD_FILES)
-    }
-
-    private fun openMethodFolder() {
-        startActivityForResult(
-            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
-            ),
-            REQUEST_IMPORT_METHOD_FOLDER,
-        )
-    }
-
     private fun createDocument(bytes: ByteArray, mime: String, name: String) {
         pendingDocumentBytes = bytes
         startActivityForResult(
@@ -526,17 +360,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         val uri = data.data
         try {
             when (requestCode) {
-                REQUEST_IMPORT_FIRMWARE -> {
-                    val bytes = readUri(requireNotNull(uri) { "No firmware file was selected" })
-                    ProfileFirmwareParser.parse(bytes)
-                    pendingFirmware = bytes
-                    toast("PMFW validated; tap UPLOAD to send it to ESP32")
-                }
-                REQUEST_IMPORT_ARCHIVE -> repository.uploadArchive(readUri(requireNotNull(uri) { "No archive file was selected" })) { message ->
-                    runOnUiThread { toast(message, message != "Device archive uploaded") }
-                }
-                REQUEST_IMPORT_METHOD_FILES -> importMethodUris(selectedUris(data))
-                REQUEST_IMPORT_METHOD_FOLDER -> importMethodFolder(requireNotNull(uri) { "No method folder was selected" })
                 REQUEST_CREATE_DOCUMENT -> {
                     val bytes = pendingDocumentBytes ?: return
                     contentResolver.openOutputStream(requireNotNull(uri) { "No export location was selected" })?.use { it.write(bytes) }
@@ -549,92 +372,6 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
         }
     }
 
-    private fun readUri(uri: Uri): ByteArray {
-        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw IOException("Cannot read selected file")
-        if (bytes.size > 4 * 1024 * 1024) throw IOException("File is too large")
-        return bytes
-    }
-
-    private fun selectedUris(data: Intent): List<Uri> {
-        val result = linkedSetOf<Uri>()
-        data.clipData?.let { clip ->
-            for (index in 0 until clip.itemCount) result += clip.getItemAt(index).uri
-        }
-        data.data?.let(result::add)
-        return result.toList()
-    }
-
-    private fun importMethodUris(uris: List<Uri>) {
-        try {
-            val files = uris.map { uri -> displayName(uri) to readUri(uri) }
-                .filter { (name, _) -> supportedMethodFile(name) }
-            require(files.isNotEmpty()) { "Select at least one .json or .amc file" }
-            require(files.size <= 128) { "A maximum of 128 method files can be imported at once" }
-            require(files.sumOf { it.second.size.toLong() } <= MAX_METHOD_IMPORT_BYTES) {
-                "Selected method files are too large"
-            }
-            repository.importMethodPacks(files) { message ->
-                runOnUiThread { toast(message, !message.startsWith("Imported ")) }
-            }
-        } catch (error: Exception) {
-            toast(error.message ?: "Unable to read method files", true)
-        }
-    }
-
-    private fun importMethodFolder(treeUri: Uri) {
-        try {
-            val treeId = DocumentsContract.getTreeDocumentId(treeUri)
-            val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeId)
-            val files = mutableListOf<Pair<String, ByteArray>>()
-            val projection = arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE,
-            )
-            contentResolver.query(children, projection, null, null, null)?.use { cursor ->
-                val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                while (cursor.moveToNext()) {
-                    if (cursor.getString(mimeColumn) == DocumentsContract.Document.MIME_TYPE_DIR) continue
-                    val name = cursor.getString(nameColumn)
-                    if (!supportedMethodFile(name)) continue
-                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(idColumn))
-                    files += name to readUri(childUri)
-                }
-            }
-            importMethodUrisFromBytes(files)
-        } catch (error: Exception) {
-            toast(error.message ?: "Unable to read method folder", true)
-        }
-    }
-
-    private fun importMethodUrisFromBytes(files: List<Pair<String, ByteArray>>) {
-        require(files.isNotEmpty()) { "No supported .json or .amc files found" }
-        require(files.size <= 128) { "A maximum of 128 method files can be imported at once" }
-        require(files.sumOf { it.second.size.toLong() } <= MAX_METHOD_IMPORT_BYTES) {
-            "Selected method files are too large"
-        }
-        repository.importMethodPacks(files) { message ->
-            runOnUiThread { toast(message, !message.startsWith("Imported ")) }
-        }
-    }
-
-    private fun displayName(uri: Uri): String {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) return cursor.getString(0)
-        }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "method.json"
-    }
-
-    private fun supportedMethodFile(name: String): Boolean =
-        name.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("json", "amc")
-
-    private fun safeDocumentName(name: String): String = name.map { char ->
-        if (char.isLetterOrDigit() || char == '-' || char == '_') char else '_'
-    }.joinToString("").ifEmpty { "method-pack" }
-
     private fun toast(message: String, error: Boolean = false) {
         Toast.makeText(this, message, if (error) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     }
@@ -642,12 +379,7 @@ class MainActivity : Activity(), UsbCh343Transport.Listener, BlePm1Transport.Lis
     private fun dp(value: Float): Float = value * resources.displayMetrics.density
 
     private companion object {
-        const val REQUEST_IMPORT_FIRMWARE = 100
-        const val REQUEST_IMPORT_ARCHIVE = 101
         const val REQUEST_CREATE_DOCUMENT = 102
         const val REQUEST_BLE_PERMISSIONS = 103
-        const val REQUEST_IMPORT_METHOD_FILES = 104
-        const val REQUEST_IMPORT_METHOD_FOLDER = 105
-        const val MAX_METHOD_IMPORT_BYTES = 3_000_000L
     }
 }

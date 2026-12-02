@@ -29,3 +29,5 @@ idf_component_register(
     INCLUDE_DIRS "." "${COMMON_DIR}"
     PRIV_REQUIRES usb driver nvs_flash mbedtls littlefs esp_timer bt json
 )
+
+target_compile_definitions(${COMPONENT_LIB} PRIVATE PM_RELEASE_BUILD=1)

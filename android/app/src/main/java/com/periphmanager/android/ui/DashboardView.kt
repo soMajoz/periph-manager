@@ -11,7 +11,6 @@ import android.view.MotionEvent
 import android.view.View
 import com.periphmanager.android.BleConnectionMode
 import com.periphmanager.android.state.DeviceSnapshot
-import com.periphmanager.android.state.CalibrationStore
 import com.periphmanager.android.state.GamepadMappingSnapshot
 import com.periphmanager.android.transport.GamepadCaptureEvent
 import com.periphmanager.android.transport.ControllerContext
@@ -32,7 +31,6 @@ import java.util.Locale
  */
 class DashboardView(
     context: Context,
-    private val calibrationStore: CalibrationStore = CalibrationStore(context),
 ) : View(context) {
     private data class ModuleAvailability(
         val sights: List<String>,
@@ -42,8 +40,8 @@ class DashboardView(
         val extendedMags: Boolean,
     )
 
-    enum class Page { CONTROL, PRESETS, PROFILE_FIRMWARE, CONSOLE, SETTINGS }
-    enum class ConsoleViewFilter { ALL, TX, RX, INFO, WARN, ERRORS }
+    enum class Page { CONTROL, CONSOLE, SETTINGS }
+    enum class ConsoleViewFilter { ERRORS }
 
     sealed interface Action {
         data object Refresh : Action
@@ -63,18 +61,6 @@ class DashboardView(
             val options: List<String>,
         ) : Action
         data class ToggleProfileParam(val profileId: String, val field: String) : Action
-        data class AdjustCalibration(
-            val profileId: String,
-            val sight: String,
-            val muzzle: String,
-            val delta: Float,
-        ) : Action
-        data class ResetCalibration(
-            val profileId: String,
-            val sight: String,
-            val muzzle: String,
-        ) : Action
-        data object ExportCalibration : Action
         data class Tab(val page: Page) : Action
         data class Context(val context: ControllerContext) : Action
         data class Connection(val mode: BleConnectionMode) : Action
@@ -82,26 +68,6 @@ class DashboardView(
         data object PairBle : Action
         data object ForgetBleOwner : Action
         data object ClearConsole : Action
-        data class ConsoleFilter(val filter: ConsoleViewFilter) : Action
-        data class ChooseParam(
-            val key: String,
-            val title: String,
-            val current: String,
-            val options: List<String>,
-        ) : Action
-        data object ImportFirmware : Action
-        data object UploadFirmware : Action
-        data object DownloadFirmware : Action
-        data object ExportArchive : Action
-        data object ImportArchive : Action
-        data object CreatePreset : Action
-        data class ApplyPreset(val name: String) : Action
-        data class RenamePreset(val name: String) : Action
-        data class DeletePreset(val name: String) : Action
-        data object ImportMethodFiles : Action
-        data object ImportMethodFolder : Action
-        data class ExportMethodPack(val name: String) : Action
-        data class DeleteMethodPack(val name: String) : Action
         data object OpenGamepadBinder : Action
         data object OpenPatternViewer : Action
         data object ClosePatternViewer : Action
@@ -116,7 +82,6 @@ class DashboardView(
     private var connectionMode: BleConnectionMode = BleConnectionMode.USB
     private var bleState = BleUiState()
     private var consoleEntries: List<SessionConsoleEntry> = emptyList()
-    private var consoleFilter: ConsoleViewFilter = ConsoleViewFilter.ALL
     private val density = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val hitTargets = mutableListOf<Pair<RectF, Action>>()
@@ -149,8 +114,7 @@ class DashboardView(
         val nextLayoutKey = "${page}:${profiles().size}:${activeProfileId()}:" +
             "${availability.sights.size}:${availability.muzzles.size}:" +
             "${availability.burst}:${availability.gas}:${availability.extendedMags}:" +
-            "${snapshot.archive?.presets?.size ?: 0}:" +
-            "${snapshot.methodPacks.size}:${snapshot.methodPacks.values.sumOf { it.size }}"
+            "release"
         if (nextLayoutKey != measuredLayoutKey) {
             measuredLayoutKey = nextLayoutKey
             requestLayout()
@@ -204,27 +168,26 @@ class DashboardView(
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
-        // Match the cards' actual content height.  Keeping this derived from
-        // the profile count avoids both clipping the last card and leaving a
-        // large dead area after it on long profile lists.
-        val profileCount = profiles().size.coerceAtLeast(1)
+        // Keep the ScrollView height equal to the cards actually drawn below.
+        // Fixed estimates here used to push DEVICE STATE down and leave empty
+        // space inside ACTIVE PROFILE MODULES / ACTIVE CONTROLS.
+        val profileList = profiles()
+        val profileCount = profileList.size
         val availability = moduleAvailability(activeProfileId())
         val moduleRows = 1 + (if (availability.sights.size > 1) 1 else 0) +
             (if (availability.muzzles.size > 1) 1 else 0) +
             (if (availability.burst) 2 else 0) + (if (availability.gas) 1 else 0) +
             (if (availability.extendedMags) 1 else 0) +
-            (if (profiles().firstOrNull { it.id == activeProfileId() }?.semiAuto == true) 1 else 0) + 1
-        // The cards below are deliberately sized from their real content.  In
-        // particular, Active Controls is compact enough for a phone while the
-        // profile/module cards still grow with the controller-owned package.
-        val controlHeight = 1254f + profileCount * 45f + moduleRows * 35f
-        val presetCardHeight = maxOf(190f, 128f + (snapshot.archive?.presets?.size ?: 0) * 94f)
-        val methodCardHeight = maxOf(190f, 128f + snapshot.methodPacks.size * 94f)
-        val firmwareCardHeight = maxOf(300f, 177f + (snapshot.firmware?.profiles?.size ?: 0) * 25f)
+            (if (profileList.firstOrNull { it.id == activeProfileId() }?.semiAuto == true) 1 else 0) + 1
+        val moduleHeight = if (profileList.isEmpty()) 146f else 76f + moduleRows * 35f
+        val profileHeight = if (profileCount == 0) 90f else 58f + profileCount * 45f
+        val controlHeight =
+            150f + // top content offset
+                174f + 182f + profileHeight +
+                moduleHeight + 407f + 100f +
+                50f + 16f // card gaps plus a small bottom scroll inset
         val desiredDp = when (page) {
-            Page.CONTROL -> controlHeight + 85f
-            Page.PRESETS -> 240f + presetCardHeight + methodCardHeight
-            Page.PROFILE_FIRMWARE -> 210f + firmwareCardHeight
+            Page.CONTROL -> controlHeight
             Page.CONSOLE -> 2000f
             else -> 980f
         }
@@ -268,8 +231,6 @@ class DashboardView(
 
         when (page) {
             Page.CONTROL -> drawControl(canvas, width, padding)
-            Page.PRESETS -> drawPresets(canvas, width, padding)
-            Page.PROFILE_FIRMWARE -> drawFirmware(canvas, width, padding)
             Page.CONSOLE -> drawConsole(canvas, width, padding)
             Page.SETTINGS -> drawSettings(canvas, width, padding)
         }
@@ -280,22 +241,20 @@ class DashboardView(
     private fun drawTabs(canvas: Canvas, width: Float, y: Float, padding: Float) {
         val available = width - padding * 2
         val gap = dp(4f)
-        val first = listOf(
-            Triple("RUST", Action.Context(ControllerContext.RUST) as Action, page == Page.CONTROL && snapshot.activeContext == ControllerContext.RUST),
-            Triple("APEX", Action.Context(ControllerContext.APEX) as Action, page == Page.CONTROL && snapshot.activeContext == ControllerContext.APEX),
-            Triple("PRESETS", Action.Tab(Page.PRESETS) as Action, page == Page.PRESETS),
-        )
-        val firstWidth = (available - gap * 2f) / 3f
+        val first = buildList {
+            add(Triple("RUST", Action.Context(ControllerContext.RUST) as Action, page == Page.CONTROL && snapshot.activeContext == ControllerContext.RUST))
+            add(Triple("APEX", Action.Context(ControllerContext.APEX) as Action, page == Page.CONTROL && snapshot.activeContext == ControllerContext.APEX))
+        }
+        val firstWidth = (available - gap * (first.size - 1)) / first.size
         first.forEachIndexed { index, item ->
             val x = padding + index * (firstWidth + gap)
             button(canvas, RectF(x, y, x + firstWidth, y + dp(30f)), item.first, item.second, item.third)
         }
         val second = listOf(
-            Triple("PROFILE FW", Page.PROFILE_FIRMWARE, page == Page.PROFILE_FIRMWARE),
             Triple("CONSOLE", Page.CONSOLE, page == Page.CONSOLE),
             Triple("SETTINGS", Page.SETTINGS, page == Page.SETTINGS),
         )
-        val secondWidth = (available - gap * 2f) / 3f
+        val secondWidth = (available - gap) / 2f
         second.forEachIndexed { index, item ->
             val x = padding + index * (secondWidth + gap)
             button(canvas, RectF(x, y + dp(34f), x + secondWidth, y + dp(64f)), item.first, Action.Tab(item.second), item.third)
@@ -329,8 +288,11 @@ class DashboardView(
         text(canvas, snapshot.transportLabel, x + dp(14f), y + dp(55f), 17f, TEXT, true)
         text(canvas, snapshot.status, x + dp(14f), y + dp(79f), 12f, if (snapshot.lastError == null) MUTED else ERROR, false)
         val runtime = snapshot.runtime
-        text(canvas, "ACTIVE PROFILE", x + dp(14f), y + dp(112f), 9f, MUTED, true)
-        text(canvas, runtime?.activeProfile ?: "—", x + dp(14f), y + dp(132f), 13f, TEXT, false)
+        val apexContext = snapshot.activeContext == ControllerContext.APEX
+        val activeLabel = if (apexContext) "APEX"
+        else runtime?.activeProfile?.takeIf { it.isNotBlank() && it != "—" } ?: "—"
+        text(canvas, if (apexContext) "ACTIVE GAME" else "ACTIVE PROFILE", x + dp(14f), y + dp(112f), 9f, MUTED, true)
+        text(canvas, activeLabel, x + dp(14f), y + dp(132f), 13f, TEXT, false)
         text(canvas, "HOST", x + width / 2f, y + dp(112f), 9f, MUTED, true)
         val hostLabel = snapshot.host?.let {
             if (!it.mouseActive) "STANDBY" else if (it.buttonCount > 0) "MOUSE · ${it.buttonCount} BTN" else "MOUSE ACTIVE"
@@ -353,7 +315,7 @@ class DashboardView(
 
     private fun profileLibraryCard(canvas: Canvas, x: Float, y: Float, width: Float): Float {
         val profiles = profiles()
-        val height = dp((90 + profiles.size * 45).toFloat())
+        val height = dp(if (profiles.isEmpty()) 90f else 58f + profiles.size * 45f)
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "PROFILE LIBRARY", x + dp(14f), y + dp(25f))
         text(canvas, "Choose the active controller profile", x + dp(14f), y + dp(45f), 10f, MUTED, false)
@@ -393,12 +355,12 @@ class DashboardView(
             if (profile?.semiAuto == true) add("clicker")
             add("hipfire")
         }
-        val height = dp((168 + fields.size * 35).toFloat())
+        val height = dp((76 + fields.size * 35).toFloat())
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "ACTIVE PROFILE MODULES", x + dp(14f), y + dp(25f))
         if (profile == null) {
             text(canvas, "Select a profile to configure its modules", x + dp(14f), y + dp(58f), 12f, MUTED, false)
-            return y + dp(90f)
+            return y + height
         }
         text(canvas, profile.label, x + dp(14f), y + dp(48f), 14f, TEXT, true)
         fields.forEachIndexed { index, field ->
@@ -423,45 +385,6 @@ class DashboardView(
                 button(canvas, RectF(x + width - dp(156f), rowY + dp(3f), x + width - dp(12f), rowY + dp(31f)), if (value == "1") "ON" else "OFF", Action.ToggleProfileParam(profile.id, field), value == "1")
             }
         }
-        val sight = profileModuleValue(profile.id, "sight")
-        val muzzle = profileModuleValue(profile.id, "muzzle")
-        val calibrationY = y + dp(68f + fields.size * 35f)
-        val calibration = calibrationStore.multiplier(profile.id, sight, muzzle)
-        text(canvas, "Recoil multiplier", x + dp(14f), calibrationY + dp(21f), 12f, TEXT, false)
-        button(
-            canvas,
-            RectF(x + width - dp(190f), calibrationY + dp(3f), x + width - dp(145f), calibrationY + dp(31f)),
-            "−",
-            Action.AdjustCalibration(profile.id, sight, muzzle, -0.05f),
-        )
-        button(
-            canvas,
-            RectF(x + width - dp(140f), calibrationY + dp(3f), x + width - dp(67f), calibrationY + dp(31f)),
-            String.format(Locale.US, "%.2fx", calibration),
-            Action.ResetCalibration(profile.id, sight, muzzle),
-            calibration == 1.0f,
-        )
-        button(
-            canvas,
-            RectF(x + width - dp(62f), calibrationY + dp(3f), x + width - dp(12f), calibrationY + dp(31f)),
-            "+",
-            Action.AdjustCalibration(profile.id, sight, muzzle, 0.05f),
-        )
-        text(
-            canvas,
-            "$sight · $muzzle",
-            x + dp(14f),
-            calibrationY + dp(34f),
-            9f,
-            MUTED,
-            false,
-        )
-        button(
-            canvas,
-            RectF(x + dp(12f), calibrationY + dp(45f), x + width - dp(12f), calibrationY + dp(78f)),
-            "EXPORT CALIBRATION JSON",
-            Action.ExportCalibration,
-        )
         return y + height
     }
 
@@ -469,7 +392,7 @@ class DashboardView(
         // Keep this order and wording in sync with the desktop Active Controls
         // panel.  Every value is read from the ESP32 snapshot; the phone only
         // sends an explicit edit when the user taps a control.
-        val height = dp(452f)
+        val height = dp(407f)
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "ACTIVE CONTROLS", x + dp(14f), y + dp(25f))
         text(canvas, "Global behavior and input bindings", x + dp(14f), y + dp(45f), 10f, MUTED, false)
@@ -482,7 +405,7 @@ class DashboardView(
         val executionY = first + dp(36f)
         // The status itself is the pause/toggle control.  Keeping the binding
         // button separate prevents accidental toggles while choosing a key.
-        val enabled = boolParam("macro_enabled") || snapshot.runtime?.macroEnabled == true
+        val enabled = snapshot.runtime?.macroEnabled ?: boolParam("macro_enabled")
         val executionBounds = RectF(x + dp(12f), executionY + dp(2f), bindX - dp(8f), executionY + dp(32f))
         paint.color = SURFACE_RAISED
         canvas.drawRoundRect(executionBounds, dp(6f), dp(6f), paint)
@@ -565,7 +488,7 @@ class DashboardView(
     private fun ensurePatternPreview(force: Boolean = false) {
         val profile = profiles().firstOrNull { sameProfile(it.id, activeProfileId()) }
         val runtimeCrouching = snapshot.runtime?.let { it.crouching || it.keyboardCrouch } ?: false
-        val signature = "${profile?.id}:${snapshot.params.hashCode()}:${snapshot.firmware?.sizeBytes}:$runtimeCrouching"
+        val signature = "${profile?.id}:${snapshot.params.hashCode()}:$runtimeCrouching"
         if (!force && signature == patternViewerSignature) return
         patternViewerSignature = signature
         patternPreview = profile?.let {
@@ -823,15 +746,13 @@ class DashboardView(
     }
 
     private fun deviceStateCard(canvas: Canvas, x: Float, y: Float, width: Float) {
-        val height = dp(150f)
+        val height = dp(100f)
         card(canvas, x, y, width, height)
         sectionTitle(canvas, "DEVICE STATE", x + dp(14f), y + dp(25f))
         val caps = snapshot.capabilities
         val storage = caps?.let { "${it.activeBytes} B active · ${it.freeBytes} B free" } ?: "not read yet"
         text(canvas, storage, x + dp(14f), y + dp(55f), 13f, TEXT, false)
         text(canvas, "Runtime and parameters are read from ESP32", x + dp(14f), y + dp(79f), 11f, MUTED, false)
-        button(canvas, RectF(x + dp(12f), y + dp(97f), x + width / 2f - dp(6f), y + dp(132f)), "EXPORT ARCHIVE", Action.ExportArchive)
-        button(canvas, RectF(x + width / 2f + dp(6f), y + dp(97f), x + width - dp(12f), y + dp(132f)), "IMPORT ARCHIVE", Action.ImportArchive)
     }
 
     private fun drawApex(canvas: Canvas, width: Float, padding: Float) {
@@ -852,47 +773,20 @@ class DashboardView(
         text(canvas, if (live?.keysReleased == false) "GENERATED KEYS ACTIVE" else "KEYS RELEASED", padding + dp(14f), y + dp(145f), 11f, if (live?.keysReleased == false) ACCENT else GREEN, true)
         y += liveHeight + dp(10f)
 
-        val compactRows = 16
-        val settingRows = 1
-        val actionsHeight = dp(72f + compactRows * 38f + settingRows * 42f)
+        val compactRows = 2
+        val actionsHeight = dp(72f + compactRows * 38f)
         card(canvas, padding, y, cardWidth, actionsHeight)
         sectionTitle(canvas, "APEX ACTIONS", padding + dp(14f), y + dp(25f))
         text(canvas, "Controller-owned action switches and physical bindings", padding + dp(14f), y + dp(47f), 10f, MUTED, false)
         var row = y + dp(58f)
-        val resolution = snapshot.params["c1.f22"]
-        text(canvas, "Resolution", padding + dp(14f), row + dp(22f), 12f, TEXT, false)
-        button(
-            canvas,
-            RectF(padding + cardWidth - dp(190f), row + dp(4f), padding + cardWidth - dp(12f), row + dp(34f)),
-            resolution ?: "—",
-            resolution?.let {
-                Action.ChooseParam("c1.f22", "Resolution", it, listOf("1920x1080", "2560x1440"))
-            },
-        )
-        row += dp(38f)
         for ((key, label) in listOf(
-            "c1.f06" to "E action",
             "c1.f07" to "Jitter",
-            "c1.f08" to "Armor change",
-            "c1.f09" to "Movement sequence",
-            "c1.f10" to "Superglide",
-            "c1.f11" to "Quick rope",
         )) {
             activeCheckboxRow(canvas, padding, row, label, key)
             row += dp(38f)
         }
-        settingRow(canvas, padding, row, cardWidth, "Armor idle window (ms)", "c1.f21", 1.0)
-        row += dp(42f)
         for ((key, label) in listOf(
-            "c1.f12" to "Aerial action",
-            "c1.f13" to "Quick pickup",
             "c1.f14" to "Jitter toggle",
-            "c1.f15" to "Armor arm",
-            "c1.f16" to "Left shift",
-            "c1.f17" to "Interact",
-            "c1.f18" to "Jump",
-            "c1.f19" to "Move",
-            "c1.f20" to "Wheel action",
         )) {
             activeBindingRow(canvas, padding, row, cardWidth, label, key, label)
             row += dp(38f)
@@ -902,18 +796,10 @@ class DashboardView(
     private fun drawConsole(canvas: Canvas, width: Float, padding: Float) {
         val cardWidth = width - padding * 2f
         val y = dp(150f)
-        
-        val filters = ConsoleViewFilter.values()
-        val visible = consoleEntries.filter { entry ->
-            when (consoleFilter) {
-                ConsoleViewFilter.ALL -> true
-                ConsoleViewFilter.TX -> entry.kind == SessionConsoleKind.TX
-                ConsoleViewFilter.RX -> entry.kind == SessionConsoleKind.RX
-                ConsoleViewFilter.INFO -> entry.kind == SessionConsoleKind.INFO
-                ConsoleViewFilter.WARN -> entry.kind == SessionConsoleKind.WARN
-                ConsoleViewFilter.ERRORS -> entry.kind == SessionConsoleKind.ERROR
-            }
-        }.takeLast(40)
+
+        val visible = consoleEntries
+            .filter { it.kind == SessionConsoleKind.ERROR }
+            .takeLast(40)
 
         val textPaint = android.text.TextPaint(paint).apply {
             typeface = Typeface.DEFAULT
@@ -947,23 +833,9 @@ class DashboardView(
         sectionTitle(canvas, "DEVICE CONSOLE", padding + dp(14f), y + dp(25f))
         text(canvas, "${consoleEntries.size} session entries", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
         button(canvas, RectF(padding + cardWidth - dp(105f), y + dp(14f), padding + cardWidth - dp(12f), y + dp(44f)), "CLEAR", Action.ClearConsole)
-        val gap = dp(3f)
-        val filterWidth = (cardWidth - dp(28f) - gap * (filters.size - 1)) / filters.size
-        filters.forEachIndexed { index, filter ->
-            val left = padding + dp(14f) + index * (filterWidth + gap)
-            button(canvas, RectF(left, y + dp(62f), left + filterWidth, y + dp(90f)), filter.name,
-                Action.ConsoleFilter(filter), consoleFilter == filter)
-        }
-        
-        var rowY = y + dp(118f)
+        var rowY = y + dp(62f)
         layouts.forEach { (entry, layout) ->
-            val color = when (entry.kind) {
-                SessionConsoleKind.ERROR -> ERROR
-                SessionConsoleKind.WARN -> 0xFFF4C460.toInt()
-                SessionConsoleKind.TX -> ACCENT
-                SessionConsoleKind.RX -> GREEN
-                SessionConsoleKind.INFO -> TEXT
-            }
+            val color = ERROR
             textPaint.color = color
             canvas.save()
             canvas.translate(padding + dp(14f), rowY)
@@ -1053,79 +925,6 @@ class DashboardView(
         hitTargets += rightBounds to Action.SetBooleanParam(key, false)
     }
 
-    private fun drawPresets(canvas: Canvas, width: Float, padding: Float) {
-        val cardWidth = width - padding * 2f
-        val y = dp(150f)
-        val presets = snapshot.archive?.presets.orEmpty().toSortedMap()
-        val presetCardHeightDp = maxOf(190f, 128f + presets.size * 94f)
-        card(canvas, padding, y, cardWidth, dp(presetCardHeightDp))
-        sectionTitle(canvas, "SAVED PRESETS", padding + dp(14f), y + dp(25f))
-        text(canvas, "Stored in the controller archive; the phone keeps no copy", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
-        button(canvas, RectF(padding + dp(14f), y + dp(66f), padding + cardWidth - dp(14f), y + dp(103f)), "SAVE CURRENT ON ESP32", Action.CreatePreset)
-        if (presets.isEmpty()) {
-            text(canvas, "No presets stored for this game", padding + dp(14f), y + dp(145f), 12f, MUTED, false)
-        } else {
-            presets.values.forEachIndexed { index, preset ->
-                val row = y + dp(118f + index * 94f)
-                text(canvas, preset.name, padding + dp(14f), row + dp(18f), 13f, TEXT, true)
-                text(
-                    canvas,
-                    "SENS ${preset.sensitivity}  ·  ADS ${preset.adsSensitivity}  ·  FOV ${preset.fov}  ·  ${preset.delayMs} ms",
-                    padding + dp(14f),
-                    row + dp(40f),
-                    10f,
-                    MUTED,
-                    false,
-                )
-                val actionWidth = (cardWidth - dp(36f)) / 3f
-                button(canvas, RectF(padding + dp(14f), row + dp(49f), padding + dp(14f) + actionWidth, row + dp(81f)), "APPLY", Action.ApplyPreset(preset.name))
-                button(canvas, RectF(padding + dp(18f) + actionWidth, row + dp(49f), padding + dp(18f) + actionWidth * 2f, row + dp(81f)), "RENAME", Action.RenamePreset(preset.name))
-                button(canvas, RectF(padding + dp(22f) + actionWidth * 2f, row + dp(49f), padding + cardWidth - dp(14f), row + dp(81f)), "DELETE", Action.DeletePreset(preset.name))
-            }
-        }
-
-        val methodY = y + dp(presetCardHeightDp + 10f)
-        val packs = snapshot.methodPacks.toSortedMap()
-        val methodCardHeightDp = maxOf(190f, 128f + packs.size * 94f)
-        card(canvas, padding, methodY, cardWidth, dp(methodCardHeightDp))
-        sectionTitle(canvas, "METHOD PACKS", padding + dp(14f), methodY + dp(25f))
-        text(canvas, "Desktop-compatible encrypted vault stored on ESP32", padding + dp(14f), methodY + dp(50f), 11f, MUTED, false)
-        button(canvas, RectF(padding + dp(14f), methodY + dp(66f), padding + cardWidth / 2f - dp(6f), methodY + dp(103f)), "IMPORT FILES", Action.ImportMethodFiles)
-        button(canvas, RectF(padding + cardWidth / 2f + dp(6f), methodY + dp(66f), padding + cardWidth - dp(14f), methodY + dp(103f)), "IMPORT FOLDER", Action.ImportMethodFolder)
-        if (packs.isEmpty()) {
-            text(canvas, "No method packs stored for this game", padding + dp(14f), methodY + dp(145f), 12f, MUTED, false)
-        } else {
-            packs.entries.forEachIndexed { index, (packName, methods) ->
-                val row = methodY + dp(118f + index * 94f)
-                text(canvas, packName, padding + dp(14f), row + dp(18f), 13f, TEXT, true)
-                text(canvas, methods.joinToString(", ").take(68), padding + dp(14f), row + dp(40f), 10f, MUTED, false)
-                button(canvas, RectF(padding + dp(14f), row + dp(49f), padding + cardWidth * 0.62f, row + dp(81f)), "EXPORT JSON", Action.ExportMethodPack(packName))
-                button(canvas, RectF(padding + cardWidth * 0.65f, row + dp(49f), padding + cardWidth - dp(14f), row + dp(81f)), "DELETE", Action.DeleteMethodPack(packName))
-            }
-        }
-    }
-
-    private fun drawFirmware(canvas: Canvas, width: Float, padding: Float) {
-        val cardWidth = width - padding * 2f
-        val y = dp(150f)
-        val firmware = snapshot.firmware
-        val profiles = firmware?.profiles.orEmpty()
-        val cardHeightDp = maxOf(300f, 177f + profiles.size * 25f)
-        val buttonTopDp = maxOf(220f, 125f + profiles.size * 25f)
-        card(canvas, padding, y, cardWidth, dp(cardHeightDp))
-        sectionTitle(canvas, "PROFILE FIRMWARE", padding + dp(14f), y + dp(25f))
-        text(canvas, "Validated PMFW package owned by the controller", padding + dp(14f), y + dp(50f), 11f, MUTED, false)
-        text(canvas, firmware?.let { "${it.profiles.size} profiles · ${it.sizeBytes} bytes" } ?: "No PMFW package loaded", padding + dp(14f), y + dp(90f), 14f, TEXT, true)
-        profiles.forEachIndexed { index, profile ->
-            text(canvas, "${profile.label} · ${profile.shots} shots · ${profile.patternPoints} points", padding + dp(14f), y + dp(120f + index * 25f), 11f, TEXT, false)
-        }
-        val buttonTop = y + dp(buttonTopDp)
-        val buttonWidth = (cardWidth - dp(36f)) / 3f
-        button(canvas, RectF(padding + dp(14f), buttonTop, padding + dp(14f) + buttonWidth, buttonTop + dp(37f)), "IMPORT .PMFW", Action.ImportFirmware)
-        button(canvas, RectF(padding + dp(18f) + buttonWidth, buttonTop, padding + dp(18f) + buttonWidth * 2f, buttonTop + dp(37f)), "UPLOAD", Action.UploadFirmware)
-        button(canvas, RectF(padding + dp(22f) + buttonWidth * 2f, buttonTop, padding + cardWidth - dp(14f), buttonTop + dp(37f)), "DOWNLOAD", Action.DownloadFirmware)
-    }
-
     private fun drawTransferOverlay(canvas: Canvas, width: Float, transfer: com.periphmanager.android.state.DeviceTransfer) {
         val parentView = parent as? View
         val top = parentView?.scrollY?.toFloat() ?: 0f
@@ -1190,9 +989,6 @@ class DashboardView(
                 key.takeIf { it.startsWith("w_") }?.removePrefix("w_")?.substringBeforeLast('_')
             }.forEach { if (it !in this) add(it) }
         }
-        // Once PMFW is present the controller package is authoritative. Do
-        // not merge stale profile_order/profile_names entries from an older
-        // session into the live picker.
         val fallbackProfiles = if (snapshot.firmware == null) {
             fallbackIds.filter(::isSelectableProfile).map { id ->
                 FirmwareProfile(id, profileNames[id] ?: id.replace('_', ' '), false, 0, 1, 1, 100f, 1f)
@@ -1248,10 +1044,6 @@ class DashboardView(
                 RustModuleCompatibility.restrict(it.id, it.capabilities),
             )
         }
-
-        // Unknown profiles are intentionally conservative: only the persisted
-        // "None" values remain selectable until the controller supplies a
-        // validated capability set.
         return ModuleAvailability(listOf("None"), listOf("None"), false, false, false)
     }
 
@@ -1456,10 +1248,6 @@ class DashboardView(
             if (action is Action.Context) {
                 page = Page.CONTROL
                 requestLayout()
-                invalidate()
-            }
-            if (action is Action.ConsoleFilter) {
-                consoleFilter = action.filter
                 invalidate()
             }
             onAction?.invoke(action)

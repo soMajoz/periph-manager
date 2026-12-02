@@ -1,0 +1,9 @@
+﻿clicks=9
+duration_ms=20040.236
+average_cps=0.449
+interval_min_ms=462.248
+interval_p10_ms=675.46
+interval_median_ms=2842.665
+interval_p90_ms=4066.89
+interval_max_ms=4266.804
+hold_median_ms=75.952

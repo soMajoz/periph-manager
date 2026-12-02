@@ -1,23 +1,8 @@
 #include "apex_parameters.h"
 
 static const apex_parameter_definition_t DEFINITIONS[] = {
-    {6u, "apex_e_action", "1"},
     {7u, "apex_jitter", "0"},
-    {8u, "apex_armor", "1"},
-    {9u, "apex_sequence", "1"},
-    {10u, "apex_superglide", "1"},
-    {11u, "apex_quick_rope", "1"},
-    {12u, "apex_x1", "Mouse 4"},
-    {13u, "apex_x2", "Mouse 5"},
-    {14u, "apex_caps", "Caps Lock"},
-    {15u, "apex_scroll", "Scroll Lock"},
-    {16u, "apex_shift", "Left Shift"},
-    {17u, "apex_e", "E"},
-    {18u, "apex_space", "Space"},
-    {19u, "apex_w", "W"},
-    {20u, "apex_wheel", "Wheel Up"},
-    {21u, "apex_armor_idle", "20"},
-    {22u, "apex_resolution", "1920x1080"},
+    {14u, "apex_jitter_bind", "Caps Lock"},
 };
 
 size_t apex_parameter_count(void)

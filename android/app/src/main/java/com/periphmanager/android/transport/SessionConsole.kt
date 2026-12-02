@@ -17,6 +17,7 @@ class SessionConsole {
 
     @Synchronized
     fun push(kind: SessionConsoleKind, text: String) {
+        if (kind != SessionConsoleKind.ERROR) return
         if (entries.size == MAX_ENTRIES) entries.removeFirst()
         entries.addLast(
             SessionConsoleEntry(

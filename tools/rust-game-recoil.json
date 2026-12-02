@@ -1980,8 +1980,14 @@
     },
     {
       "profile_id": "PROTOTYPE 17",
-      "available_in_client_bundle": false,
-      "reason": "item is listed, but no entity prefab is present in assetscenes.bundle"
+      "available_in_client_bundle": true,
+      "prefab": "assets/prefabs/weapons/glockskin/glock.entity.prefab",
+      "prefab_id": 636374895,
+      "repeat_delay_s": 0.11249999701976776,
+      "automatic": false,
+      "reload_time_s": 2.9000000953674316,
+      "magazine_size": 18,
+      "recoil_properties": null
     },
     {
       "profile_id": "PYTHON",
